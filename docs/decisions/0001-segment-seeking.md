@@ -73,8 +73,10 @@ below replaced it.
     then the fragments;
   - the same file finalised: the 3,290-byte ordinary index and a filler box
     written into the slot, and the 16-byte box turned into the header of one
-    media box that wraps the first index and every fragment. The two files
-    differ in 3,346 bytes. Nothing else moves or changes.
+    media box that wraps the first index and every fragment. Finalising
+    writes 3,346 bytes. Compared byte for byte, the two files differ in 1,646
+    places (much of the slot stays zero), all of them in front of the first
+    index. From the first index to the end the files are identical.
 
   FFmpeg reads 600 pictures and 60.000 seconds from both, with no decode
   errors.
@@ -231,6 +233,12 @@ file (67% or more to Firefox, which in these runs fetched from shortly before
 the target to the end of the file). None of them looks like the faulty file.
 The program now reads keyframes from the pictures themselves and refuses to
 write an empty table. The corrected file is the one in the table.
+
+The keyframe table of every hand-built file in this record was then read from
+the file itself: 30 entries in each, and FFmpeg's own seek to 31.2 seconds
+lands on the keyframe at 30 seconds in each. FFmpeg's packet listing is no
+use for this check. It reported 30 keyframes for the faulty file too, because
+it finds them by reading the pictures.
 
 Two things follow for wardreel:
 
