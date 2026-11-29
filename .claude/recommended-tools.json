@@ -1,0 +1,14 @@
+[
+  {
+    "name": "go",
+    "why": "wardreel is a Go module; gortsplib v5 requires Go 1.26 or newer. Needed to build, test and to read library APIs with `go doc`.",
+    "install": "winget install GoLang.Go",
+    "in_path": "go"
+  },
+  {
+    "name": "ffmpeg",
+    "why": "Motion-detection tests and sample-clip generation need FFmpeg with H.264 and H.265 support; ffprobe validates recorded segments.",
+    "install": "winget install Gyan.FFmpeg",
+    "in_path": "ffmpeg"
+  }
+]

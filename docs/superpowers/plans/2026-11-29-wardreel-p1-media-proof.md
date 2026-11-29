@@ -94,7 +94,7 @@ Left to later plans (nothing here blocks them):
 | `LICENSE` | MIT licence |
 | `README.md` | What the project is and how to run this stage |
 | `.gitattributes` | Line endings and binary file types |
-| `.claude/recommended-tools.json` | Tools a developer machine needs (already written, uncommitted) |
+| `.claude/recommended-tools.json` | Tools a developer machine needs (already committed with this plan) |
 | `internal/media/unit.go` | `Codec`, `Params`, `Unit`: types every pipeline stage shares |
 | `internal/ringbuf/ringbuf.go` | Per-stream in-memory buffer grouped by keyframe, with subscribers |
 | `internal/testclip/testclip.go` | Test helper: make a synthetic clip with FFmpeg, probe a file with ffprobe |
@@ -117,20 +117,21 @@ Each `*_test.go` file sits beside the file it tests.
 
 **Files:**
 - Create: `go.mod`, `LICENSE`, `README.md`, `.gitattributes`
-- Commit (already exists, uncommitted): `.claude/recommended-tools.json`
 
 - [ ] **Step 1: Confirm the starting state**
 
 Run: `git status --short && git ls-files`
 
-Expected: `?? .claude/` as the only untracked entry, and exactly two tracked files:
+Expected: nothing from `git status` (a clean tree), and exactly these tracked files:
 
 ```
+.claude/recommended-tools.json
 .gitignore
+docs/superpowers/plans/2026-11-29-wardreel-p1-media-proof.md
 docs/superpowers/specs/2026-11-29-wardreel-core-engine-design.md
 ```
 
-A tracked `docs/superpowers/plans/` file (this plan) is also fine. So are untracked files in the repository root that are plainly not project files, such as a conversation export ending in `.txt`: leave them alone and never `git add` them. If `go.mod` or `internal/` already exists, stop and report `STATE_MISMATCH`.
+This holds on a fresh clone and in a new worktree as well as in the original folder. Untracked files in the repository root that are plainly not project files, such as a conversation export ending in `.txt`: leave them alone and never `git add` them. If `go.mod` or `internal/` already exists, stop and report `STATE_MISMATCH`.
 
 - [ ] **Step 2: Create the module**
 
@@ -217,9 +218,9 @@ licences are accepted.
 
 - [ ] **Step 6: Verify and commit**
 
-Run: `go vet ./... ; git add go.mod LICENSE README.md .gitattributes .claude/recommended-tools.json && git status --short`
+Run: `go vet ./... ; git add go.mod LICENSE README.md .gitattributes && git status --short`
 
-Expected: `go vet` prints a warning that there are no packages (that is correct at this point), and `git status` lists the five files as added. `source/` must not appear.
+Expected: `go vet` prints a warning that there are no packages (that is correct at this point), and `git status` lists the four files as added. `source/` must not appear.
 
 ```bash
 git commit -m "Bootstrap Go module, licence and readme"
@@ -1079,9 +1080,21 @@ type Options struct {
 	// and removes them from the stream, as some cameras do.
 	ParamsInSDPOnly bool
 
+	// ParamsInOwnUnit sends each keyframe's parameter sets as an access unit
+	// of their own, just before the keyframe and with its timestamp, as some
+	// cameras do.
+	ParamsInOwnUnit bool
+
 	// SkipKeyframes never sends a keyframe, imitating a camera whose stream
 	// cannot be decoded.
 	SkipKeyframes bool
+}
+
+// frame is one access unit to send. together marks a unit sent in the same
+// tick and with the same timestamp as the one after it.
+type frame struct {
+	au       [][]byte
+	together bool
 }
 
 // Server serves one stream at URL().
@@ -1177,32 +1190,55 @@ func StartWith(o Options) (*Server, error) {
 		return nil, err
 	}
 
+	frames := make([]frame, 0, len(aus))
+	for _, au := range aus {
+		if o.ParamsInOwnUnit {
+			var params, rest [][]byte
+			for _, n := range au {
+				if isParam(n, o.Codec) {
+					params = append(params, n)
+				} else {
+					rest = append(rest, n)
+				}
+			}
+			if len(params) > 0 && len(rest) > 0 {
+				frames = append(frames, frame{au: params, together: true}, frame{au: rest})
+				continue
+			}
+		}
+		frames = append(frames, frame{au: au})
+	}
+
 	s.wg.Add(1)
-	go s.play(enc, desc.Medias[0], aus, o.FPS)
+	go s.play(enc, desc.Medias[0], frames, o.FPS)
 	return s, nil
 }
 
-func (s *Server) play(enc encoder, medi *description.Media, aus [][][]byte, fps int) {
+func (s *Server) play(enc encoder, medi *description.Media, frames []frame, fps int) {
 	defer s.wg.Done()
 	tick := time.NewTicker(time.Second / time.Duration(fps))
 	defer tick.Stop()
 	step := uint32(media.ClockRate / fps)
 	var ts uint32
 	for i := 0; ; i++ {
-		select {
-		case <-s.done:
-			return
-		case <-tick.C:
+		f := frames[i%len(frames)]
+		if !(i > 0 && frames[(i-1)%len(frames)].together) {
+			select {
+			case <-s.done:
+				return
+			case <-tick.C:
+			}
 		}
-		pkts, err := enc.Encode(aus[i%len(aus)])
-		if err != nil {
-			continue
+		pkts, err := enc.Encode(f.au)
+		if err == nil {
+			for _, p := range pkts {
+				p.Timestamp = ts
+				_ = s.stream.WritePacketRTP(medi, p)
+			}
 		}
-		for _, p := range pkts {
-			p.Timestamp = ts
-			_ = s.stream.WritePacketRTP(medi, p)
+		if !f.together {
+			ts += step
 		}
-		ts += step
 	}
 }
 
@@ -1400,7 +1436,9 @@ git add go.mod go.sum internal/rtsptest && git commit -m "Add in-process RTSP te
 
 `RunOnce` makes one connection and returns when it ends. It does not retry; the supervisor in Task 8 does. Units before the first keyframe are dropped, and so are units that arrive before the parameter sets are complete, so everything downstream can assume a decodable stream. If nothing decodable arrives within `StartTimeout` of playback starting, it returns `ErrNoPicture`. When its context ends it returns promptly at any stage.
 
-The in-process server from Task 5 has two options used here: `ParamsInSDPOnly` imitates a camera that never repeats its parameter sets in the stream, and `SkipKeyframes` one whose stream cannot be decoded.
+The in-process server from Task 5 has three options used here: `ParamsInSDPOnly` imitates a camera that never repeats its parameter sets in the stream, `ParamsInOwnUnit` one that sends them as a unit of their own apart from the keyframe, and `SkipKeyframes` one whose stream cannot be decoded.
+
+Parameter sets are accepted from keyframes and from units that carry no picture, and from nowhere else.
 
 **Files:**
 - Create: `internal/ingest/ingest.go`
@@ -1529,6 +1567,37 @@ func checkParamsInSDPOnly(t *testing.T, codec media.Codec) {
 		t.Fatalf("units = %d, want at least 10", len(c.units))
 	}
 }
+
+// Some cameras send parameter sets as a unit of their own, apart from the
+// keyframe they belong to, and do not announce them in the session
+// description. They must still be picked up.
+func checkParamsInOwnUnit(t *testing.T, codec media.Codec) {
+	clip := testclip.Make(t, codec)
+	srv, err := rtsptest.StartWith(rtsptest.Options{Addr: "127.0.0.1:0", Path: clip, Codec: codec, FPS: 10, ParamsInOwnUnit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	c := &collector{}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	_ = RunOnce(ctx, Config{URL: srv.URL(), Clock: func() time.Duration { return time.Since(start) }}, c)
+	if len(c.params) == 0 || !c.params[0].Complete() {
+		t.Fatalf("parameters = %+v", c.params)
+	}
+	if len(c.units) < 10 {
+		t.Fatalf("units = %d, want at least 10", len(c.units))
+	}
+	for i, u := range c.units {
+		if !hasPicture(u.NALUs, codec) {
+			t.Fatalf("unit %d holds no picture", i)
+		}
+	}
+}
+
+func TestReadsH264WithParametersInTheirOwnUnit(t *testing.T) { checkParamsInOwnUnit(t, media.H264) }
+func TestReadsH265WithParametersInTheirOwnUnit(t *testing.T) { checkParamsInOwnUnit(t, media.H265) }
 
 func TestReadsH264WithParametersOnlyInSDP(t *testing.T) { checkParamsInSDPOnly(t, media.H264) }
 func TestReadsH265WithParametersOnlyInSDP(t *testing.T) { checkParamsInSDPOnly(t, media.H265) }
@@ -1764,7 +1833,6 @@ func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
 	// Closing the client is what interrupts a request that is waiting on the
 	// camera; without this a cancelled context would wait out the timeout.
 	stop := context.AfterFunc(ctx, c.Close)
-	defer stop()
 
 	desc, _, err := c.Describe(u)
 	if err != nil {
@@ -1809,6 +1877,12 @@ func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
 		return fail(err)
 	}
 
+	// The callback is registered with the client's internal state, so it must
+	// not be registered while this function's own AfterFunc is closing the
+	// client. Disarm it first; if it has already fired, the context is over.
+	if !stop() {
+		return ctx.Err()
+	}
 	var pushed, timedOut atomic.Bool
 	started := false
 	c.OnPacketRTP(medi, forma, func(pkt *rtp.Packet) {
@@ -1820,20 +1894,23 @@ func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
 		if derr != nil {
 			return // more packets needed, or a lost packet: the decoder resynchronises
 		}
-		if !hasPicture(au, params.Codec) {
-			return // parameter sets or other data sent on their own
-		}
-		key := isKey(au)
-		if key {
-			// Parameter sets are taken only from keyframes. A stream that
-			// alternates between several picture parameter sets inside a
-			// group is not supported: the container holds one of each.
+		picture := hasPicture(au, params.Codec)
+		key := picture && isKey(au)
+		// Parameter sets are taken from keyframes and from units that carry
+		// no picture (some cameras send them on their own), never from a
+		// picture inside a group. A stream that alternates between several
+		// picture parameter sets inside a group is not supported: the
+		// container holds one of each.
+		if key || !picture {
 			if updated, changed := mergeParams(params, au); changed {
 				params = updated
 				if params.Complete() {
 					sink.SetParams(params)
 				}
 			}
+		}
+		if !picture {
+			return // nothing to record in this unit
 		}
 		if !started {
 			if !key || !params.Complete() {
@@ -1857,6 +1934,12 @@ func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
 		pushed.Store(true)
 		sink.Push(media.Unit{Arrival: cfg.Clock(), PTS: pts, DTS: d, NALUs: au, Keyframe: key})
 	})
+
+	// Armed again for the rest of the connection. Client.Close only cancels
+	// the client's context and waits for it to finish, so it is safe to call
+	// from here, from the watchdog below and from the deferred call above.
+	stopPlaying := context.AfterFunc(ctx, c.Close)
+	defer stopPlaying()
 
 	if _, err = c.Play(nil); err != nil {
 		return fail(err)
@@ -1963,9 +2046,11 @@ func mergeParams(p media.Params, au [][]byte) (media.Params, bool) {
 
 Run: `go test ./internal/ingest/ -count=1 -v 2>&1 | grep -E "^(--- |ok|FAIL|PASS)"`
 
-Expected: `--- PASS` for all thirteen tests, then `ok`:
+Expected: `--- PASS` for all fifteen tests, then `ok`:
 
 ```
+TestReadsH264WithParametersInTheirOwnUnit
+TestReadsH265WithParametersInTheirOwnUnit
 TestReadsH264WithParametersOnlyInSDP
 TestReadsH265WithParametersOnlyInSDP
 TestReadsH264
@@ -1981,7 +2066,7 @@ TestMergeParamsH265
 TestMergeParamsCopiesTheBytes
 ```
 
-The package takes about 25 seconds. No test may show `SKIP`.
+The package takes about 40 seconds. No test may show `SKIP`.
 
 - [ ] **Step 5: Commit**
 
@@ -2647,6 +2732,7 @@ import (
 	"time"
 
 	"github.com/ckir/wardreel/internal/media"
+	"github.com/ckir/wardreel/internal/ringbuf"
 	"github.com/ckir/wardreel/internal/rtsptest"
 	"github.com/ckir/wardreel/internal/segment"
 	"github.com/ckir/wardreel/internal/testclip"
@@ -2694,6 +2780,21 @@ func TestNextDelay(t *testing.T) {
 	}
 	if wait, _ := nextDelay(32*time.Second, lo, hi, stableAfter-time.Millisecond); wait != 32*time.Second {
 		t.Fatalf("after a short-lived connection: wait %s, want 32s", wait)
+	}
+}
+
+func TestSessionMeasuresHowLongVideoFlowed(t *testing.T) {
+	s := &session{Buffer: ringbuf.New(time.Hour, 1<<20)}
+	if got := s.streamed(); got != 0 {
+		t.Fatalf("before any video: %s, want 0", got)
+	}
+	s.Push(media.Unit{Arrival: 5 * time.Second, Keyframe: true, NALUs: [][]byte{{1}}})
+	if got := s.streamed(); got != 0 {
+		t.Fatalf("after one picture: %s, want 0 (one picture is not a stream)", got)
+	}
+	s.Push(media.Unit{Arrival: 17 * time.Second, NALUs: [][]byte{{1}}})
+	if got := s.streamed(); got != 12*time.Second {
+		t.Fatalf("streamed = %s, want 12s", got)
 	}
 }
 
@@ -2896,7 +2997,7 @@ func TestRecordsH265(t *testing.T) { checkRecording(t, media.H265, "hevc") }
 
 Run: `go test ./internal/record/`
 
-Expected: the build fails with `undefined: Run`, `undefined: Options`, `undefined: nextDelay` and `undefined: stableAfter`.
+Expected: the build fails with `undefined: Run`, `undefined: Options`, `undefined: nextDelay`, `undefined: stableAfter` and `undefined: session`.
 
 - [ ] **Step 3: Write the implementation**
 
@@ -2986,24 +3087,31 @@ func nextDelay(cur, lo, hi, streamed time.Duration) (wait, next time.Duration) {
 	return cur, min(cur*2, hi)
 }
 
-// session is the sink for one connection. It notes when video first arrived.
+// session is the sink for one connection. It notes the arrival times of the
+// first and the latest unit, on the server's monotonic clock, so a change to
+// the system clock cannot distort them.
 type session struct {
 	*ringbuf.Buffer
-	first atomic.Int64 // UnixNano of the first unit, 0 if none
+	first atomic.Int64 // arrival of the first unit in nanoseconds, plus one; 0 if none
+	last  atomic.Int64 // arrival of the latest unit in nanoseconds, plus one
 }
 
 func (s *session) Push(u media.Unit) {
-	s.first.CompareAndSwap(0, time.Now().UnixNano())
+	at := int64(u.Arrival) + 1
+	s.first.CompareAndSwap(0, at)
+	s.last.Store(at)
 	s.Buffer.Push(u)
 }
 
-// streamed reports how long ago the first unit arrived, or 0 if none did.
+// streamed reports for how long video arrived on this connection: the time
+// from its first unit to its latest. A connection that delivered one picture
+// and then went silent has streamed for no time at all.
 func (s *session) streamed() time.Duration {
 	first := s.first.Load()
 	if first == 0 {
 		return 0
 	}
-	return time.Since(time.Unix(0, first))
+	return time.Duration(s.last.Load() - first)
 }
 
 // Run records until ctx ends. It returns nil on a clean stop.
@@ -3110,7 +3218,7 @@ func Run(ctx context.Context, o Options) error {
 
 Run: `go test ./internal/record/ -count=1 -v 2>&1 | grep -E "^(--- |ok|FAIL|PASS)"`
 
-Expected: `--- PASS` for `TestRecordsH264`, `TestRecordsH265`, `TestRejectsBadOptions`, `TestNextDelay` and `TestRecordsAcrossACameraRestart`, then `ok`. The package takes about 40 seconds. No test may show `SKIP`.
+Expected: `--- PASS` for `TestRecordsH264`, `TestRecordsH265`, `TestRejectsBadOptions`, `TestNextDelay`, `TestSessionMeasuresHowLongVideoFlowed` and `TestRecordsAcrossACameraRestart`, then `ok`. The package takes about 40 seconds. No test may show `SKIP`.
 
 These tests wait on conditions, not fixed moments, wherever a slow machine could otherwise fail them. The checks on full files (exactly 3 seconds, exactly 30 frames) depend only on the test camera's own counter, not on this machine's speed, with one exception: a machine that stalls for more than a second mid-test makes arrival times fall behind the camera's clock, and the drift rule then correctly starts a new file early. If a full file is shorter than 3 seconds on a heavily loaded machine, re-run before suspecting the code. The last file of a run is cut off by the shutdown and is only required to hold at least one frame.
 
@@ -3564,10 +3672,11 @@ Three programs run at once in this task, each in its own shell, each stopped wit
 mkdir -p /tmp/wardreel-try
 ffmpeg -v error -y -f lavfi -i testsrc=d=4:r=10:s=320x180 -c:v libx264 -g 10 -keyint_min 10 -bf 0 -pix_fmt yuv420p -bsf:v h264_metadata=aud=insert -f h264 /tmp/wardreel-try/clip.h264
 ffmpeg -v error -y -f lavfi -i testsrc=d=4:r=10:s=320x180 -c:v libx265 -x265-params keyint=10:min-keyint=10:bframes=0:log-level=error -pix_fmt yuv420p -bsf:v hevc_metadata=aud=insert -f hevc /tmp/wardreel-try/clip.hevc
-ffprobe -v error -show_entries stream=pix_fmt -of default=nw=1:nk=1 /tmp/wardreel-try/clip.h264 /tmp/wardreel-try/clip.hevc
+ffprobe -v error -show_entries stream=pix_fmt -of default=nw=1:nk=1 /tmp/wardreel-try/clip.h264
+ffprobe -v error -show_entries stream=pix_fmt -of default=nw=1:nk=1 /tmp/wardreel-try/clip.hevc
 ```
 
-Expected: `yuv420p` twice. Anything else means the clip is not like a camera's video and the experiment would mislead.
+Expected: `yuv420p` twice, once from each `ffprobe` (it takes one file at a time). Anything else means the clip is not like a camera's video and the experiment would mislead.
 
 - [ ] **Step 2: Record a 30-second H.264 file**
 
@@ -3820,6 +3929,7 @@ Every row below must name a test that exists and passes. Run `go test ./... -cou
 | H.264 is read with correct timestamps, starting on a keyframe | `ingest.TestReadsH264` |
 | H.265 is read with correct timestamps, starting on a keyframe | `ingest.TestReadsH265` |
 | A camera that announces parameter sets only in the session description is recorded | `ingest.TestReadsH264WithParametersOnlyInSDP`, `ingest.TestReadsH265WithParametersOnlyInSDP` |
+| A camera that sends parameter sets as a unit of their own is recorded | `ingest.TestReadsH264WithParametersInTheirOwnUnit`, `ingest.TestReadsH265WithParametersInTheirOwnUnit` |
 | Parameter sets sent in the stream are picked up | `ingest.TestMergeParamsH264`, `ingest.TestMergeParamsH265` |
 | Data sent without a picture is not treated as one | `ingest.TestHasPicture` |
 | An unreachable camera is an error, not a hang | `ingest.TestUnreachableCameraFails` |
@@ -3841,7 +3951,7 @@ Every row below must name a test that exists and passes. Run `go test ./... -cou
 | The whole chain records valid H.264 | `record.TestRecordsH264` |
 | The whole chain records valid H.265 | `record.TestRecordsH265` |
 | A camera drop closes the file and recording resumes | `record.TestRecordsAcrossACameraRestart` |
-| Reconnect delay doubles to 60 seconds and resets only after video has flowed | `record.TestNextDelay` |
+| Reconnect delay doubles to 60 seconds and resets only after video has flowed | `record.TestNextDelay`, `record.TestSessionMeasuresHowLongVideoFlowed` |
 | A camera name cannot escape the storage folder | `record.TestRejectsBadOptions`, `main.TestBadCameraNameFails` |
 | Test clips are 4:2:0, as a camera's video is | `testclip.TestMakeWritesAnnexB` |
 
@@ -3871,8 +3981,17 @@ Confirmed by measurement and fixed:
 
 Fixed on reading the code, each with a test where one is possible: a keyframe group that never ends is bounded by the byte cap; a camera that sends nothing decodable is reported after `StartTimeout`; data sent without a picture is ignored; decode-time errors resume at the next keyframe and are counted; any step back in decode time starts a new file, and decode times inside a file must increase; a file is dated by arrival time; the last picture's duration is exact; a failed write cuts off the partial fragment or marks the file damaged; an empty file is deleted; the reconnect delay resets only after video has flowed; the final close error is returned; an evicted group's memory is released; the recording tests no longer depend on connection speed or on a fixed port being free at a fixed moment; `seekcheck` cannot pass a browser that sees only the first fragment; Task 12's steps start and stop each program explicitly and cannot mark Safari accepted untested; the workflow's `grep` steps work under `pipefail` and on macOS.
 
+Panel round 2 (2026-11-29), agy, auditing the round 1 fixes, hunting data races and following the plan as an executing agent would: 5 findings.
+
+- Confirmed by a failing test and fixed: a round 1 fix had made `ingest` ignore parameter sets sent as a unit of their own, so such a camera delivered no parameters. They are now accepted from units without a picture as well as from keyframes.
+- Confirmed by running it and fixed: `ffprobe` takes one file, so Task 12's check is now two commands.
+- Confirmed and fixed: Task 1 relied on a file that was not committed. `.claude/recommended-tools.json` is now committed with this plan, and Task 1 expects a clean tree.
+- Fixed: how long video flowed on a connection is now measured on the monotonic clock, from the first unit to the latest, so a system clock change or a connection that sent one picture and went silent cannot reset the reconnect delay.
+- Hardened: `ingest` no longer registers its packet callback while its own cancellation hook could be closing the client.
+
 ### Stand-downs
 
+- REJECTED (round 2): "calling the client's `Close` from the cancellation hook, the watchdog and the deferred call at once is unsafe". In `gortsplib` v5.7.0, `client.go` lines 808 to 811, `Close` is `c.ctxCancel()` followed by `<-c.done`: cancelling twice is harmless and any number of callers may wait on a closed channel.
 - UNVERIFIED-ACCEPTED, pending the owner: streams that alternate between several picture parameter sets inside a keyframe group are not supported (see "What this plan covers, and what it leaves"). The container holds one. Whether any camera the owner cares about does this is not known.
 
 ---
