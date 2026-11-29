@@ -10,5 +10,11 @@
     "why": "Motion-detection tests and sample-clip generation need FFmpeg with H.264 and H.265 support; ffprobe validates recorded segments.",
     "install": "winget install Gyan.FFmpeg",
     "in_path": "ffmpeg"
+  },
+  {
+    "name": "gcc",
+    "why": "Go's race detector needs a C compiler (cgo). Run the suite with `CGO_ENABLED=1 go test -race ./...` locally instead of waiting for CI to find a data race.",
+    "install": "winget install BrechtSanders.WinLibs.POSIX.UCRT",
+    "in_path": "gcc"
   }
 ]

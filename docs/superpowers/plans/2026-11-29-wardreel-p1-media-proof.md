@@ -104,7 +104,7 @@ Left to later plans (nothing here blocks them):
 | `internal/record/record.go` | One camera's supervisor: reconnect loop plus writer goroutine |
 | `cmd/wardreel/main.go` | Command line: `wardreel record` |
 | `internal/tools/testcam/main.go` | Manual tool: run a clip as an RTSP camera |
-| `internal/tools/seekcheck/main.go` | Manual tool: page that tests seeking in a recorded file |
+| `internal/tools/seekcheck/main.go` | Experiment tool: serves a recorded file and a page that seeks in it, and logs what the browser requests |
 | `.github/workflows/ci.yml` | Tests on Windows, Linux and macOS |
 | `docs/decisions/0001-segment-seeking.md` | Result of the browser seeking experiment |
 | `docs/decisions/0002-audio-codecs.md` | What audio fMP4 can store, and the plan for it |
@@ -3487,10 +3487,13 @@ git add cmd/wardreel && git commit -m "Add wardreel record command"
 
 ### Task 10: Manual tools
 
-Two small programs for trying things by hand. Neither is part of the product, and neither has tests of its own: `testcam` is a thin wrapper over `rtsptest`, and `seekcheck` is a web page whose result is read by a person in Task 12.
+Two small programs for trying things by hand. Neither is part of the product. `testcam` is a thin wrapper over `rtsptest` and has no tests of its own. `seekcheck` is the instrument for the experiment in Task 12: it serves one recorded file and a page that seeks in it, and it logs every request the browser makes together with how much video had been sent before each seek. Its server side is tested; what the page does in a browser is exercised by Task 12 itself.
+
+`seekcheck` was rewritten while this plan was being executed, because its first version could not have failed (see "Review record"). What follows is the version in the repository.
 
 **Files:**
 - Create: `internal/tools/testcam/main.go`, `internal/tools/seekcheck/main.go`
+- Test: `internal/tools/seekcheck/main_test.go`
 
 - [ ] **Step 1: Create `internal/tools/testcam/main.go`**
 
@@ -3537,67 +3540,406 @@ func main() {
 }
 ```
 
-- [ ] **Step 2: Create `internal/tools/seekcheck/main.go`**
+- [ ] **Step 2: Write the failing tests for `seekcheck`**
+
+Create `internal/tools/seekcheck/main_test.go`:
 
 ```go
-// Command seekcheck serves one recorded segment and a page that reports
-// whether the browser can seek inside it. It answers an open question of the
-// design and is not part of the product. The file must be at least 20 seconds
-// long; the experiment uses a 30-second one.
-//
-//	go run ./internal/tools/seekcheck <file.mp4>
 package main
 
 import (
+	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// log is a buffer the server may write to while the test reads it.
+type log struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *log) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *log) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// waitFor polls the log for a line containing want. A handler writes its line
+// after the response has been sent, so the client can be ahead of the log.
+func (l *log) waitFor(t *testing.T, want string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !strings.Contains(l.String(), want) {
+		if time.Now().After(deadline) {
+			t.Fatalf("log never showed %q; log is:\n%s", want, l.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// content is a file of 1000 bytes whose value at each position is known.
+func content() []byte {
+	b := make([]byte, 1000)
+	for i := range b {
+		b[i] = byte(i % 251)
+	}
+	return b
+}
+
+func start(t *testing.T) (*server, *httptest.Server, *log) {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "segment.mp4")
+	if err := os.WriteFile(file, content(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := &log{}
+	s, err := newServer(file, 60, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(s.handler())
+	t.Cleanup(ts.Close)
+	return s, ts, out
+}
+
+func get(t *testing.T, url, rangeHeader string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rangeHeader != "" {
+		req.Header.Set("Range", rangeHeader)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, body
+}
+
+func TestPageNamesTheVideoAndItsLength(t *testing.T) {
+	s, ts, _ := start(t)
+	status, body := get(t, ts.URL+"/", "")
+	if status != http.StatusOK {
+		t.Fatalf("status = %d", status)
+	}
+	if !strings.Contains(string(body), `src="`+s.videoPath()+`"`) {
+		t.Fatalf("the page does not point at %s", s.videoPath())
+	}
+	if !strings.Contains(string(body), "const EXPECT = 60;") {
+		t.Fatal("the page does not carry the file's length")
+	}
+	if status, _ = get(t, ts.URL+"/something-else", ""); status != http.StatusNotFound {
+		t.Fatalf("an unknown address returned %d, want 404", status)
+	}
+}
+
+func TestVideoHonoursRangeRequestsAndLogsThem(t *testing.T) {
+	s, ts, out := start(t)
+	status, body := get(t, ts.URL+s.videoPath(), "bytes=10-19")
+	if status != http.StatusPartialContent {
+		t.Fatalf("status = %d, want 206", status)
+	}
+	if !bytes.Equal(body, content()[10:20]) {
+		t.Fatalf("body = %v, want bytes 10 to 19 of the file", body)
+	}
+	out.waitFor(t, "VIDEO GET range=bytes=10-19 status=206 sent=10 total_sent=10 of 1000")
+}
+
+// Every start serves the video at an address of its own, so a browser cannot
+// answer from a file it fetched during an earlier run.
+func TestEachStartServesTheVideoAtItsOwnAddress(t *testing.T) {
+	first, _, _ := start(t)
+	second, ts, _ := start(t)
+	if first.videoPath() == second.videoPath() {
+		t.Fatalf("two servers share the address %s", first.videoPath())
+	}
+	if status, _ := get(t, ts.URL+first.videoPath(), ""); status != http.StatusNotFound {
+		t.Fatalf("an earlier run's address returned %d, want 404", status)
+	}
+}
+
+// A mark from the page is printed with how much video had been sent when it
+// arrived. That is what shows whether a seek was answered from data the
+// browser already held.
+func TestMarksArePrintedWithTheBytesSentSoFar(t *testing.T) {
+	s, ts, out := start(t)
+	if status, body := get(t, ts.URL+s.videoPath(), ""); status != http.StatusOK || len(body) != 1000 {
+		t.Fatalf("whole file: status %d, %d bytes", status, len(body))
+	}
+	out.waitFor(t, "VIDEO GET range=none status=200 sent=1000 total_sent=1000 of 1000")
+
+	resp, err := http.Post(ts.URL+"/mark", "text/plain", strings.NewReader("seek 1: to 31.2 s\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", resp.StatusCode)
+	}
+	out.waitFor(t, "PAGE seek 1: to 31.2 s | video bytes sent so far: 1000 of 1000")
+}
+
+func TestMarkAcceptsOnlyPost(t *testing.T) {
+	_, ts, _ := start(t)
+	if status, _ := get(t, ts.URL+"/mark", ""); status != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /mark returned %d, want 405", status)
+	}
+}
+
+func TestMissingFileIsAnError(t *testing.T) {
+	if _, err := newServer(filepath.Join(t.TempDir(), "absent.mp4"), 60, io.Discard); err == nil {
+		t.Fatal("no error for a file that does not exist")
+	}
+}
+```
+
+- [ ] **Step 3: Run the tests to verify they fail**
+
+Run: `go test ./internal/tools/seekcheck/`
+
+Expected: the build fails with `undefined: server` and `undefined: newServer`.
+
+- [ ] **Step 4: Create `internal/tools/seekcheck/main.go`**
+
+```go
+// Command seekcheck serves one recorded segment and a page that tests whether
+// a browser can seek inside it, and logs what the browser asked for. It
+// answers an open question of the design and is not part of the product.
+//
+//	go run ./internal/tools/seekcheck <file.mp4> <seconds>
+//
+// <seconds> is how long the file lasts. The page seeks to four fixed places
+// in it, forwards and backwards, and records where the browser actually
+// lands. The places come from <seconds>, not from the length the browser
+// reports, because a browser that cannot index the file may report a length
+// of a second or two, or an infinite one. Each seek is given 20 seconds, so a
+// browser that can get there only by downloading everything before that
+// point has the chance to, and the log shows how much it downloaded.
+//
+// Use a file of realistic size: tens of megabytes. A browser that already
+// holds the whole file can seek inside it without any index, so a small file
+// passes whatever the format. The log printed here shows, for every seek, how
+// much video had been sent when the seek was issued; a result means something
+// only when that is well short of the whole file.
+//
+// The video is served at an address that is new on every start, so a browser
+// cannot answer from a file it fetched during an earlier run.
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 const page = `<!doctype html>
 <meta charset="utf-8">
 <title>seekcheck: running</title>
-<video id="v" src="/segment.mp4" muted playsinline controls width="640"></video>
+<video id="v" src="VIDEO_URL" muted playsinline controls width="640"></video>
 <pre id="out">running...</pre>
 <script>
+const EXPECT = EXPECT_SECONDS;
+// Fractions of the file's real length to seek to, in this order: forwards
+// and backwards. They are chosen so that no two land on the same picture of
+// a short clip played in a loop.
+const TARGETS = [0.52, 0.11, 0.87, 0.27];
+const SEEK_LIMIT = 20000; // milliseconds allowed for one seek
 const v = document.getElementById('v'), out = document.getElementById('out');
-const MIN_REACH = 20; // seconds; the file under test is 30 seconds long
-const r = {userAgent: navigator.userAgent};
-function done(pass, why) {
+const r = {userAgent: navigator.userAgent, seeks: []};
+
+// mark tells the server what the page is about to do. The server prints it
+// with the amount of video sent so far. Each mark is awaited, so the server
+// has recorded it before the page acts.
+function mark(text) {
+  return fetch('/mark', {method: 'POST', body: text}).catch(() => {});
+}
+function once(name) {
+  return new Promise(resolve => v.addEventListener(name, resolve, {once: true}));
+}
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+function seekableEnd() {
+  return v.seekable.length ? v.seekable.end(v.seekable.length - 1) : 0;
+}
+
+let finished = false;
+async function done(pass, why) {
+  if (finished) return;
+  finished = true;
   r.pass = pass; r.why = why;
+  r.durationAtEnd = String(v.duration);
   out.textContent = JSON.stringify(r, null, 2);
+  await mark('result: ' + JSON.stringify(r));
   document.title = 'seekcheck: ' + (pass ? 'PASS' : 'FAIL');
 }
-const timer = setTimeout(() => done(false, 'timed out after 15 s'), 15000);
-v.addEventListener('error', () => { clearTimeout(timer); done(false, 'media error ' + (v.error && v.error.code)); });
-v.addEventListener('loadedmetadata', () => {
-  r.duration = v.duration;
-  r.seekableEnd = v.seekable.length ? v.seekable.end(v.seekable.length - 1) : 0;
-  // How much of the file the browser believes it can reach. A browser that
-  // sees only the first fragment reports about one second here, and a seek
-  // to the middle of that would prove nothing.
-  r.reach = Math.max(Number.isFinite(v.duration) ? v.duration : 0, r.seekableEnd);
-  if (r.reach < MIN_REACH) {
-    clearTimeout(timer);
-    done(false, 'the browser can reach only ' + r.reach.toFixed(1) + ' s of a file that should be at least ' + MIN_REACH + ' s');
-    return;
+setTimeout(() => done(false, 'timed out after 100 s'), 100000);
+v.addEventListener('error', () => done(false, 'media error ' + (v.error && v.error.code)));
+
+async function run() {
+  if (v.readyState < 1) await once('loadedmetadata');
+  // What the browser believes about the file before any seek. Kept as text
+  // because the length may be reported as Infinity.
+  r.duration = String(v.duration);
+  r.seekableEnd = String(seekableEnd());
+  await mark('metadata: duration ' + v.duration + ' s, seekable to ' + seekableEnd() + ' s');
+  for (let i = 0; i < TARGETS.length; i++) {
+    if (finished) return;
+    const want = EXPECT * TARGETS[i];
+    await mark('seek ' + (i + 1) + ': to ' + want.toFixed(1) + ' s');
+    const began = performance.now();
+    v.currentTime = want;
+    const finishedSeek = await Promise.race([once('seeked').then(() => true), sleep(SEEK_LIMIT).then(() => false)]);
+    if (finished) return;
+    const s = {want: +want.toFixed(1), got: +v.currentTime.toFixed(1), readyState: v.readyState,
+               ms: Math.round(performance.now() - began), finished: finishedSeek};
+    // readyState 2 or more means the picture at the new position is available.
+    s.ok = finishedSeek && Math.abs(v.currentTime - want) < 1.5 && v.readyState >= 2;
+    r.seeks.push(s);
+    await mark('seeked ' + (i + 1) + ': ' + (finishedSeek ? 'at ' : 'NOT FINISHED after ' + SEEK_LIMIT / 1000 + ' s, at ') +
+               s.got + ' s, readyState ' + s.readyState + ', after ' + s.ms + ' ms');
+    if (!s.ok) {
+      return done(false, 'seek ' + (i + 1) + ': asked for ' + s.want + ' s, ' +
+                  (finishedSeek ? 'landed at ' + s.got + ' s' : 'did not finish in ' + SEEK_LIMIT / 1000 + ' s') +
+                  ', readyState ' + s.readyState);
+    }
   }
-  r.target = r.reach / 2;
-  v.currentTime = r.target;
-});
-v.addEventListener('seeked', () => {
-  clearTimeout(timer);
-  r.currentTime = v.currentTime;
-  const ok = Math.abs(v.currentTime - r.target) < 1.5;
-  done(ok, ok ? 'seeked to the middle of the file' : 'seek landed in the wrong place');
-});
+  done(true, 'all ' + TARGETS.length + ' seeks landed and showed a picture');
+}
+run();
 </script>
 `
 
+// server serves one file and records what the browser does with it.
+type server struct {
+	file   string
+	size   int64
+	expect float64 // the file's length in seconds
+	token  string  // makes the video's address unique to this start
+	out    io.Writer
+	mu     sync.Mutex   // serialises lines written to out
+	sent   atomic.Int64 // video bytes written to browsers so far
+}
+
+func newServer(file string, expect float64, out io.Writer) (*server, error) {
+	st, err := os.Stat(file)
+	if err != nil {
+		return nil, err
+	}
+	if st.IsDir() {
+		return nil, fmt.Errorf("%s is a folder", file)
+	}
+	var b [8]byte
+	if _, err = rand.Read(b[:]); err != nil {
+		return nil, err
+	}
+	return &server{file: file, size: st.Size(), expect: expect, token: hex.EncodeToString(b[:]), out: out}, nil
+}
+
+// videoPath is the address the video is served at for this start only.
+func (s *server) videoPath() string { return "/video-" + s.token + ".mp4" }
+
+func (s *server) logf(format string, args ...any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fmt.Fprintf(s.out, format+"\n", args...)
+}
+
+// countingWriter counts the bytes of one response as they are written, and
+// adds them to the server's running total as it goes, so a mark that arrives
+// during a long response sees what has been sent up to that moment.
+type countingWriter struct {
+	http.ResponseWriter
+	total  *atomic.Int64
+	n      int64
+	status int
+}
+
+func (c *countingWriter) WriteHeader(status int) {
+	c.status = status
+	c.ResponseWriter.WriteHeader(status)
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.ResponseWriter.Write(p)
+	c.n += int64(n)
+	c.total.Add(int64(n))
+	return n, err
+}
+
+func (s *server) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/" {
+			http.NotFound(w, req)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		html := strings.NewReplacer(
+			"VIDEO_URL", s.videoPath(),
+			"EXPECT_SECONDS", strconv.FormatFloat(s.expect, 'f', -1, 64),
+		).Replace(page)
+		_, _ = io.WriteString(w, html)
+	})
+	mux.HandleFunc(s.videoPath(), func(w http.ResponseWriter, req *http.Request) {
+		cw := &countingWriter{ResponseWriter: w, total: &s.sent, status: http.StatusOK}
+		http.ServeFile(cw, req, s.file) // ServeFile handles range requests
+		asked := req.Header.Get("Range")
+		if asked == "" {
+			asked = "none"
+		}
+		s.logf("VIDEO %s range=%s status=%d sent=%d total_sent=%d of %d",
+			req.Method, asked, cw.status, cw.n, s.sent.Load(), s.size)
+	})
+	mux.HandleFunc("/mark", func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		body, _ := io.ReadAll(io.LimitReader(req.Body, 8192))
+		s.logf("PAGE %s | video bytes sent so far: %d of %d", strings.TrimSpace(string(body)), s.sent.Load(), s.size)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	return mux
+}
+
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: seekcheck <file.mp4>")
+	if len(os.Args) != 3 {
+		fmt.Fprintln(os.Stderr, "usage: seekcheck <file.mp4> <seconds>")
+		os.Exit(2)
+	}
+	expect, err := strconv.ParseFloat(os.Args[2], 64)
+	if err != nil || expect <= 0 {
+		fmt.Fprintln(os.Stderr, "usage: seekcheck <file.mp4> <seconds>   (seconds is how long the file lasts)")
 		os.Exit(2)
 	}
 	file, err := filepath.Abs(os.Args[1])
@@ -3605,28 +3947,28 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if _, err = os.Stat(file); err != nil {
+	s, err := newServer(file, expect, os.Stdout)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprint(w, page)
-	})
-	mux.HandleFunc("/segment.mp4", func(w http.ResponseWriter, req *http.Request) {
-		http.ServeFile(w, req, file) // ServeFile handles range requests
-	})
 	const addr = "127.0.0.1:8711"
-	fmt.Println("open http://" + addr + "/ in each browser; the page title ends in PASS or FAIL")
-	if err = http.ListenAndServe(addr, mux); err != nil {
+	fmt.Printf("serving %s (%d bytes)\n", file, s.size)
+	fmt.Println("open http://" + addr + "/ in each browser; the page title ends in PASS or FAIL, and the result is printed here")
+	if err = http.ListenAndServe(addr, s.handler()); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 ```
 
-- [ ] **Step 3: Build, then try the recorder by hand**
+- [ ] **Step 5: Run the tests to verify they pass**
+
+Run: `go test ./internal/tools/seekcheck/ -count=1`
+
+Expected: `ok  	github.com/ckir/wardreel/internal/tools/seekcheck`
+
+- [ ] **Step 6: Build, then try the recorder by hand**
 
 Run: `go build ./... && go vet ./...`
 
@@ -3650,7 +3992,9 @@ go run ./cmd/wardreel record --url rtsp://127.0.0.1:8554/stream --out /tmp/wardr
 
 Expected: every 3 seconds, a log line `msg="segment closed" camera=demo path=...mp4 duration=3s bytes=...`. Press Ctrl+C after three of them; the command exits with one more `segment closed` line. Stop the camera with Ctrl+C in the first shell.
 
-- [ ] **Step 4: Commit**
+That last line is the point of this step: an interrupt must close the file being written, not abandon it. A recorder that is killed outright (by `timeout`, by a task manager) leaves its last file without that line, so ending it that way does not test this.
+
+- [ ] **Step 7: Commit**
 
 ```bash
 git add internal/tools && git commit -m "Add manual test camera and seek check tools"
@@ -3756,7 +4100,7 @@ If the owner agrees: `git push -u origin main`, then `gh run watch` (or `gh run 
 
 Expected: the `ci` run finishes with all three jobs green. If a job fails, read its log with `gh run view --log-failed`, reproduce the failure locally where possible, fix it in a new commit, and push again. Do not loop on pushing to find the error: after two failed pushes, stop and report.
 
-The race detector step is the first time this code runs under `-race` (the prototype machine had no C compiler). A data race reported there is a real defect: fix it, do not disable the step.
+The race detector has been run locally on Windows (see "Review record") and reported nothing. The workflow's race step is the first time it runs on Linux. A data race reported there is a real defect: fix it, do not disable the step.
 
 ---
 
@@ -3764,133 +4108,119 @@ The race detector step is the first time this code runs under `-race` (the proto
 
 Spec section 6.7 requires seeking inside a segment to work in current Chrome, Firefox and Safari, and section 12 lists it as unverified. This task finds out and records the answer. It writes no product code. If the answer is "no", the fix is a design decision for the owner, not something to improvise here.
 
-Three programs run at once in this task, each in its own shell, each stopped with Ctrl+C: the test camera (port 8554), the recorder, and the page server (port 8711). Only one camera and one page server can run at a time. Every step says what to start and what to stop.
+**This task has been carried out.** Its result is `docs/decisions/0001-segment-seeking.md`: the files as written seek in Chrome and Edge and do not seek in Firefox, and the decision is with the owner. The steps below are the method that was used, kept so it can be repeated, in particular for Safari on a Mac, which has not been tested. They replace the first version of this task, which used a 180 KB file and one seek and so could not have failed (see "Review record").
+
+Two things decide whether a result means anything:
+
+- **The file must be large.** A browser that already holds the whole file can seek inside it without any index. Use a 60-second recording of about 30 MB, and check in the log that the browser had been sent well under the whole file when the first seek was issued.
+- **Run the control first.** The control is the same recording rewritten as an ordinary MP4. If the control fails in a browser, that browser cannot play the codec, and nothing can be concluded about seeking.
+
+Three programs are used, each in its own shell, each stopped with Ctrl+C: the test camera (port 8554), the recorder, and the page server (port 8711). Only one camera and one page server can run at a time.
 
 **Files:**
-- Create: `docs/decisions/0001-segment-seeking.md`
+- Create or extend: `docs/decisions/0001-segment-seeking.md`
 
-- [ ] **Step 1: Make both clips**
+- [ ] **Step 1: Make clips that look like a camera's video**
 
 ```bash
-mkdir -p /tmp/wardreel-try
-ffmpeg -v error -y -f lavfi -i testsrc=d=4:r=10:s=320x180 -c:v libx264 -g 10 -keyint_min 10 -bf 0 -pix_fmt yuv420p -bsf:v h264_metadata=aud=insert -f h264 /tmp/wardreel-try/clip.h264
-ffmpeg -v error -y -f lavfi -i testsrc=d=4:r=10:s=320x180 -c:v libx265 -x265-params keyint=10:min-keyint=10:bframes=0:log-level=error -pix_fmt yuv420p -bsf:v hevc_metadata=aud=insert -f hevc /tmp/wardreel-try/clip.hevc
-ffprobe -v error -show_entries stream=pix_fmt -of default=nw=1:nk=1 /tmp/wardreel-try/clip.h264
-ffprobe -v error -show_entries stream=pix_fmt -of default=nw=1:nk=1 /tmp/wardreel-try/clip.hevc
+mkdir -p /tmp/wardreel-try && cd /tmp/wardreel-try
+ffmpeg -v error -y -f lavfi -i "testsrc2=d=8:r=10:s=1920x1080" -vf "noise=alls=30:allf=t+u" -c:v libx264 -b:v 4M -maxrate 4M -bufsize 4M -g 20 -keyint_min 20 -bf 0 -x264-params scenecut=0 -pix_fmt yuv420p -bsf:v h264_metadata=aud=insert -f h264 big.h264
+ffmpeg -v error -y -f lavfi -i "testsrc2=d=8:r=10:s=1920x1080" -vf "noise=alls=30:allf=t+u" -c:v libx265 -b:v 4M -maxrate 4M -bufsize 4M -x265-params keyint=20:min-keyint=20:bframes=0:scenecut=0:log-level=error -pix_fmt yuv420p -bsf:v hevc_metadata=aud=insert -f hevc big.hevc
+ffprobe -v error -show_entries stream=pix_fmt,width,height -of default=nw=1:nk=1 big.h264
+ffprobe -v error -show_entries stream=pix_fmt,width,height -of default=nw=1:nk=1 big.hevc
 ```
 
-Expected: `yuv420p` twice, once from each `ffprobe` (it takes one file at a time). Anything else means the clip is not like a camera's video and the experiment would mislead.
+Expected: each clip is about 4 MB, and each `ffprobe` prints `1920`, `1080` and `yuv420p`. The noise is there so the encoder really uses 4 Mbit/s; a clean test pattern compresses to almost nothing.
 
-- [ ] **Step 2: Record a 30-second H.264 file**
+- [ ] **Step 2: Record a 60-second file for each codec**
 
-Shell A, start the camera:
+Run the next commands from the repository root. Shell A, start the camera:
 
 ```bash
-go run ./internal/tools/testcam /tmp/wardreel-try/clip.h264 h264
+go run ./internal/tools/testcam /tmp/wardreel-try/big.h264 h264
 ```
 
 Expected: `camera running at rtsp://127.0.0.1:8554/stream - press Ctrl+C to stop`
 
-Shell B, record:
+Shell B, record with the default one-minute segment length:
 
 ```bash
 rm -rf /tmp/wardreel-try/rec-h264
-go run ./cmd/wardreel record --url rtsp://127.0.0.1:8554/stream --out /tmp/wardreel-try/rec-h264 --camera demo --segment 30s
+go run ./cmd/wardreel record --url rtsp://127.0.0.1:8554/stream --out /tmp/wardreel-try/rec-h264 --camera demo
 ```
 
-Wait for the first `segment closed` line with `duration=30s`, then press Ctrl+C in shell B. Copy the `path=` it printed. Then press Ctrl+C in shell A to stop the camera.
+Wait a little over a minute for the first `segment closed` line, which reads `duration=1m0s` and `bytes=` about 29 million. Press Ctrl+C in shell B, then in shell A. Copy that first file to `/tmp/wardreel-try/test-h264.mp4`.
 
-- [ ] **Step 3: Test the H.264 file in each browser**
+Repeat with `big.hevc`, `h265` and `rec-h265`, giving `test-h265.mp4`.
 
-Shell C:
+Check each: `ffmpeg -v error -i /tmp/wardreel-try/test-h264.mp4 -f null -` must print nothing (no decode errors).
+
+- [ ] **Step 3: Make the controls**
 
 ```bash
-go run ./internal/tools/seekcheck "<the path from Step 2>"
+cd /tmp/wardreel-try
+ffmpeg -v error -y -i test-h264.mp4 -c copy -movflags +faststart control-h264.mp4
+ffmpeg -v error -y -i test-h265.mp4 -c copy -movflags +faststart control-h265.mp4
+LC_ALL=C grep -a -o moof test-h264.mp4 | wc -l
+LC_ALL=C grep -a -o moof control-h264.mp4 | wc -l
 ```
 
-Expected: `open http://127.0.0.1:8711/ in each browser; the page title ends in PASS or FAIL`
+Expected: `30` for the recording (one fragment per 2-second keyframe group) and `0` for the control. Same pictures, same size; only the layout differs.
 
-Open `http://127.0.0.1:8711/` in Chrome, in Firefox, and in Safari if a Mac is available. In each, wait until the title reads `seekcheck: PASS` or `seekcheck: FAIL` (at most 15 seconds) and copy the JSON shown on the page. Then drag the video's seek bar by hand to three different places and note whether the picture follows.
+Optional variants, used in the recorded experiment to see whether an index alone is enough and whether the index must come first:
 
-The page fails a browser that can reach less than 20 seconds of the 30-second file, so a browser that sees only the first fragment cannot pass by seeking within it.
-
-Press Ctrl+C in shell C when done.
-
-- [ ] **Step 4: Repeat with H.265**
-
-Shell A: `go run ./internal/tools/testcam /tmp/wardreel-try/clip.hevc h265`
-
-Shell B, as in Step 2 but with `--out /tmp/wardreel-try/rec-h265`. Stop both when the first 30-second file has closed.
-
-Shell C: `go run ./internal/tools/seekcheck "<the H.265 path>"`, test each browser as in Step 3, then stop it.
-
-A browser that cannot play H.265 at all reports a media error. That is the limitation the spec already accepts in section 4; record it as "H.265 not supported by this browser", which is different from "plays but cannot seek".
-
-- [ ] **Step 5: Write `docs/decisions/0001-segment-seeking.md`**
-
-Use exactly this structure, replacing each bracketed instruction with what you measured. Do not record a result for a browser you did not run.
-
-```markdown
-# Decision 0001: browser seeking in segment files
-
-Date: [the date you ran the experiment]
-Status: [see the rule under "Decision"]
-
-## Question
-
-Spec section 6.7: can current Chrome, Firefox and Safari seek inside wardreel's
-segment files as written (fragmented MP4, one fragment per keyframe group, no
-index box), when served over HTTP with range requests?
-
-## Method
-
-A 30-second file recorded by `wardreel record` from the synthetic test camera
-(320x180, 4:2:0, 10 pictures per second, keyframe every second), served by
-`internal/tools/seekcheck`. The page requires the browser to reach at least 20
-seconds of the file, seeks to the middle, and reports the result; the seek bar
-was then dragged by hand.
-
-wardreel commit: [output of git rev-parse --short HEAD]
-
-## Results
-
-| Browser and version | Codec | Page result | duration | seekableEnd | Manual seek |
-|---|---|---|---|---|---|
-| [one row per browser and codec tested, copied from the page's JSON] |
-
-Browsers the spec names that were not tested, and why: [list, or "none"]
-
-## Decision
-
-[Exactly one of the following three paragraphs, with the matching status.]
-
-Status "Accepted". Seeking works in Chrome, Firefox and Safari. Segments stay
-as written; no change to the recorder is needed for spec section 6.7.
-
-Status "Accepted for Chrome and Firefox; Safari open". Seeking works in Chrome
-and Firefox. Safari was not tested because [reason]. Spec section 6.7 is not
-yet met. The Safari test must be run on a Mac, with these same steps, before
-plan 4 (which builds playback) is written; if it fails there, the paragraph
-below applies. Plan 2 may proceed on the Chrome and Firefox result only with
-the owner's agreement, because a Safari failure could still change the file
-format.
-
-Status "Open - owner decision needed". Seeking does not work in [browsers].
-The recorder or the player must change. The options named in spec section 6.7
-are finalising closed segments with the index data browsers need, or playing
-them through Media Source Extensions. This is a design decision for the owner
-and is not made here.
+```bash
+ffmpeg -v error -y -i test-h264.mp4 -c copy -movflags +frag_keyframe+empty_moov+default_base_moof v-mfra.mp4
+ffmpeg -v error -y -i test-h264.mp4 -c copy -movflags +frag_keyframe+empty_moov+default_base_moof+global_sidx v-sidx.mp4
+ffmpeg -v error -y -i test-h264.mp4 -c copy v-moovend.mp4
 ```
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 4: Run each file in each browser, the control first**
+
+For each file, and again for each browser, start the page server afresh, so its byte counts belong to one browser and one file. From the repository root, shell C:
+
+```bash
+go run ./internal/tools/seekcheck /tmp/wardreel-try/control-h264.mp4 60
+```
+
+Expected: `serving ... (29... bytes)` and `open http://127.0.0.1:8711/ in each browser; the page title ends in PASS or FAIL, and the result is printed here`
+
+Open `http://127.0.0.1:8711/` in the browser, in a new private window or a new empty profile so nothing from an earlier run is reused. Within about 100 seconds the page title becomes `seekcheck: PASS` or `seekcheck: FAIL`, and shell C prints a line beginning `PAGE result:`. Press Ctrl+C in shell C and keep its output.
+
+The page seeks to 31.2, 6.6, 52.2 and 16.2 seconds, in that order, and allows 20 seconds for each. These are fixed times taken from the file's real length, not from the length the browser reports.
+
+Do this for `control-h264.mp4` then `test-h264.mp4`, then the two H.265 files, in every browser available. Safari runs only on macOS; if there is no Mac, record Safari as not tested.
+
+- [ ] **Step 5: Read each log**
+
+From each run's output take:
+
+- the `PAGE metadata:` line: the length the browser reported before any seek;
+- the number of `VIDEO` lines above it: requests the browser completed before it reported a length;
+- on the `PAGE seek 1:` line, `video bytes sent so far: N of SIZE`: how much had been sent when the first seek was issued. **If N is close to SIZE, the run proves nothing: the browser had the whole file.** Record it as inconclusive;
+- each `PAGE seeked` line: where the seek landed and how long it took;
+- the `PAGE result:` line.
+
+A `media error` in the control means the browser cannot play that codec: record "not supported by this browser", which is different from "plays but cannot seek", and draw no conclusion about seeking for that codec.
+
+- [ ] **Step 6: Write the result into `docs/decisions/0001-segment-seeking.md`**
+
+The record already exists; follow its structure. For a browser not yet in it, add one row per file to the "Results" tables, with the same columns, remove the browser from "Not tested", and state its version. Do not record a result for a browser you did not run, and say that the seeks were scripted unless a person also dragged the seek bar.
+
+Set the status by this rule:
+
+- **"Accepted"** only if seeking works in Chrome, Firefox and Safari for the layout wardreel writes.
+- **"Open - owner decision needed"** if it fails in any of them. The recorder or the player must change, and that is a design decision for the owner.
+
+- [ ] **Step 7: Commit**
 
 ```bash
 git add docs/decisions/0001-segment-seeking.md && git commit -m "Record browser seeking experiment"
 ```
 
-- [ ] **Step 7: Unless the status is "Accepted", stop and ask**
+- [ ] **Step 8: Unless the status is "Accepted", stop and ask**
 
-Report the results table to the owner. With "Open", plan 2 must not be written until the format question is settled. With "Safari open", ask the owner whether plan 2 may proceed before Safari is tested.
+Report the results to the owner. While the status is "Open", plan 2 must not be written, because the answer may change the segment file format.
 
 ---
 
@@ -3997,9 +4327,11 @@ ok  	github.com/ckir/wardreel/internal/ringbuf
 ok  	github.com/ckir/wardreel/internal/rtsptest
 ok  	github.com/ckir/wardreel/internal/segment
 ok  	github.com/ckir/wardreel/internal/testclip
-?   	github.com/ckir/wardreel/internal/tools/seekcheck	[no test files]
+ok  	github.com/ckir/wardreel/internal/tools/seekcheck
 ?   	github.com/ckir/wardreel/internal/tools/testcam	[no test files]
 ```
+
+If a C compiler is installed (see `.claude/recommended-tools.json`), also run the suite under the race detector: `CGO_ENABLED=1 go test -race ./... -count=1`. Expected: every package `ok` and no `WARNING: DATA RACE`.
 
 - [ ] **Step 2: Confirm nothing was skipped**
 
@@ -4065,11 +4397,12 @@ Not covered by an automated test in this plan, and where each goes:
 - **The supervisor's reaction to a write error.** `segment.TestWriteErrorIsReportedAsDamage` covers the writer. That `record.Run` then closes the file and carries on is not exercised end to end, because provoking a write error portably from outside needs a fault-injecting file layer. Plan 5.
 - **A partial fragment being cut off after a failed write.** The test above closes the file underneath the writer, so the cut-off also fails and the file is reported damaged. The path where the cut-off succeeds needs the same fault-injecting layer. Plan 5.
 - **UDP transport.** `ingest.Config.UDP` is implemented and reachable from `--udp`; the in-process test server is TCP-only as configured. Plan 5.
-- **Anything under the race detector, and anything on Linux or macOS.** First exercised by Task 11's workflow.
+- **Anything on Linux or macOS.** First exercised by Task 11's workflow. (The race detector has been run on Windows; see "Review record".)
+- **Shutdown on an interrupt, as an automated test.** The tests stop the recorder by ending its context. That a real console interrupt reaches that path and closes the file was checked by hand (see "Review record"), not by a test. Plan 5.
 
 - [ ] **Step 5: Report**
 
-Report to the owner: the output of Step 1; the decision status of Task 12; whether Task 11 Step 4 (push and CI) was done; and the five items above that have no automated test yet.
+Report to the owner: the output of Step 1; the decision status of Task 12; whether Task 11 Step 4 (push and CI) was done; and the six items above that have no automated test yet.
 
 ---
 
@@ -4099,6 +4432,17 @@ Panel round 3 (2026-11-29), agy, auditing the round 2 changes and reading the fi
 
 Panel round 4 (2026-11-29), agy, re-checking that fix and tracing all ten return paths of `ingest.RunOnce` and those of `record.Run` for anything left running, registered or open: no findings. The review closed clean. One point agy could not verify was checked afterwards: in `gortsplib` v5.7.0 `Client.Start` can fail only on option validation (`client.go` lines 664 and 669), before its goroutine starts on line 766, so a failed `Start` leaves nothing behind.
 
+### During execution (2026-11-29)
+
+Tasks 1 to 11 were carried out one at a time by subagents working from this plan's text. Each result was compared byte for byte with the prototype the code blocks came from, and the tests were run again independently. Tasks 12 to 14 were carried out by the driver. What changed or was learned on the way:
+
+- **The race detector was run.** A C compiler turned out to be installed already. `CGO_ENABLED=1 go test -race ./... -count=1` on the repository after Task 9: 60 tests passed, none skipped, no data race reported. `gcc` is now listed in `.claude/recommended-tools.json`.
+- **Shutdown on a real interrupt was checked.** The recorder built from the repository was sent a console break event, which the Go runtime delivers through the same handler and as the same signal as Ctrl+C. It exited within a tenth of a second with exit code 0 and logged `segment closed` for every file, including the partial last one. An earlier hand run that had been ended by killing the process showed one closed line fewer than files, which is why this was checked.
+- **Task 5's dispatch carried a wrong expectation**, added by the driver and not in this plan: that `mediacommon` would be a direct dependency at that point. Nothing imports it until Task 6. The subagent stopped and reported instead of adapting; `go.mod` was correct as `go mod tidy` left it.
+- **`seekcheck` and Task 12 were redone**, on the advice of a second reviewer, because as first written the experiment could not fail. A 180 KB file is held whole by the browser, which can then seek without any index, and the single seek was aimed at the middle of whatever length the browser reported. The tool was rewritten test-first: it serves the video at an address that is new on every start, seeks to four fixed times taken from the file's real length, allows 20 seconds for each, and logs every request and how much video had been sent before each seek. The test files became 60-second, 29 MB recordings, and the control became the same recording rewritten as an ordinary MP4.
+- **The experiment's answer is that the files as written do not meet spec section 6.7.** They seek in Chrome and Edge and not in Firefox; an index added to the fragmented file does not change that; an ordinary MP4 seeks in all three. H.265 could not be played by any browser on the test machine, and Safari was not tested. The figures are in `docs/decisions/0001-segment-seeking.md`. The choice of fix is the owner's, and plan 2 waits for it.
+- **Firefox updated itself** from 151.0.2 to 161.0 while the experiment was running. The record's final figures are from 161.0; an earlier round on 151.0.2 gave the same outcome.
+
 ### Stand-downs
 
 - REJECTED (round 2): "calling the client's `Close` from the cancellation hook, the watchdog and the deferred call at once is unsafe". In `gortsplib` v5.7.0, `client.go` lines 808 to 811, `Close` is `c.ctxCancel()` followed by `<-c.done`: cancelling twice is harmless and any number of callers may wait on a closed channel.
@@ -4110,7 +4454,7 @@ Panel round 4 (2026-11-29), agy, re-checking that fix and tracing all ten return
 
 These are outlines, not plans. Each is written at line level only when the code it builds on exists in the repository, after the plan before it has been executed.
 
-- **Plan 2, persistence.** SQLite schema and migrations, data-folder lock, configuration store, segment index, storage marker, crash recovery of open segments, `reindex`, `reset-admin`, several cameras from configuration. Audio recording (decision 0002). Changes to the segment format if decision 0001 requires them.
+- **Plan 2, persistence.** SQLite schema and migrations, data-folder lock, configuration store, segment index, storage marker, crash recovery of open segments, `reindex`, `reset-admin`, several cameras from configuration. Audio recording (decision 0002). Whatever change to the segment format or to playback the owner chooses for decision 0001, which is open; this plan is not written until that choice is made.
 - **Plan 3, motion, fallback and retention.** `framesource` with the FFmpeg child, motion maths and zones, motion-mode recording with pre-trigger, fallback recording, the six-step retention task. Measures motion CPU cost and lag.
 - **Plan 4, live view, API and web UI.** WebRTC live view, administrator account and sessions, the `/api/v1` routes, the embedded pages.
 - **Plan 5, faults and coverage.** The remaining fault tests of spec section 9, browser tests, and the complete rule-to-test table of spec section 10.
