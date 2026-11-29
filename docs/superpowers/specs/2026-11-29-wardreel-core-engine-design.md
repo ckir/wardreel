@@ -102,14 +102,17 @@ Rules that every component obeys:
    - **Arrival time** (server clock) places video on the timeline, in the index and against motion events.
    - **Media time** inside a segment file (frame durations, and the decode/presentation offset of B-frames)
      comes from the RTP timestamps, anchored to arrival time when the RTSP session starts. If the two drift
-     apart by more than 1 second the segment is closed and a new one re-anchored.
+     apart by more than 1 second, the segment is closed at the next keyframe and the new one re-anchored.
 2. Frames enter `ringbuf`, which keeps the most recent 15 seconds by default, grouped by keyframe. The length
    is configurable per camera. Two invariants hold:
    - It always retains at least two complete keyframe groups, growing past the configured length if the
      camera's keyframe interval is long, up to a byte cap (default 64 MiB per stream). At the cap the oldest
      group is dropped and the camera's status reports that the pre-trigger period cannot be met.
    - Configured length is at least pre-trigger period + motion start delay + motion lag bound (section 7.1).
-     The API rejects settings that break this.
+     The API rejects settings that break this for full-decode mode, where the bound is a constant. In
+     keyframe-only mode the bound depends on the camera's keyframe interval, which is known only once the
+     stream is running; there the check is made at run time and a shortfall is reported as the "pre-trigger
+     cannot be met" warning.
 3. `recorder`, `live` and `framesource` each read from `ringbuf` independently.
 4. RTSP transport is TCP (interleaved) by default, configurable per stream.
 
@@ -119,12 +122,16 @@ Rules that every component obeys:
 - A new segment file starts on the first keyframe after 60 seconds. Every segment file is self-contained
   (carries its own initialisation data) and playable on its own.
 - Path: `<storage>/<camera-id>/YYYY/MM/DD/HH/<YYYYMMDD>T<HHMMSS>Z-<suffix>.mp4`, where the time is the
-  segment's UTC start and `<suffix>` is a short random token. The name contains no characters that are
-  illegal on Windows. Files are created exclusively (creation fails if the name exists), so a clock that
+  segment's UTC start and `<suffix>` is a short random token. A fallback segment (section 6.6) has `-fb`
+  before `.mp4`, so the flag survives a `reindex`. The name contains no characters that are illegal on
+  Windows. Files are created exclusively (creation fails if the name exists), so a clock that
   jumps backwards can never overwrite earlier footage.
 - Per camera the recorder is a single state machine. It is recording while any motion event is active or the
-  post-trigger period is running. Overlapping events from several zones extend the same recording. A
-  reach-back never goes earlier than the last frame already written.
+  post-trigger period is running. Overlapping events from several zones extend the same recording.
+- A motion recording always ends at the end of a keyframe group (the post-trigger period is extended to the
+  next keyframe), and always begins on a keyframe. A reach-back starts at the later of: the keyframe at or
+  before its target time, and the first keyframe after the last frame already written. Nothing is written
+  twice and no recording starts mid-group.
 - Continuous mode writes everything. Motion events are still indexed.
 - An event's start time is the stamp of the first frame that exceeded the threshold, not the moment the start
   delay elapsed.
@@ -161,18 +168,22 @@ are repaired: the file is scanned and truncated after its last complete fragment
 **Storage marker.** When a storage folder is first configured, wardreel writes a marker file in it holding a
 random identifier that is also stored in the database. If the marker is absent or different (an unmounted
 drive leaving an empty mount point, a wrong folder), the storage is treated as missing (section 9): nothing is
-written there and no reconciliation runs.
+written there and no reconciliation runs. The marker is checked at start-up, before every new segment file is
+created, and by every retention run, so a drive that disappears mid-run leaving a writable empty folder is
+caught within one segment.
 
-With the marker present, start-up reconciles the index with the disc: a row whose file is missing is removed,
-and a file with no row is added.
+With the marker present, the index is reconciled with the disc: a row whose file is missing is removed, and a
+file with no row is added. This runs at start-up and again whenever missing storage returns, together with
+the repair of open segments.
 
 The files on disc are the source of truth for recordings. `wardreel reindex` rebuilds the `segments` table from
-them. If the database is unusable, `wardreel reindex --new-database` sets it aside and creates a fresh one,
-recreating each camera found on disc as a disabled placeholder named after its folder. Motion events and
-camera settings cannot be rebuilt.
+them. If the database is unusable, `wardreel reindex --new-database --storage <folder>` sets it aside and
+creates a fresh one. It adopts the marker already in that storage folder and recreates each camera found
+there as a disabled placeholder named after its folder. Motion events and camera settings cannot be rebuilt.
 
-While serving, wardreel holds an operating-system file lock in the data folder, which the system releases if
-the process dies. `reindex`, `reset-admin` and a second server instance refuse to run while it is held.
+Every sub-command (serve, `reindex`, `reset-admin`) takes the same exclusive operating-system file lock in the
+data folder for as long as it runs, and refuses to start if another holds it. The system releases the lock if
+the process dies.
 
 **Camera changes.** Editing a camera's streams restarts that camera's pipeline, closing its current segment.
 Removing a camera stops its pipeline and marks it removed: its recordings stay visible and age out through
@@ -182,8 +193,16 @@ instead ask for the recordings to be deleted at once.
 ### 6.4 Retention
 
 Per camera: maximum age and maximum total size. Per storage folder: minimum free space. A periodic task
-(default every 60 seconds) deletes the oldest segments first, file before row. It runs immediately when free
-space reaches the floor.
+(default every 60 seconds) deletes segments, file before row. Free space is also checked every 10 seconds and
+before each new segment file is created; reaching the floor runs retention at once.
+
+Each run applies its rules in this order, oldest first within each:
+
+1. Per camera, fallback segments beyond the fallback cap (section 6.6).
+2. Per camera, segments older than the maximum age.
+3. Per camera, segments beyond the maximum total size.
+4. If free space is at the floor: closed fallback segments across all cameras, then normal segments across
+   all cameras.
 
 - The segment currently being written is never deleted.
 - A file that cannot be deleted because it is in use is skipped and retried on the next run. On Windows,
@@ -210,9 +229,15 @@ Applies to cameras in motion mode when motion detection is unavailable for any r
   segments, so fallback footage replaces itself and not normal recordings.
 - At the free-space floor, retention deletes closed fallback segments first, oldest first across all cameras,
   before any normal segment. If none remain and writing would breach the floor, fallback recording pauses for
-  that camera; normal recordings are not deleted to make room for fallback footage.
-- When motion detection returns, the camera resumes motion mode at the next segment boundary. Existing
-  fallback segments stay until the cap or normal retention removes them.
+  that camera; normal recordings are not deleted to make room for fallback footage. A fallback paused at the
+  floor resumes only when free space exceeds the floor by a resume margin (default 1 GiB), so it cannot cycle
+  between writing and deleting its own last segment.
+- Motion detection counts as unavailable when FFmpeg is missing or fails its start-up probe, or when the
+  camera's child has returned no frame for the watchdog period. It counts as returned only after the child
+  has delivered frames continuously for 30 seconds. A child that restarts and hangs again therefore never
+  ends the fallback.
+- When motion detection returns, the camera resumes motion mode at the next segment boundary, in either
+  fallback setting. Existing fallback segments stay until the cap or normal retention removes them.
 - Status shows, per affected camera, that motion is unavailable and why, and either "continuous fallback"
   with its start time and usage against the cap, or "paused". The cameras and system pages show a warning.
 
@@ -237,8 +262,13 @@ by experiment at the start of implementation.
   standard input (Annex-B). Go is the only RTSP client; FFmpeg never connects to the camera. The stream's
   parameter sets (SPS and PPS, plus VPS for H.265), which cameras may send only in the RTSP session
   description, are written before the first keyframe and again after every drop.
-- The queue is bounded by duration: it never holds more than 1 second of video (the "motion lag bound").
-  When it is full, everything up to the next keyframe is dropped.
+- The queue is bounded by duration: it never holds more than 1 second of video. When it is full, everything
+  up to the next keyframe is dropped. A dedicated writer moves data from the queue to the pipe, so a child
+  that stops reading blocks only that writer.
+- The "motion lag bound" is 2 seconds by default: the 1 second queue plus 1 second allowed for the operating
+  system's pipe buffer and FFmpeg's own buffering and decode time. Because every decoded frame comes back
+  (see below), Go counts frames fed against frames returned; if that backlog exceeds the bound, the child is
+  restarted. The bound is thereby enforced, not assumed.
 - FFmpeg scales every decoded frame to a fixed greyscale size (default 320x180, both dimensions fixed when the
   child starts) and writes y4m to standard output with frame-rate conversion disabled. A y4m frame's size
   comes from the stream header, not the frame, so the fixed size is what keeps the pipe in step. Any change
@@ -296,12 +326,20 @@ events) can be added as further producers of the same events.
 - One child per camera with motion enabled, restarted with increasing delay if it exits.
 - The child's error output is always drained (and kept, rate limited, in the log) so a full pipe cannot
   stall it.
-- Watchdog: if video has been fed for 10 seconds and no frame has come back, the child is killed and
-  restarted. This catches a hung child that has not exited.
+- Watchdog: while the camera's stream is connected, if no frame has come back for the watchdog period, the
+  child is killed and restarted. The period is measured on the wall clock from the last returned frame, not
+  from successful writes, so a child that stops reading its input is still caught. It is 10 seconds in full
+  decode mode, and the larger of 10 seconds and three keyframe intervals in keyframe-only mode.
 - Snapshots for the zone editor use a separate one-shot FFmpeg run that decodes the newest keyframe from
   `ringbuf` to a JPEG. At most one runs per camera at a time, with a 5 second timeout, and the result is
   reused for 5 seconds. It works whether or not motion detection is enabled for that camera.
-- Children must not outlive wardreel: a job object on Windows; closure of standard input elsewhere.
+- Children must not outlive wardreel, including a hung child and a wardreel that crashes:
+  - Windows: a job object that kills its processes when wardreel's handle closes.
+  - Linux: the parent-death signal.
+  - macOS, which has neither: closure of standard input ends a healthy child; in addition wardreel records
+    each child's process identifier in the data folder and, at start-up, terminates any recorded process that
+    is still an FFmpeg it started.
+  - On normal shutdown every child, including a snapshot run, is killed if it has not exited within 2 seconds.
 
 ### 7.5 To be measured
 
@@ -332,8 +370,10 @@ data folder, not the network.
   on its session alone. This blocks cross-site request forgery whatever address the server is reached by.
 - Failed logins are rate limited: after 5 failures from one address, further attempts from it are refused
   for 1 minute. The address is the connection's own; forwarded-address headers are ignored because running
-  behind a reverse proxy is not supported in this release. The table of addresses is bounded, and at most 2
-  password hashes are computed at once so login attempts cannot exhaust the processor.
+  behind a reverse proxy is not supported in this release. IPv6 addresses are grouped by their /64 prefix.
+  The table of addresses is bounded; when full, its oldest entry is evicted and a global limit of 10 failed
+  logins per minute applies as a backstop. At most 2 password hashes are computed at once so login attempts
+  cannot exhaust the processor.
 - An RTSP address entered with a user name and password embedded has them moved into the separate credential
   fields before it is stored. The connection test accepts only `rtsp` and `rtsps` addresses, times out after
   10 seconds, and runs one test at a time.
@@ -347,7 +387,7 @@ data folder, not the network.
 |---|---|
 | Setup and login | First-run setup, login, logout |
 | Cameras | Add, edit, remove, list; test an RTSP address before saving |
-| Camera status | Connection state, codec, resolution, bitrate, last error; recording state (recording, idle, paused for storage, continuous fallback); motion state (active, quiet, unavailable and why); warnings (pre-trigger cannot be met, audio not recorded, live view unsupported); counters (reconnects, motion frames dropped, FFmpeg restarts) |
+| Camera status | Connection state, codec, resolution, bitrate, last error; recording state (recording, idle, paused for storage, continuous fallback with start time and usage against the cap, fallback paused by setting, fallback paused at the floor); motion state (disabled, active, quiet, unavailable and why); warnings (pre-trigger cannot be met, audio not recorded, live view unsupported, fallback in effect); counters (reconnects, motion frames dropped, FFmpeg restarts) |
 | Zones and motion settings | Read and replace per camera |
 | Timeline | Segments and motion events for a camera and time range |
 | Recordings | Segment files with range requests |
@@ -399,15 +439,38 @@ Logs are structured, tagged per camera, with credentials removed.
 
 ## 10. Testing
 
-- **Unit:** ring buffer, segment splitting, retention selection, zone masks, motion maths on synthetic frames,
-  debounce timing, y4m parsing.
+**Coverage rule.** Every rule in sections 5 to 8.2 and every row of section 9 has at least one named test
+that fails if the rule is not implemented. The implementation plan carries a table mapping each rule to its
+test, and the work is not complete while any row is empty. The groups below say where each kind of test
+lives; the table is what proves coverage.
+
+- **Unit:** ring buffer (including the two-group invariant, byte cap and length validation), segment
+  splitting and naming, the recorder state machine (overlapping events, keyframe-aligned start and end,
+  reach-back), retention ordering (all four steps and the fallback cap), zone masks, motion maths on
+  synthetic frames, debounce timing, keyframe-only mode, y4m parsing, media-time anchoring and drift.
 - **Pipeline:** an in-process RTSP test server plays a sample clip into the real pipeline writing to a
   temporary folder. Checks: segments are valid, index rows match files, a motion-triggered recording contains
   the pre-trigger period.
-- **Fault:** camera dropped mid-stream, FFmpeg child killed, free-space floor reached, wardreel killed
-  mid-segment and restarted. Each maps to a row in section 9.
+- **Fault:** one test per row of section 9. This includes: camera dropped mid-stream; codec or resolution
+  change; free-space floor reached; segment write error; storage missing at start-up, removed mid-run leaving
+  a writable empty folder, and returning; FFmpeg missing, failing its probe, killed, and hung (a stand-in
+  child that stops reading input, and one that stops writing output); a slow live viewer and a slow decoder
+  not delaying ingest or recording; a system clock jump; wardreel killed mid-segment and restarted; a damaged
+  database; normal shutdown leaving no child process.
+- **Fallback:** each rule of section 6.6, using a stand-in for FFmpeg availability: both settings, the cap,
+  deletion order at the floor, the resume margin, the 30-second return rule, and the flag surviving `reindex`.
+- **Motion lag:** a clip with a sudden change at a known time, checking the event start is within the motion
+  lag bound and the recording contains the pre-trigger period.
+- **Commands:** `reindex`, `reindex --new-database`, `reset-admin`, and the lock refusing a second instance.
 - **API:** every route, including rejection of requests without a session.
-- **UI:** one automated browser test: setup, login, add a camera, see live video.
+- **Access control:** setup code (wrong, reused, rate limited, route disabled afterwards); cookie flags and
+  logout; the `Origin` rule; login rate limits including IPv6 grouping; forwarded headers ignored; the
+  concurrent-hash limit; credentials absent from API responses and logs; credentials moved out of an RTSP
+  address; the connection test's scheme, timeout and concurrency limits; the FFmpeg path not settable by API.
+- **Playback:** range requests, the open segment not being offered, and deletion of a file while it is being
+  read on Windows.
+- **UI:** automated browser tests: setup, login, add a camera, see live video; and play a recording and seek
+  within it. Run in Chrome in continuous integration; Firefox and Safari are checked by hand before release.
 - **Sample clips:** generated from synthetic test patterns in H.264 and H.265. No third-party footage.
 - **Continuous integration:** GitHub Actions on Windows, Linux and macOS with FFmpeg installed. Without
   FFmpeg, tests that need it are skipped with a message.
@@ -442,6 +505,11 @@ above, except as listed here.
 - REJECTED: "a mid-stream resolution change desynchronises the y4m pipe". Measured with FFmpeg 8.0.1: 50
   frames at 320x180 followed by 10 at 640x360, piped as raw H.264, produced exactly 60 output frames of the
   header's size (3,456,417 bytes). The spec's original reason was still wrong and is corrected in section 7.1.
+
+Panel round 2 (2026-11-29): agy, with seats auditing the round 1 fixes, test coverage and rules that could be
+satisfied without effect. All 23 findings were folded. Three refined section 6.6 without changing what the
+owner approved: the order of retention steps, a resume margin after a pause at the floor, and carrying the
+fallback flag in the file name.
 
 ### Decided by the owner
 
