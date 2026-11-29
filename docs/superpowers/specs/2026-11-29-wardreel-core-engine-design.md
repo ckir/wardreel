@@ -201,10 +201,14 @@ Each run applies its rules in this order, oldest first within each:
 1. Per camera, fallback segments beyond the fallback cap (section 6.6).
 2. Per camera, segments older than the maximum age.
 3. Per camera, segments beyond the maximum total size.
-4. If free space is at the floor: closed fallback segments across all cameras. Then, only if a camera that
-   is recording normally (continuous mode, or motion mode with motion detection available) still needs the
-   space: normal segments across all cameras. A camera in fallback never causes normal segments to be
-   deleted; it pauses instead (section 6.6).
+4. If free space is at the floor: closed fallback segments across all cameras.
+5. If free space is still at the floor: every camera currently writing fallback footage is paused
+   (section 6.6). This happens before any normal segment is considered, so fallback writing can never be
+   what consumes space freed in step 6.
+6. If free space is still at the floor and some camera is recording normally (continuous mode, or motion
+   mode with motion detection available): normal segments across all cameras, only until free space is just
+   above the floor. This step never frees as far as the resume margin, so cameras paused in step 5 stay
+   paused while the recorder is running at its floor.
 
 - The segment currently being written is never deleted.
 - A file that cannot be deleted because it is in use is skipped and retried on the next run. On Windows,
@@ -453,7 +457,8 @@ lives; the table is what proves coverage.
 
 - **Unit:** ring buffer (including the two-group invariant, byte cap and length validation), segment
   splitting and naming, the recorder state machine (overlapping events, keyframe-aligned start and end,
-  reach-back), retention ordering (all four steps and the fallback cap), zone masks, motion maths on
+  reach-back), retention ordering (all six steps and the fallback cap, including a fallback camera and a
+  normally recording camera at the floor together), zone masks, motion maths on
   synthetic frames, debounce timing, keyframe-only mode, y4m parsing, media-time anchoring and drift.
 - **Pipeline:** an in-process RTSP test server plays a sample clip into the real pipeline writing to a
   temporary folder. Checks: segments are valid, index rows match files, a motion-triggered recording contains
@@ -522,6 +527,10 @@ Panel round 3 (2026-11-29): agy, under a stricter severity floor, with an end-to
 all folded: normal segments are never deleted on behalf of a camera in fallback; a paused camera returns to
 motion mode at once; the motion lag bound is a tested design target, not a run-time count; the watchdog uses
 the monotonic clock.
+
+Panel round 4 (2026-11-29): agy. The end-to-end walkthrough reached its last step and the day-one
+implementer seat found nothing blocking. 1 finding, folded: at the floor, cameras in fallback are paused
+before any normal segment is deleted, and normal deletion never frees as far as the resume margin.
 
 ### Decided by the owner
 
