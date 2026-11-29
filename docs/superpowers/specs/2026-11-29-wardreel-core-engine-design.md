@@ -519,6 +519,10 @@ above, except as listed here.
 - REJECTED: "a mid-stream resolution change desynchronises the y4m pipe". Measured with FFmpeg 8.0.1: 50
   frames at 320x180 followed by 10 at 640x360, piped as raw H.264, produced exactly 60 output frames of the
   header's size (3,456,417 bytes). The spec's original reason was still wrong and is corrected in section 7.1.
+- DISCARDED-BELOW-FLOOR (round 6): a closed fallback segment that is being played when the floor is reached
+  is skipped, so one normal segment can be deleted while it still exists. This follows from the rule in
+  section 6.4, "A file that cannot be deleted because it is in use is skipped and retried on the next run";
+  the fallback segment is deleted on the next run once playback releases it. Accepted as is.
 
 Panel round 2 (2026-11-29): agy, with seats auditing the round 1 fixes, test coverage and rules that could be
 satisfied without effect. All 23 findings were folded. Three refined section 6.6 without changing what the
@@ -537,6 +541,10 @@ before any normal segment is deleted, and normal deletion never frees as far as 
 Panel round 5 (2026-11-29): agy, sections 6.4 and 6.6 only, tracing three disc-full scenarios with literal
 values. Two scenarios ended cleanly. 1 finding, folded: a camera paused at the floor has its open fallback
 segment closed and deleted before any normal segment is considered.
+
+Panel round 6 (2026-11-29): agy, run at the round cap by the owner's choice, sections 6.4 and 6.6 only, asked
+to break three stated invariants. No findings; one below-floor observation, recorded under Stand-downs. The
+review closed clean.
 
 ### Decided by the owner
 
