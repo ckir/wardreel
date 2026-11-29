@@ -1663,6 +1663,104 @@ func TestStopsPromptlyWhenCameraNeverAnswers(t *testing.T) {
 	}
 }
 
+// countingContext counts the cancellation hooks registered on it and how many
+// of them were released. context.AfterFunc calls a context's own AfterFunc
+// method when it has one, but only if it cannot find a standard cancellable
+// context underneath, which it checks by comparing Done channels. So this
+// type has a Done channel of its own.
+type countingContext struct {
+	context.Context
+	done       chan struct{}
+	mu         sync.Mutex
+	registered int
+	released   int
+}
+
+// newCountingContext returns a live context and the function that ends it.
+func newCountingContext() (*countingContext, context.CancelFunc) {
+	inner, cancel := context.WithCancel(context.Background())
+	c := &countingContext{Context: inner, done: make(chan struct{})}
+	go func() {
+		<-inner.Done()
+		close(c.done)
+	}()
+	return c, cancel
+}
+
+func (c *countingContext) Done() <-chan struct{} { return c.done }
+
+func (c *countingContext) AfterFunc(f func()) (stop func() bool) {
+	c.mu.Lock()
+	c.registered++
+	c.mu.Unlock()
+	inner := context.AfterFunc(c.Context, f)
+	var once sync.Once
+	return func() bool {
+		once.Do(func() {
+			c.mu.Lock()
+			c.released++
+			c.mu.Unlock()
+		})
+		return inner()
+	}
+}
+
+// The supervisor calls RunOnce again and again on one long-lived context.
+// Every hook RunOnce registers on that context must be released when it
+// returns, or each failed connection would leave one behind for good.
+func TestReleasesItsCancellationHooksOnEveryReturn(t *testing.T) {
+	check := func(name string, ctx *countingContext) {
+		t.Helper()
+		ctx.mu.Lock()
+		defer ctx.mu.Unlock()
+		if ctx.registered == 0 {
+			t.Fatalf("%s: no hook was registered, so the test proves nothing", name)
+		}
+		if ctx.released != ctx.registered {
+			t.Fatalf("%s: %d hooks registered, %d released", name, ctx.registered, ctx.released)
+		}
+	}
+
+	// A camera that accepts the connection and hangs up at once: RunOnce
+	// returns early, after its first hook is in place.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	hungUp, cancelHungUp := newCountingContext()
+	defer cancelHungUp()
+	if err = RunOnce(hungUp, Config{URL: "rtsp://" + ln.Addr().String() + "/s", Clock: func() time.Duration { return 0 }}, &collector{}); err == nil {
+		t.Fatal("no error from a camera that hangs up")
+	}
+	check("camera that hangs up", hungUp)
+
+	// A camera that plays but sends nothing decodable: RunOnce returns after playing.
+	clip := testclip.Make(t, media.H264)
+	srv, err := rtsptest.StartWith(rtsptest.Options{Addr: "127.0.0.1:0", Path: clip, Codec: media.H264, FPS: 10, SkipKeyframes: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	silent, cancelSilent := newCountingContext()
+	defer cancelSilent()
+	began := time.Now()
+	err = RunOnce(silent, Config{URL: srv.URL(), StartTimeout: time.Second, Clock: func() time.Duration { return time.Since(began) }}, &collector{})
+	if !errors.Is(err, ErrNoPicture) {
+		t.Fatalf("RunOnce = %v, want ErrNoPicture", err)
+	}
+	check("stream without keyframes", silent)
+}
+
 func TestHasPicture(t *testing.T) {
 	if hasPicture([][]byte{{0x67, 1}, {0x68, 2}}, media.H264) {
 		t.Fatal("parameter sets alone reported as a picture")
@@ -1833,6 +1931,10 @@ func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
 	// Closing the client is what interrupts a request that is waiting on the
 	// camera; without this a cancelled context would wait out the timeout.
 	stop := context.AfterFunc(ctx, c.Close)
+	// Released on every return. The context outlives this call (the
+	// supervisor reuses it for each reconnect), so a hook left behind would
+	// stay registered, holding this client, for as long as the camera runs.
+	defer stop()
 
 	desc, _, err := c.Describe(u)
 	if err != nil {
@@ -2046,7 +2148,7 @@ func mergeParams(p media.Params, au [][]byte) (media.Params, bool) {
 
 Run: `go test ./internal/ingest/ -count=1 -v 2>&1 | grep -E "^(--- |ok|FAIL|PASS)"`
 
-Expected: `--- PASS` for all fifteen tests, then `ok`:
+Expected: `--- PASS` for all sixteen tests, then `ok`:
 
 ```
 TestReadsH264WithParametersInTheirOwnUnit
@@ -2058,6 +2160,7 @@ TestReadsH265
 TestUnreachableCameraFails
 TestStreamWithoutKeyframesTimesOut
 TestStopsPromptlyWhenCameraNeverAnswers
+TestReleasesItsCancellationHooksOnEveryReturn
 TestHasPicture
 TestWithParamsAddsThemOnlyWhenMissing
 TestBadAddressFails
@@ -3935,6 +4038,7 @@ Every row below must name a test that exists and passes. Run `go test ./... -cou
 | An unreachable camera is an error, not a hang | `ingest.TestUnreachableCameraFails` |
 | A camera that sends nothing decodable is reported | `ingest.TestStreamWithoutKeyframesTimesOut` |
 | Stopping does not wait for a silent camera | `ingest.TestStopsPromptlyWhenCameraNeverAnswers` |
+| A failed connection leaves nothing registered on the long-lived context | `ingest.TestReleasesItsCancellationHooksOnEveryReturn` |
 | File path and name; no characters Windows forbids | `segment.TestFileNameAndLayout` |
 | A file is dated by when its video arrived | `segment.TestFileIsDatedByArrivalOfItsFirstPicture` |
 | Picture durations are exact when the next keyframe is known | `segment.TestLastPictureLastsUntilTheNextKeyframe` |
@@ -3988,6 +4092,10 @@ Panel round 2 (2026-11-29), agy, auditing the round 1 fixes, hunting data races 
 - Confirmed and fixed: Task 1 relied on a file that was not committed. `.claude/recommended-tools.json` is now committed with this plan, and Task 1 expects a clean tree.
 - Fixed: how long video flowed on a connection is now measured on the monotonic clock, from the first unit to the latest, so a system clock change or a connection that sent one picture and went silent cannot reset the reconnect delay.
 - Hardened: `ingest` no longer registers its packet callback while its own cancellation hook could be closing the client.
+
+Panel round 3 (2026-11-29), agy, auditing the round 2 changes and reading the file handling, signals and shell commands for Linux and macOS: 1 finding, nothing platform-specific.
+
+- Confirmed by a failing test and fixed: the round 2 rearrangement of the cancellation hook had dropped its release on early returns, so a camera that hung up after connecting left one hook registered per attempt (the test counted 1 registered, 0 released). The release is deferred again.
 
 ### Stand-downs
 
