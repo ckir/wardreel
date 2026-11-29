@@ -27,6 +27,11 @@ around the fragments already written, it seeks in all three browsers tested
 just as the control does. The same index appended at the end of the file
 instead is a poor substitute: Firefox had to be sent the whole file first.
 
+If the slot for that index is reserved in front of the first index instead of
+behind it, the finished file has the conventional order (`ftyp`, index, unused
+box, media) and the first index is never touched. That file also seeks in all
+three browsers like the control, with and without B-frames.
+
 ## Method
 
 The plan's first version of this experiment used a 30-second, 180 KB file and
@@ -61,6 +66,29 @@ below replaced it.
 
   FFmpeg reads 600 pictures and 60.000 seconds from each of the three, with no
   decode errors.
+- **Two more files made without FFmpeg**, to test a variant of the last
+  layout in which the slot is reserved in front of the first index:
+  - the file as it would look while it is still being written: `ftyp`, a
+    122,880-byte unused box (the slot), a 16-byte unused box, the first index,
+    then the fragments;
+  - the same file finalised: the 3,290-byte ordinary index and a filler box
+    written into the slot, and the 16-byte box turned into the header of one
+    media box that wraps the first index and every fragment. The two files
+    differ in 3,346 bytes. Nothing else moves or changes.
+
+  FFmpeg reads 600 pictures and 60.000 seconds from both, with no decode
+  errors.
+- **B-frames.** wardreel's test camera stamps packets in the order it sends
+  them and so cannot serve a clip that has B-frames. This material therefore
+  does not come from `wardreel record`. FFmpeg encoded a 60-second, 1920x1080
+  clip at 10 pictures per second with two B-frames between reference pictures
+  and wrote it fragmented, one fragment per keyframe group (27.8 MB, 30
+  fragments). Two files were made from that one: a control
+  (`ffmpeg -c copy -movflags +faststart`), and the finalised layout just
+  described, whose 6,490-byte index carries a display-offset table (`ctts`,
+  version 0) and an edit list (`elst`), as FFmpeg's own index does. FFmpeg
+  reads the same 600 display times from the control and from the finalised
+  file.
 - **Tool.** `internal/tools/seekcheck` serves one file and a page. The page
   seeks to 31.2, 6.6, 52.2 and 16.2 seconds in that order, allows 20 seconds
   per seek, and requires each to land within 1.5 seconds of the target with a
@@ -135,7 +163,83 @@ What the logs show about each browser:
 Firefox updated itself from 151.0.2 to 161.0 during the experiment. An earlier
 round, run on 151.0.2 with an earlier version of the page, gave the same
 outcome for the two files it covered: the control passed and wardreel's file
-did not (Firefox reported its length as 1.6 seconds).
+did not (Firefox reported its length as 1.6 seconds). Nothing stopped the
+browser from updating itself; whoever repeats this should fix the browser
+versions first.
+
+## Results: H.264, slot reserved in front of the first index
+
+The same recording, browsers and tool as above.
+
+| File | Browser | Result | Requests completed before it reported a length | Sent before the first seek | Seek times (ms) |
+|---|---|---|---|---|---|
+| Finalised in place, index first | Chrome | Pass | 0 | 0.9 MB (3%) | 1983, 706, 478, 284 |
+| Finalised in place, index first | Edge | Pass | 0 | 1.6 MB (6%) | 378, 437, 262, 333 |
+| Finalised in place, index first | Firefox | Pass | 0 | 5.9 MB (20%) | 1346, 808, 307, 331 |
+| Still open, slot in front of the first index | Chrome | Pass | 31 | 11.3 MB (39%) | 613, 705, 288, 599 |
+| Still open, slot in front of the first index | Edge | Pass | 31 | 7.8 MB (26%) | 719, 423, 228, 187 |
+| Still open, slot in front of the first index | Firefox | **Fail** | 0 | 6.0 MB (20%) | landed at 12 s |
+
+The finalised file's top-level boxes are `ftyp`, `moov`, `free`, `mdat`, the
+same order as the control's, and all three browsers treat it like the control.
+The open file behaves as wardreel's fragmented files do today: the unused
+boxes in front of the first index change nothing, for better or for worse.
+
+## Results: H.264 with B-frames
+
+| File | Browser | Result | Requests completed before it reported a length | Sent before the first seek | Seek times (ms) |
+|---|---|---|---|---|---|
+| Control, ordinary MP4 | Chrome | Pass | 0 | 2.2 MB (8%) | 1824, 585, 465, 331 |
+| Control, ordinary MP4 | Edge | Pass | 0 | 1.5 MB (6%) | 410, 462, 257, 266 |
+| Control, ordinary MP4 | Firefox | Pass | 0 | 7.4 MB (27%) | 1347, 1048, 417, 471 |
+| Finalised in place, index first | Chrome | Pass | 0 | 0.7 MB (3%) | 2031, 714, 744, 521 |
+| Finalised in place, index first | Edge | Pass | 0 | 1.3 MB (5%) | 438, 405, 251, 288 |
+| Finalised in place, index first | Firefox | Pass | 0 | 4.7 MB (17%) | 1852, 869, 507, 794 |
+| The same with an empty keyframe table | Chrome | Called a pass; not usable | 0 | 1.1 MB (4%) | 8125, 1620, 11657, 3935 |
+| The same with an empty keyframe table | Edge | Called a pass; not usable | 0 | 2.1 MB (8%) | 7959, 1468, 11025, 3794 |
+| The same with an empty keyframe table | Firefox | **False pass** | 0 | 2.1 MB (8%) | 16, 16, 7, 9 |
+
+### A fault the tool did not catch
+
+The last three rows are a mistake that is recorded because of what it showed.
+
+The first B-frame file the throwaway program produced had an empty keyframe
+table. The program took each picture's keyframe flag from `mediacommon`'s
+fragment reader. That reader takes the flag from the picture's own entry or,
+when there is none, from the fragment's default (`fmp4/parts.go`, lines 161
+to 167 at v2.10.0). FFmpeg marks a fragment's keyframe a third way, with a
+flag for the first picture of the run, which the reader does not look at, so
+every picture came back as not a keyframe. Fragments written by wardreel
+carry the flag on every picture and are read correctly: 30 keyframes of 30.
+
+`seekcheck` called that file a pass in all three browsers. It was not one:
+
+- Chrome and Edge decoded from the start of the file on every seek, at about
+  a quarter of a second per second of video: 8.1 seconds to reach 31.2
+  seconds, 11.7 seconds to reach 52.2 seconds.
+- Firefox reported each seek done within 16 ms, with a picture ready, when
+  8% of the file had been sent. It cannot have had the picture it claimed.
+
+A pass from this tool therefore means that the browser reported the seek done
+at the right time. It does not prove that the right picture was shown, and it
+allows a seek to take up to 20 seconds.
+
+Every pass in this record was checked again against the server's byte counts
+for that reason. The shortest seek in any of them took 151 ms, and when the
+first seek was reported done the server had sent between 10% and 100% of the
+file (67% or more to Firefox, which in these runs fetched from shortly before
+the target to the end of the file). None of them looks like the faulty file.
+The program now reads keyframes from the pictures themselves and refuses to
+write an empty table. The corrected file is the one in the table.
+
+Two things follow for wardreel:
+
+- The recorder must build its keyframe table from its own record of what it
+  wrote. Repair after a crash has only the fragments on disc to go on, so it
+  needs a test that a repaired file has the same keyframe table as one closed
+  normally.
+- `seekcheck` must check the picture that is actually presented, and how long
+  a seek takes, before it is used to accept files written by the recorder.
 
 ## Results: H.265
 
@@ -157,6 +261,13 @@ about seeking. H.265 seeking is therefore **not determined**.
   fragments and so the requests Chrome and Edge make.
 - **A slow or remote connection.** Everything ran against a server on the same
   machine.
+- **B-frames from a camera, through the recorder.** The B-frame files were
+  encoded and fragmented by FFmpeg, not received over RTSP and written by
+  wardreel.
+- **An index that also describes an audio track.** None of the files has
+  audio.
+- **A file larger than 4 GiB**, which needs the wider form of the offset
+  table.
 
 ## Decision
 
@@ -179,6 +290,13 @@ What the measurements say about the options:
   part-way leaves a file that can still be recovered from its fragments. The
   file measured here was assembled afterwards by a throwaway program; a
   recorder doing this as it closes a file has not been built or tested.
+
+  Reserving the slot in front of the first index is a variant of the same
+  idea. The finished file then has its boxes in the conventional order, the
+  first index is never modified, and the last write that turns the file into
+  an ordinary MP4 is about 40 bytes at the very start of the file. It measured
+  the same as the control, with and without B-frames. The slot was 122,880
+  bytes here (0.4% of a 29 MB file).
 - **Patching in place with the index at the end** passes but is not a good
   choice: Chrome and Edge make one request per box to find the index, and
   Firefox had to be sent the whole file.
