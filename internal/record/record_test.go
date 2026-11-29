@@ -1,0 +1,180 @@
+package record
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"os/exec"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ckir/wardreel/internal/media"
+	"github.com/ckir/wardreel/internal/ringbuf"
+	"github.com/ckir/wardreel/internal/rtsptest"
+	"github.com/ckir/wardreel/internal/segment"
+	"github.com/ckir/wardreel/internal/testclip"
+)
+
+func TestRejectsBadOptions(t *testing.T) {
+	cases := map[string]Options{
+		"no address":      {Dir: "x", Camera: "cam1"},
+		"no folder":       {URL: "rtsp://h/s", Camera: "cam1"},
+		"empty name":      {URL: "rtsp://h/s", Dir: "x"},
+		"path in name":    {URL: "rtsp://h/s", Dir: "x", Camera: "../etc"},
+		"space in name":   {URL: "rtsp://h/s", Dir: "x", Camera: "front door"},
+		"too long a name": {URL: "rtsp://h/s", Dir: "x", Camera: string(make([]byte, 65))},
+	}
+	for name, o := range cases {
+		if err := Run(context.Background(), o); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+}
+
+func TestNextDelay(t *testing.T) {
+	const lo, hi = time.Second, 60 * time.Second
+	// Repeated failures double the wait up to the limit.
+	cur := lo
+	var waits []time.Duration
+	for i := 0; i < 8; i++ {
+		var wait time.Duration
+		wait, cur = nextDelay(cur, lo, hi, 0)
+		waits = append(waits, wait)
+	}
+	want := []time.Duration{1, 2, 4, 8, 16, 32, 60, 60}
+	for i, w := range want {
+		if waits[i] != w*time.Second {
+			t.Fatalf("waits = %v, want %v seconds", waits, want)
+		}
+	}
+	// A connection that delivered video for long enough starts again from the minimum.
+	if wait, next := nextDelay(32*time.Second, lo, hi, stableAfter); wait != lo || next != 2*lo {
+		t.Fatalf("after a stable connection: wait %s, next %s; want %s and %s", wait, next, lo, 2*lo)
+	}
+	// One that took a long time to fail without delivering video does not.
+	if wait, _ := nextDelay(32*time.Second, lo, hi, 0); wait != 32*time.Second {
+		t.Fatalf("after a slow failure: wait %s, want 32s", wait)
+	}
+	if wait, _ := nextDelay(32*time.Second, lo, hi, stableAfter-time.Millisecond); wait != 32*time.Second {
+		t.Fatalf("after a short-lived connection: wait %s, want 32s", wait)
+	}
+}
+
+func TestSessionMeasuresHowLongVideoFlowed(t *testing.T) {
+	s := &session{Buffer: ringbuf.New(time.Hour, 1<<20)}
+	if got := s.streamed(); got != 0 {
+		t.Fatalf("before any video: %s, want 0", got)
+	}
+	s.Push(media.Unit{Arrival: 5 * time.Second, Keyframe: true, NALUs: [][]byte{{1}}})
+	if got := s.streamed(); got != 0 {
+		t.Fatalf("after one picture: %s, want 0 (one picture is not a stream)", got)
+	}
+	s.Push(media.Unit{Arrival: 17 * time.Second, NALUs: [][]byte{{1}}})
+	if got := s.streamed(); got != 12*time.Second {
+		t.Fatalf("streamed = %s, want 12s", got)
+	}
+}
+
+// collectSegments returns an OnSegment callback and a way to read what it has seen.
+func collectSegments() (func(segment.Info), func() []segment.Info) {
+	var mu sync.Mutex
+	var infos []segment.Info
+	add := func(i segment.Info) {
+		mu.Lock()
+		infos = append(infos, i)
+		mu.Unlock()
+	}
+	get := func() []segment.Info {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]segment.Info(nil), infos...)
+	}
+	return add, get
+}
+
+// waitFor polls until cond is true, failing the test after limit.
+func waitFor(t *testing.T, limit time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %s waiting for %s", limit, what)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestRecordsAcrossACameraRestart drops the camera mid-stream and brings it
+// back on the same address. Recording must resume, and no file may span the gap.
+func TestRecordsAcrossACameraRestart(t *testing.T) {
+	clip := testclip.Make(t, media.H264)
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe not found; skipping")
+	}
+
+	srv, err := rtsptest.Start(clip, media.H264, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, url := srv.Addr(), srv.URL()
+
+	add, get := collectSegments()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Options{
+			URL: url, Dir: t.TempDir(), Camera: "cam1", SegmentLen: time.Minute,
+			Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+			RetryMin: 200 * time.Millisecond, RetryMax: 400 * time.Millisecond,
+			OnSegment: add,
+		})
+	}()
+
+	// Let the first session record for a while, then drop the camera. The
+	// file for the first session is closed when the drop is noticed.
+	time.Sleep(3 * time.Second)
+	srv.Close()
+	waitFor(t, 20*time.Second, "the first session's file to close", func() bool { return len(get()) == 1 })
+
+	// Bring the camera back on the same address. Another process may hold the
+	// port for a moment, so keep trying.
+	var srv2 *rtsptest.Server
+	waitFor(t, 10*time.Second, "the camera's address to be free again", func() bool {
+		srv2, err = rtsptest.StartOn(addr, clip, media.H264, 10)
+		return err == nil
+	})
+	defer srv2.Close()
+
+	// Stop once the second session has been recording for a few seconds. Its
+	// file closes on shutdown.
+	time.Sleep(4 * time.Second)
+	cancel()
+	if err = <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	infos := get()
+	if len(infos) != 2 {
+		t.Fatalf("files = %d, want 2 (one per camera session)", len(infos))
+	}
+	for n, i := range infos {
+		codec, frames := testclip.Probe(t, i.Path)
+		t.Logf("%s: %s, %d frames, %s", i.Path, codec, frames, i.Duration)
+		if codec != "h264" || frames < 1 {
+			t.Errorf("file %d: codec %q, %d frames", n, codec, frames)
+		}
+		if i.Damaged {
+			t.Errorf("file %d is reported damaged", n)
+		}
+		// Each session lasted a few seconds. A file spanning the gap would be
+		// longer than both together.
+		if i.Duration > 6*time.Second {
+			t.Errorf("file %d lasts %s: it spans the gap", n, i.Duration)
+		}
+	}
+	if !infos[1].Start.After(infos[0].Start) {
+		t.Errorf("the second file (%s) does not start after the first (%s)", infos[1].Start, infos[0].Start)
+	}
+}

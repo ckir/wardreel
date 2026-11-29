@@ -1,0 +1,208 @@
+// Package record runs one camera: it keeps the stream connected and writes
+// what arrives to segment files, continuously.
+package record
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"regexp"
+	"sync/atomic"
+	"time"
+
+	"github.com/ckir/wardreel/internal/ingest"
+	"github.com/ckir/wardreel/internal/media"
+	"github.com/ckir/wardreel/internal/ringbuf"
+	"github.com/ckir/wardreel/internal/segment"
+)
+
+// Options configure Run.
+type Options struct {
+	URL         string
+	UDP         bool
+	Dir         string             // storage folder
+	Camera      string             // letters, digits, '-' and '_' only
+	SegmentLen  time.Duration      // default 60 s
+	BufferSpan  time.Duration      // default 15 s
+	BufferBytes int                // default 64 MiB
+	Log         *slog.Logger       // default slog.Default()
+	OnSegment   func(segment.Info) // called after each file is closed; may be nil
+	RetryMin    time.Duration      // first reconnect delay, default 1 s
+	RetryMax    time.Duration      // largest reconnect delay, default 60 s
+}
+
+var cameraName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// stableAfter is how long video must have been arriving for the reconnect
+// delay to start again from RetryMin.
+const stableAfter = 10 * time.Second
+
+func (o *Options) defaults() error {
+	if o.URL == "" {
+		return fmt.Errorf("record: no stream address")
+	}
+	if o.Dir == "" {
+		return fmt.Errorf("record: no storage folder")
+	}
+	if !cameraName.MatchString(o.Camera) {
+		return fmt.Errorf("record: camera name %q must be 1 to 64 letters, digits, '-' or '_'", o.Camera)
+	}
+	if o.SegmentLen <= 0 {
+		o.SegmentLen = 60 * time.Second
+	}
+	if o.BufferSpan <= 0 {
+		o.BufferSpan = 15 * time.Second
+	}
+	if o.BufferBytes <= 0 {
+		o.BufferBytes = 64 << 20
+	}
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
+	if o.RetryMin <= 0 {
+		o.RetryMin = time.Second
+	}
+	if o.RetryMax < o.RetryMin {
+		o.RetryMax = 60 * time.Second
+	}
+	return nil
+}
+
+// nextDelay decides how long to wait before reconnecting. cur is the delay
+// that would apply now; streamed is how long video arrived on the connection
+// that just ended. It returns the wait to use and the delay for next time.
+// A connection that delivered video for stableAfter starts again from lo;
+// one that failed sooner, however long it took to fail, doubles up to hi.
+func nextDelay(cur, lo, hi, streamed time.Duration) (wait, next time.Duration) {
+	if streamed >= stableAfter {
+		cur = lo
+	}
+	return cur, min(cur*2, hi)
+}
+
+// session is the sink for one connection. It notes the arrival times of the
+// first and the latest unit, on the server's monotonic clock, so a change to
+// the system clock cannot distort them.
+type session struct {
+	*ringbuf.Buffer
+	first atomic.Int64 // arrival of the first unit in nanoseconds, plus one; 0 if none
+	last  atomic.Int64 // arrival of the latest unit in nanoseconds, plus one
+}
+
+func (s *session) Push(u media.Unit) {
+	at := int64(u.Arrival) + 1
+	s.first.CompareAndSwap(0, at)
+	s.last.Store(at)
+	s.Buffer.Push(u)
+}
+
+// streamed reports for how long video arrived on this connection: the time
+// from its first unit to its latest. A connection that delivered one picture
+// and then went silent has streamed for no time at all.
+func (s *session) streamed() time.Duration {
+	first := s.first.Load()
+	if first == 0 {
+		return 0
+	}
+	return time.Duration(s.last.Load() - first)
+}
+
+// Run records until ctx ends. It returns nil on a clean stop.
+func Run(ctx context.Context, o Options) error {
+	if err := o.defaults(); err != nil {
+		return err
+	}
+	log := o.Log.With("camera", o.Camera)
+
+	start := time.Now()
+	clock := func() time.Duration { return time.Since(start) }
+	buf := ringbuf.New(o.BufferSpan, o.BufferBytes)
+	gops, cancelSub := buf.Subscribe(16)
+	w := &segment.Writer{Dir: o.Dir, Camera: o.Camera, MaxLen: o.SegmentLen, OnClose: o.OnSegment,
+		// The wall-clock time of something that arrived at monotonic time a.
+		Wall: func(a time.Duration) time.Time { return time.Now().Add(a - clock()) }}
+
+	write := func(g ringbuf.GOP) {
+		if err := w.WriteGOP(g.Params, g.Units, g.NextDTS, g.HasNext); err != nil {
+			log.Error("segment write failed; closing the file", "err", err)
+			if cerr := w.Close(); cerr != nil {
+				log.Error("segment close failed", "err", cerr)
+			}
+		}
+	}
+
+	rotate := make(chan chan struct{})
+	writerDone := make(chan error, 1)
+	go func() {
+		var lastClose error // result of the most recent end-of-session close
+		for {
+			select {
+			case g, ok := <-gops:
+				if !ok {
+					writerDone <- errors.Join(lastClose, w.Close())
+					return
+				}
+				write(g)
+			case ack := <-rotate:
+				// Write whatever is already queued, then end the file: the
+				// camera session is over and its clock will start again.
+			drain:
+				for {
+					select {
+					case g, ok := <-gops:
+						if !ok {
+							break drain
+						}
+						write(g)
+					default:
+						break drain
+					}
+				}
+				if lastClose = w.Close(); lastClose != nil {
+					log.Error("segment close failed", "err", lastClose)
+				}
+				close(ack)
+			}
+		}
+	}()
+
+	delay := o.RetryMin
+	for ctx.Err() == nil {
+		s := &session{Buffer: buf}
+		drops, lastDrop := 0, ""
+		err := ingest.RunOnce(ctx, ingest.Config{
+			URL: o.URL, UDP: o.UDP, Clock: clock,
+			OnDrop: func(reason string) { drops++; lastDrop = reason },
+		}, s)
+
+		buf.Flush()
+		ack := make(chan struct{})
+		rotate <- ack
+		<-ack
+
+		if drops > 0 {
+			log.Warn("pictures were discarded on this connection", "count", drops, "last_reason", lastDrop)
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		var wait time.Duration
+		wait, delay = nextDelay(delay, o.RetryMin, o.RetryMax, s.streamed())
+		log.Warn("stream ended; reconnecting", "err", err, "retry_in", wait)
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+		}
+	}
+
+	cancelSub()
+	err := <-writerDone
+	if st := buf.Stats(); st.Dropped > 0 || st.Aborted > 0 {
+		log.Warn("video was lost in the buffer", "groups_writer_missed", st.Dropped, "groups_over_byte_cap", st.Aborted)
+	}
+	if err != nil {
+		return fmt.Errorf("record: %w", err)
+	}
+	return nil
+}
