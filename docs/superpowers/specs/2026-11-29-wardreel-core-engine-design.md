@@ -88,7 +88,8 @@ Rules that every component obeys:
    connection per configured stream (so two for a camera with a sub-stream) and no consumer opens its own.
    All streams are stamped by the same server clock.
 2. **Degradation.** If FFmpeg is missing or a child dies, motion is reported unavailable and cameras in motion
-   mode record continuously until it returns. Recording and live view never depend on FFmpeg.
+   mode follow their fallback setting (section 6.6) until it returns: by default they record continuously,
+   within a cap. Recording and live view never depend on FFmpeg.
 3. **Isolation.** A slow consumer drops its own data. It never blocks `ingest` or `recorder`.
 4. **API only.** The web UI talks to the server only through the HTTP API.
 
@@ -148,7 +149,7 @@ recordings is configured separately and may be a network share.
 | `cameras` | Name, enabled flag, removed flag, recording mode, retention limits, motion settings |
 | `streams` | Per camera: role (main or sub), RTSP address without credentials, user name, password, transport |
 | `zones` | Per camera: name, polygon points as fractions of picture size, include or exclude |
-| `segments` | Camera, file path, start time (UTC), duration, size, state (open, closed, damaged) |
+| `segments` | Camera, file path, start time (UTC), duration, size, state (open, closed, damaged), fallback flag |
 | `events` | Camera, zone name (copied, so deleting a zone keeps its history), start, end, peak score |
 
 Segment identifiers are not stable across a `reindex`; nothing stored refers to a segment by identifier.
@@ -197,6 +198,30 @@ The API returns segments and events for a camera and time range and serves segme
 requests. Files are addressed by segment identifier, never by path. The browser plays the files directly, one
 after another; a brief pause between consecutive files is accepted in this release. The segment currently
 being written is not offered for playback until it closes.
+
+### 6.6 Fallback recording while motion detection is unavailable
+
+Applies to cameras in motion mode when motion detection is unavailable for any reason.
+
+- Per-camera setting: record continuously (default) or pause recording.
+- Segments written in this state carry the fallback flag.
+- Cap per camera: fallback footage is limited to the most recent 24 hours (configurable) and, if the camera
+  has a size limit, to 25% of that limit. Beyond the cap, retention deletes that camera's oldest fallback
+  segments, so fallback footage replaces itself and not normal recordings.
+- At the free-space floor, retention deletes closed fallback segments first, oldest first across all cameras,
+  before any normal segment. If none remain and writing would breach the floor, fallback recording pauses for
+  that camera; normal recordings are not deleted to make room for fallback footage.
+- When motion detection returns, the camera resumes motion mode at the next segment boundary. Existing
+  fallback segments stay until the cap or normal retention removes them.
+- Status shows, per affected camera, that motion is unavailable and why, and either "continuous fallback"
+  with its start time and usage against the cap, or "paused". The cameras and system pages show a warning.
+
+Known gaps, accepted for this release: a recorder already at the free-space floor whose cameras have no size
+limits pauses fallback at once, so the outage is not recorded; and an outage unnoticed for longer than the cap
+loses its earliest footage. There are no alerts until sub-project 4. The 24 hours and 25% are unmeasured
+starting values.
+
+### 6.7 Seeking
 
 Seeking inside a segment must work in current Chrome, Firefox and Safari. Whether browsers seek correctly in
 the fragmented files as written is unverified (section 12). If they do not, closed segments are finalised
@@ -363,7 +388,7 @@ log.
 | Free space at the floor | Retention runs at once. If it cannot free enough, recording pauses with a status error and resumes automatically when space returns. |
 | Segment write error | Segment closed and marked damaged; a new one is attempted. |
 | Storage folder missing or unwritable (unplugged drive, lost network share) | At start-up wardreel still starts, with recording paused and a system status error. Mid-run it is treated as repeated write errors: recording pauses and retries every 10 seconds. Live view continues. |
-| FFmpeg missing or child dies | Restart with increasing delay. Motion reported unavailable; motion-mode cameras record continuously meanwhile. |
+| FFmpeg missing, child dies or hangs | Restart with increasing delay (a hung child is killed by the watchdog first). Motion reported unavailable; motion-mode cameras follow their fallback setting within its cap (section 6.6). |
 | Slow browser or decoder | That consumer drops its own data. |
 | System clock jump | Durations use the monotonic clock. The timeline tolerates overlapping or out-of-order wall-clock times. |
 | Crash or power loss | Open segments repaired at start-up from file contents. |
@@ -418,9 +443,8 @@ above, except as listed here.
   frames at 320x180 followed by 10 at 640x360, piped as raw H.264, produced exactly 60 output frames of the
   header's size (3,456,417 bytes). The spec's original reason was still wrong and is corrected in section 7.1.
 
-### Referred to the owner
+### Decided by the owner
 
-- When FFmpeg is unavailable, cameras in motion mode record continuously (section 5, rule 2). Continuous
-  recording uses far more disc, so a long FFmpeg outage could make retention delete older motion recordings
-  sooner. This was an approved design rule, so it is the owner's call whether to keep it, cap it or make it a
-  per-camera choice.
+- Unbounded continuous recording during an FFmpeg outage could make retention delete older motion recordings.
+  The driver and agy negotiated the bounded fallback in section 6.6 (per-camera setting, tagged segments,
+  cap, fallback deleted first at the floor); the owner approved it on 2026-11-29.
