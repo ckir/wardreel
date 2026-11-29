@@ -1,0 +1,354 @@
+// Package rtsptest is an in-process RTSP server that plays an Annex-B clip
+// in a loop. It exists only for tests.
+package rtsptest
+
+import (
+	"fmt"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/bluenviron/gortsplib/v5"
+	"github.com/bluenviron/gortsplib/v5/pkg/base"
+	"github.com/bluenviron/gortsplib/v5/pkg/description"
+	"github.com/bluenviron/gortsplib/v5/pkg/format"
+	"github.com/pion/rtp"
+
+	"github.com/ckir/wardreel/internal/media"
+)
+
+// Options describe the camera to imitate.
+type Options struct {
+	Addr  string      // listen address; "127.0.0.1:0" picks a free port
+	Path  string      // Annex-B file; every picture must begin with an access unit delimiter
+	Codec media.Codec // codec of the file
+	FPS   int         // pictures sent per second
+
+	// ParamsInSDPOnly announces the parameter sets in the session description
+	// and removes them from the stream, as some cameras do.
+	ParamsInSDPOnly bool
+
+	// ParamsInOwnUnit sends each keyframe's parameter sets as an access unit
+	// of their own, just before the keyframe and with its timestamp, as some
+	// cameras do.
+	ParamsInOwnUnit bool
+
+	// SkipKeyframes never sends a keyframe, imitating a camera whose stream
+	// cannot be decoded.
+	SkipKeyframes bool
+}
+
+// frame is one access unit to send. together marks a unit sent in the same
+// tick and with the same timestamp as the one after it.
+type frame struct {
+	au       [][]byte
+	together bool
+}
+
+// Server serves one stream at URL().
+type Server struct {
+	srv    *gortsplib.Server
+	stream *gortsplib.ServerStream
+	mu     sync.RWMutex
+	done   chan struct{}
+	wg     sync.WaitGroup
+}
+
+type encoder interface {
+	Encode(au [][]byte) ([]*rtp.Packet, error)
+}
+
+// Start serves the clip at path on a free local port.
+func Start(path string, codec media.Codec, fps int) (*Server, error) {
+	return StartWith(Options{Addr: "127.0.0.1:0", Path: path, Codec: codec, FPS: fps})
+}
+
+// StartOn is Start on a chosen listen address, so a test can stop a server
+// and bring another up where the first one was.
+func StartOn(addr, path string, codec media.Codec, fps int) (*Server, error) {
+	return StartWith(Options{Addr: addr, Path: path, Codec: codec, FPS: fps})
+}
+
+// StartWith starts a server with every option available.
+func StartWith(o Options) (*Server, error) {
+	buf, err := os.ReadFile(o.Path)
+	if err != nil {
+		return nil, err
+	}
+	aus := splitAccessUnits(splitAnnexB(buf), o.Codec)
+	if len(aus) == 0 {
+		return nil, fmt.Errorf("rtsptest: no access units in %s", o.Path)
+	}
+
+	var forma format.Format
+	switch o.Codec {
+	case media.H264:
+		f := &format.H264{PayloadTyp: 96, PacketizationMode: 1}
+		if o.ParamsInSDPOnly {
+			f.SPS, f.PPS = firstOfType(aus, o.Codec, 7), firstOfType(aus, o.Codec, 8)
+		}
+		forma = f
+	case media.H265:
+		f := &format.H265{PayloadTyp: 96}
+		if o.ParamsInSDPOnly {
+			f.VPS, f.SPS, f.PPS = firstOfType(aus, o.Codec, 32), firstOfType(aus, o.Codec, 33), firstOfType(aus, o.Codec, 34)
+		}
+		forma = f
+	default:
+		return nil, fmt.Errorf("rtsptest: unsupported codec %v", o.Codec)
+	}
+	if o.ParamsInSDPOnly {
+		aus = withoutParams(aus, o.Codec)
+	}
+	if o.SkipKeyframes {
+		aus = withoutKeyframes(aus, o.Codec)
+		if len(aus) == 0 {
+			return nil, fmt.Errorf("rtsptest: %s has only keyframes", o.Path)
+		}
+	}
+
+	s := &Server{done: make(chan struct{})}
+	s.mu.Lock()
+	s.srv = &gortsplib.Server{Handler: s, RTSPAddress: o.Addr}
+	if err = s.srv.Start(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	desc := &description.Session{Medias: []*description.Media{{
+		Type:    description.MediaTypeVideo,
+		Formats: []format.Format{forma},
+	}}}
+	s.stream = &gortsplib.ServerStream{Server: s.srv, Desc: desc}
+	if err = s.stream.Initialize(); err != nil {
+		s.mu.Unlock()
+		s.srv.Close()
+		return nil, err
+	}
+	s.mu.Unlock()
+
+	var enc encoder
+	switch f := forma.(type) {
+	case *format.H264:
+		enc, err = f.CreateEncoder()
+	case *format.H265:
+		enc, err = f.CreateEncoder()
+	}
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+
+	frames := make([]frame, 0, len(aus))
+	for _, au := range aus {
+		if o.ParamsInOwnUnit {
+			var params, rest [][]byte
+			for _, n := range au {
+				if isParam(n, o.Codec) {
+					params = append(params, n)
+				} else {
+					rest = append(rest, n)
+				}
+			}
+			if len(params) > 0 && len(rest) > 0 {
+				frames = append(frames, frame{au: params, together: true}, frame{au: rest})
+				continue
+			}
+		}
+		frames = append(frames, frame{au: au})
+	}
+
+	s.wg.Add(1)
+	go s.play(enc, desc.Medias[0], frames, o.FPS)
+	return s, nil
+}
+
+func (s *Server) play(enc encoder, medi *description.Media, frames []frame, fps int) {
+	defer s.wg.Done()
+	tick := time.NewTicker(time.Second / time.Duration(fps))
+	defer tick.Stop()
+	step := uint32(media.ClockRate / fps)
+	var ts uint32
+	for i := 0; ; i++ {
+		f := frames[i%len(frames)]
+		if !(i > 0 && frames[(i-1)%len(frames)].together) {
+			select {
+			case <-s.done:
+				return
+			case <-tick.C:
+			}
+		}
+		pkts, err := enc.Encode(f.au)
+		if err == nil {
+			for _, p := range pkts {
+				p.Timestamp = ts
+				_ = s.stream.WritePacketRTP(medi, p)
+			}
+		}
+		if !f.together {
+			ts += step
+		}
+	}
+}
+
+// Addr is the address the server listens on, as host:port.
+func (s *Server) Addr() string {
+	return s.srv.NetListener().Addr().String()
+}
+
+// URL is the address a client connects to.
+func (s *Server) URL() string {
+	return "rtsp://" + s.Addr() + "/stream"
+}
+
+// Close stops the server.
+func (s *Server) Close() {
+	close(s.done)
+	s.wg.Wait()
+	s.stream.Close()
+	s.srv.Close()
+}
+
+// naluType returns the NAL unit type for the codec.
+func naluType(n []byte, codec media.Codec) byte {
+	if codec == media.H265 {
+		return (n[0] >> 1) & 0x3f
+	}
+	return n[0] & 0x1f
+}
+
+// isParam reports whether a NAL unit is a parameter set.
+func isParam(n []byte, codec media.Codec) bool {
+	t := naluType(n, codec)
+	if codec == media.H265 {
+		return t >= 32 && t <= 34
+	}
+	return t == 7 || t == 8
+}
+
+// isKeyframeNALU reports whether a NAL unit is a slice of a keyframe.
+func isKeyframeNALU(n []byte, codec media.Codec) bool {
+	t := naluType(n, codec)
+	if codec == media.H265 {
+		return t >= 16 && t <= 21
+	}
+	return t == 5
+}
+
+func firstOfType(aus [][][]byte, codec media.Codec, typ byte) []byte {
+	for _, au := range aus {
+		for _, n := range au {
+			if naluType(n, codec) == typ {
+				return n
+			}
+		}
+	}
+	return nil
+}
+
+func withoutParams(aus [][][]byte, codec media.Codec) [][][]byte {
+	out := make([][][]byte, 0, len(aus))
+	for _, au := range aus {
+		var kept [][]byte
+		for _, n := range au {
+			if !isParam(n, codec) {
+				kept = append(kept, n)
+			}
+		}
+		if len(kept) > 0 {
+			out = append(out, kept)
+		}
+	}
+	return out
+}
+
+func withoutKeyframes(aus [][][]byte, codec media.Codec) [][][]byte {
+	var out [][][]byte
+	for _, au := range aus {
+		key := false
+		for _, n := range au {
+			if isKeyframeNALU(n, codec) {
+				key = true
+			}
+		}
+		if !key {
+			out = append(out, au)
+		}
+	}
+	return out
+}
+
+// splitAnnexB cuts an Annex-B byte stream into NAL units at each start code
+// (00 00 01, optionally preceded by further zero bytes). The format is the
+// same for H264 and H265. mediacommon's own parser is not used because it is
+// built for a single access unit and rejects a whole file.
+func splitAnnexB(buf []byte) [][]byte {
+	var out [][]byte
+	start := -1
+	for i := 0; i+2 < len(buf); i++ {
+		if buf[i] != 0 || buf[i+1] != 0 || buf[i+2] != 1 {
+			continue
+		}
+		if start >= 0 {
+			end := i
+			for end > start && buf[end-1] == 0 {
+				end--
+			}
+			out = append(out, buf[start:end])
+		}
+		start = i + 3
+		i += 2
+	}
+	if start >= 0 && start < len(buf) {
+		out = append(out, buf[start:])
+	}
+	return out
+}
+
+// splitAccessUnits groups NAL units into access units at each delimiter.
+func splitAccessUnits(nalus [][]byte, codec media.Codec) [][][]byte {
+	var out [][][]byte
+	var cur [][]byte
+	for _, n := range nalus {
+		if len(n) == 0 {
+			continue
+		}
+		if isDelimiter(n, codec) {
+			if len(cur) > 0 {
+				out = append(out, cur)
+			}
+			cur = nil
+			continue // the delimiter itself is not sent
+		}
+		cur = append(cur, n)
+	}
+	if len(cur) > 0 {
+		out = append(out, cur)
+	}
+	return out
+}
+
+func isDelimiter(n []byte, codec media.Codec) bool {
+	if codec == media.H265 {
+		return naluType(n, codec) == 35
+	}
+	return naluType(n, codec) == 9
+}
+
+// OnDescribe implements gortsplib.ServerHandlerOnDescribe.
+func (s *Server) OnDescribe(_ *gortsplib.ServerHandlerOnDescribeCtx) (*base.Response, *gortsplib.ServerStream, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return &base.Response{StatusCode: base.StatusOK}, s.stream, nil
+}
+
+// OnSetup implements gortsplib.ServerHandlerOnSetup.
+func (s *Server) OnSetup(_ *gortsplib.ServerHandlerOnSetupCtx) (*base.Response, *gortsplib.ServerStream, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return &base.Response{StatusCode: base.StatusOK}, s.stream, nil
+}
+
+// OnPlay implements gortsplib.ServerHandlerOnPlay.
+func (s *Server) OnPlay(_ *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
+	return &base.Response{StatusCode: base.StatusOK}, nil
+}
