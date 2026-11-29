@@ -4097,6 +4097,8 @@ Panel round 3 (2026-11-29), agy, auditing the round 2 changes and reading the fi
 
 - Confirmed by a failing test and fixed: the round 2 rearrangement of the cancellation hook had dropped its release on early returns, so a camera that hung up after connecting left one hook registered per attempt (the test counted 1 registered, 0 released). The release is deferred again.
 
+Panel round 4 (2026-11-29), agy, re-checking that fix and tracing all ten return paths of `ingest.RunOnce` and those of `record.Run` for anything left running, registered or open: no findings. The review closed clean. One point agy could not verify was checked afterwards: in `gortsplib` v5.7.0 `Client.Start` can fail only on option validation (`client.go` lines 664 and 669), before its goroutine starts on line 766, so a failed `Start` leaves nothing behind.
+
 ### Stand-downs
 
 - REJECTED (round 2): "calling the client's `Close` from the cancellation hook, the watchdog and the deferred call at once is unsafe". In `gortsplib` v5.7.0, `client.go` lines 808 to 811, `Close` is `c.ctxCancel()` followed by `<-c.done`: cancelling twice is harmless and any number of callers may wait on a closed channel.
