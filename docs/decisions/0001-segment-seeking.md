@@ -73,7 +73,9 @@ Windows 11. Chrome 158.0.8127.88, Edge 158.0.4370.45, Firefox 161.0.
 | Fragmented + `sidx` at the start | Chrome | Pass | 2 | 2.2 MB (7%) | 723, 592, 366, 298 |
 | Fragmented + `sidx` at the start | Edge | Pass | 2 | 2.4 MB (8%) | 610, 309, 158, 302 |
 | Fragmented + `sidx` at the start | Firefox | **Fail** | 0 | 5.6 MB (19%) | landed at 9.1 s |
-A count of 0 means the browser's first request was still in progress when it reported a length.
+
+A count of 0 means the browser's first request was still in progress when it
+reported a length.
 
 What the logs show about each browser:
 
