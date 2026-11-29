@@ -97,7 +97,11 @@ Rules that every component obeys:
 ### 6.1 Flow for one camera
 
 1. `ingest` connects over RTSP and receives compressed video. Each frame is stamped with the server's
-   monotonic clock on arrival. The camera's clock is not trusted.
+   monotonic clock on arrival. The camera's wall clock is not trusted. Two kinds of time are kept apart:
+   - **Arrival time** (server clock) places video on the timeline, in the index and against motion events.
+   - **Media time** inside a segment file (frame durations, and the decode/presentation offset of B-frames)
+     comes from the RTP timestamps, anchored to arrival time when the RTSP session starts. If the two drift
+     apart by more than 1 second the segment is closed and a new one re-anchored.
 2. Frames enter `ringbuf`, which keeps the most recent 15 seconds by default, grouped by keyframe. The length
    is configurable per camera. Two invariants hold:
    - It always retains at least two complete keyframe groups, growing past the configured length if the
@@ -113,8 +117,16 @@ Rules that every component obeys:
 - Format: fragmented MP4, one fragment per keyframe group, video copied without re-encoding.
 - A new segment file starts on the first keyframe after 60 seconds. Every segment file is self-contained
   (carries its own initialisation data) and playable on its own.
-- Path: `<storage>/<camera-id>/YYYY/MM/DD/HH/<start-time-UTC>.mp4`.
+- Path: `<storage>/<camera-id>/YYYY/MM/DD/HH/<YYYYMMDD>T<HHMMSS>Z-<suffix>.mp4`, where the time is the
+  segment's UTC start and `<suffix>` is a short random token. The name contains no characters that are
+  illegal on Windows. Files are created exclusively (creation fails if the name exists), so a clock that
+  jumps backwards can never overwrite earlier footage.
+- Per camera the recorder is a single state machine. It is recording while any motion event is active or the
+  post-trigger period is running. Overlapping events from several zones extend the same recording. A
+  reach-back never goes earlier than the last frame already written.
 - Continuous mode writes everything. Motion events are still indexed.
+- An event's start time is the stamp of the first frame that exceeded the threshold, not the moment the start
+  delay elapsed.
 - Motion mode: on motion start the recorder writes from the keyframe at or before (event start minus
   pre-trigger minus motion lag bound), taken from `ringbuf`, and continues until motion stop plus the
   post-trigger period. Defaults: pre-trigger 5 seconds, post-trigger 10 seconds. Motion is detected on the
@@ -126,26 +138,45 @@ Rules that every component obeys:
 ### 6.3 Database
 
 One SQLite file in WAL mode, with a schema version and forward-only migrations. All writes go through a single
-writer.
+writer. The database lives in the data folder, which must be on a local disc; the storage folder for
+recordings is configured separately and may be a network share.
 
 | Table | Contents |
 |---|---|
 | `settings` | Global settings, administrator credential hash, schema version |
-| `cameras` | Name, enabled flag, recording mode, retention limits, motion settings |
-| `streams` | Per camera: role (main or sub), RTSP address, credentials |
-| `zones` | Per camera: polygon points as fractions of picture size, include or exclude |
-| `segments` | Camera, file path, start time (UTC), duration (monotonic), size, state (open, closed, damaged) |
-| `events` | Camera, zone, start, end, peak score |
+| `sessions` | Session token hash, created, expires (sessions survive a restart) |
+| `cameras` | Name, enabled flag, removed flag, recording mode, retention limits, motion settings |
+| `streams` | Per camera: role (main or sub), RTSP address without credentials, user name, password, transport |
+| `zones` | Per camera: name, polygon points as fractions of picture size, include or exclude |
+| `segments` | Camera, file path, start time (UTC), duration, size, state (open, closed, damaged) |
+| `events` | Camera, zone name (copied, so deleting a zone keeps its history), start, end, peak score |
+
+Segment identifiers are not stable across a `reindex`; nothing stored refers to a segment by identifier.
+Events relate to recordings by camera and time only.
 
 A segment row is written when its file opens and completed when it closes. At start-up, rows still marked open
-are repaired from the file's actual contents.
+are repaired: the file is scanned and truncated after its last complete fragment.
 
-At start-up the index is also reconciled with the disc: a row whose file is missing is removed, and a file
-with no row is added.
+**Storage marker.** When a storage folder is first configured, wardreel writes a marker file in it holding a
+random identifier that is also stored in the database. If the marker is absent or different (an unmounted
+drive leaving an empty mount point, a wrong folder), the storage is treated as missing (section 9): nothing is
+written there and no reconciliation runs.
+
+With the marker present, start-up reconciles the index with the disc: a row whose file is missing is removed,
+and a file with no row is added.
 
 The files on disc are the source of truth for recordings. `wardreel reindex` rebuilds the `segments` table from
-them. Motion events cannot be rebuilt. The data folder holds a lock file while wardreel is serving; `reindex`
-and a second server instance refuse to run while it is held.
+them. If the database is unusable, `wardreel reindex --new-database` sets it aside and creates a fresh one,
+recreating each camera found on disc as a disabled placeholder named after its folder. Motion events and
+camera settings cannot be rebuilt.
+
+While serving, wardreel holds an operating-system file lock in the data folder, which the system releases if
+the process dies. `reindex`, `reset-admin` and a second server instance refuse to run while it is held.
+
+**Camera changes.** Editing a camera's streams restarts that camera's pipeline, closing its current segment.
+Removing a camera stops its pipeline and marks it removed: its recordings stay visible and age out through
+retention under its last settings, and the camera row is purged when none remain. The remove request can
+instead ask for the recordings to be deleted at once.
 
 ### 6.4 Retention
 
@@ -155,7 +186,8 @@ space reaches the floor.
 
 - The segment currently being written is never deleted.
 - A file that cannot be deleted because it is in use is skipped and retried on the next run. On Windows,
-  segment files are opened for reading with delete sharing so playback does not block retention.
+  segment files are opened for reading with delete sharing so playback does not block retention. Space held
+  by a deleted file that is still being played is counted as freed only once it is actually released.
 - Motion events older than the camera's maximum age are deleted in the same task, so the database does not
   grow without bound.
 
@@ -166,23 +198,37 @@ requests. Files are addressed by segment identifier, never by path. The browser 
 after another; a brief pause between consecutive files is accepted in this release. The segment currently
 being written is not offered for playback until it closes.
 
+Seeking inside a segment must work in current Chrome, Firefox and Safari. Whether browsers seek correctly in
+the fragmented files as written is unverified (section 12). If they do not, closed segments are finalised
+with the index data browsers need, or the UI plays them through Media Source Extensions; the choice is made
+by experiment at the start of implementation.
+
 ## 7. Motion detection
 
 ### 7.1 Frames
 
 - Source: the sub-stream if configured, otherwise the main stream.
 - Go copies compressed video from `ringbuf` into a bounded queue and from there into the FFmpeg child's
-  standard input (Annex-B). Go is the only RTSP client; FFmpeg never connects to the camera.
+  standard input (Annex-B). Go is the only RTSP client; FFmpeg never connects to the camera. The stream's
+  parameter sets (SPS and PPS, plus VPS for H.265), which cameras may send only in the RTSP session
+  description, are written before the first keyframe and again after every drop.
 - The queue is bounded by duration: it never holds more than 1 second of video (the "motion lag bound").
   When it is full, everything up to the next keyframe is dropped.
-- FFmpeg scales to greyscale, default 320 pixels wide at 5 frames per second, and writes y4m to standard
-  output. Each frame is self-delimited, so a resolution change cannot desynchronise the pipe.
+- FFmpeg scales every decoded frame to a fixed greyscale size (default 320x180, both dimensions fixed when the
+  child starts) and writes y4m to standard output with frame-rate conversion disabled. A y4m frame's size
+  comes from the stream header, not the frame, so the fixed size is what keeps the pipe in step. Any change
+  in the source's codec or resolution restarts the child.
+- Go reduces the decoded frames to the analysis rate (default 5 per second) using its own clock. FFmpeg's
+  frame-rate filter is not used: raw video on standard input carries no reliable timing, so that filter
+  would act on a guessed rate.
 - y4m carries no timestamps, so a decoded frame is stamped with the server clock when it is read from the
-  pipe. Because the queue is bounded, that stamp is late by at most the motion lag bound plus decode time.
-  The recorder compensates by reaching back the extra motion lag bound (section 6.2). Exact frame-to-source
-  matching is not attempted.
-- Per-camera mode: full decode (default) or keyframe-only (low power; detection delay then follows the
-  camera's keyframe interval).
+  pipe. Because the queue is bounded, that stamp is late by at most the motion lag bound, which is defined to
+  include an allowance for decode time. The recorder compensates by reaching back that much (section 6.2).
+  Exact frame-to-source matching is not attempted.
+- Per-camera mode: full decode (default) or keyframe-only (low power). In keyframe-only mode the motion lag
+  bound is the camera's measured keyframe interval plus 1 second, motion starts on a single frame over the
+  threshold (the start delay does not apply), and the ring-buffer invariant in section 6.1 uses that larger
+  bound.
 
 ### 7.2 Detection
 
@@ -215,9 +261,21 @@ events) can be added as further producers of the same events.
 
 ### 7.4 FFmpeg handling
 
-- Lookup order: configured path, then the system `PATH`. wardreel never downloads FFmpeg.
-- The system page shows the version found, or that motion detection is unavailable and how to install FFmpeg.
+- Lookup order: a path given on the command line at start-up, then the system `PATH`. The path cannot be
+  changed through the API, so a stolen session cannot make wardreel run another program. wardreel never
+  downloads FFmpeg.
+- At start-up wardreel runs the found FFmpeg once to read its version and confirm it has H.264 and H.265
+  decoders. The system page shows the result, or that motion detection is unavailable and how to install
+  FFmpeg. A missing H.265 decoder disables motion only for H.265 cameras.
+- Arguments are passed as a list, never through a shell, and contain no user-supplied text.
 - One child per camera with motion enabled, restarted with increasing delay if it exits.
+- The child's error output is always drained (and kept, rate limited, in the log) so a full pipe cannot
+  stall it.
+- Watchdog: if video has been fed for 10 seconds and no frame has come back, the child is killed and
+  restarted. This catches a hung child that has not exited.
+- Snapshots for the zone editor use a separate one-shot FFmpeg run that decodes the newest keyframe from
+  `ringbuf` to a JPEG. At most one runs per camera at a time, with a 5 second timeout, and the result is
+  reused for 5 seconds. It works whether or not motion detection is enabled for that camera.
 - Children must not outlive wardreel: a job object on Windows; closure of standard input elsewhere.
 
 ### 7.5 To be measured
@@ -231,19 +289,29 @@ spread, with uncontrolled background load stated.
 ### 8.1 Running
 
 `wardreel` starts in the foreground with a data folder and a listen address (default `0.0.0.0:8710`).
-Sub-commands: `wardreel` (serve) and `wardreel reindex`.
+Sub-commands: `wardreel` (serve), `wardreel reindex` and `wardreel reset-admin`. `reset-admin` clears the
+administrator password and every session, so the next start prints a new setup code; it needs access to the
+data folder, not the network.
 
 ### 8.2 Access control
 
 - On first run wardreel prints a one-time setup code to its console. Creating the administrator password
-  requires that code.
+  requires that code. The code is random with at least 128 bits of entropy, works once, and setup attempts
+  are rate limited like logins. Once an administrator exists the setup route is disabled until `reset-admin`
+  is run.
 - The password is stored as an argon2id hash.
 - Login returns a session cookie (`HttpOnly`, `SameSite=Strict`, 30-day lifetime, revoked on logout). Every
   route except setup and login requires a valid session.
-- Requests that change state must also carry an `Origin` header matching the server's own address; others
-  are rejected. This blocks cross-site request forgery.
+- A state-changing request that carries an `Origin` header is rejected unless that origin's host and port
+  equal the request's own `Host` header. A request with no `Origin` header (a non-browser client) is allowed
+  on its session alone. This blocks cross-site request forgery whatever address the server is reached by.
 - Failed logins are rate limited: after 5 failures from one address, further attempts from it are refused
-  for 1 minute.
+  for 1 minute. The address is the connection's own; forwarded-address headers are ignored because running
+  behind a reverse proxy is not supported in this release. The table of addresses is bounded, and at most 2
+  password hashes are computed at once so login attempts cannot exhaust the processor.
+- An RTSP address entered with a user name and password embedded has them moved into the separate credential
+  fields before it is stored. The connection test accepts only `rtsp` and `rtsps` addresses, times out after
+  10 seconds, and runs one test at a time.
 - Camera credentials are stored in the database, are never returned by the API and are removed from logs.
   They are not encrypted at rest; the data folder's file permissions protect them.
 - Plain HTTP only.
@@ -254,7 +322,7 @@ Sub-commands: `wardreel` (serve) and `wardreel reindex`.
 |---|---|
 | Setup and login | First-run setup, login, logout |
 | Cameras | Add, edit, remove, list; test an RTSP address before saving |
-| Camera status | Connection state, codec, resolution, bitrate, last error, motion availability |
+| Camera status | Connection state, codec, resolution, bitrate, last error; recording state (recording, idle, paused for storage, continuous fallback); motion state (active, quiet, unavailable and why); warnings (pre-trigger cannot be met, audio not recorded, live view unsupported); counters (reconnects, motion frames dropped, FFmpeg restarts) |
 | Zones and motion settings | Read and replace per camera |
 | Timeline | Segments and motion events for a camera and time range |
 | Recordings | Segment files with range requests |
@@ -269,7 +337,9 @@ Conventions and limits:
 - A timeline request covers at most 24 hours per call.
 - Live view: at most 4 simultaneous viewers per camera by default (configurable); further requests are refused
   with a clear error.
-- Live view connects on the local network only: no STUN or TURN servers are used.
+- Live view connects on the local network only: no STUN or TURN servers are used. The server offers its
+  addresses on every network interface.
+- Live view of H.265 needs a browser that accepts H.265 over WebRTC, which is rarer than H.265 file playback.
 - Live view carries video only when the camera's audio codec is not one WebRTC supports in browsers.
 - Live view of H.264 streams that use B-frames is not supported by browsers; the camera's status reports it.
 
@@ -322,7 +392,7 @@ Logs are structured, tagged per camera, with credentials removed.
 - wardreel's own code is MIT.
 - Embedded libraries confirmed MIT on 2026-11-29: `bluenviron/gortsplib`, `bluenviron/mediacommon`,
   `pion/webrtc`. Every further dependency's licence is checked before it is added and recorded in the
-  repository.
+  repository. Permissive licences (MIT, BSD, Apache-2.0, ISC) are acceptable; copyleft licences are not.
 - FFmpeg is a separate program the user installs. wardreel does not link, bundle or download it.
 - The name "wardreel" was checked against GitHub accounts, repository names and a web search on 2026-11-29.
   Trademark registers, domain names and package registries were not checked and should be before the first
@@ -333,4 +403,24 @@ Logs are structured, tagged per camera, with credentials removed.
 - Motion detection CPU cost (section 7.5).
 - Which camera audio codecs can be stored in fMP4 unmodified by the chosen library; to be established against
   the library when implementation starts.
+- Whether browsers seek correctly inside the fragmented segment files as written (section 6.5).
+- Live view on a server with several network interfaces, and H.265 live view per browser.
 - Name clearance beyond GitHub and web search (section 11).
+
+## 13. Review record
+
+Panel round 1 (2026-11-29): a solo pass and an independent agy pass. Findings were folded into the sections
+above, except as listed here.
+
+### Stand-downs
+
+- REJECTED: "a mid-stream resolution change desynchronises the y4m pipe". Measured with FFmpeg 8.0.1: 50
+  frames at 320x180 followed by 10 at 640x360, piped as raw H.264, produced exactly 60 output frames of the
+  header's size (3,456,417 bytes). The spec's original reason was still wrong and is corrected in section 7.1.
+
+### Referred to the owner
+
+- When FFmpeg is unavailable, cameras in motion mode record continuously (section 5, rule 2). Continuous
+  recording uses far more disc, so a long FFmpeg outage could make retention delete older motion recordings
+  sooner. This was an approved design rule, so it is the owner's call whether to keep it, cap it or make it a
+  per-camera choice.
