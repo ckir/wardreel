@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.mp4 binary
+*.bin binary
+*.h264 binary
+*.hevc binary
