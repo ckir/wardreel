@@ -1,0 +1,68 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+
+      - name: Install FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
+
+      # The list is captured first and searched afterwards. Piping straight
+      # into "grep -q" would let grep exit early and, under the shell's
+      # pipefail setting, fail the step when ffmpeg is cut off mid-write.
+      - name: FFmpeg has the encoders the tests need
+        shell: bash
+        run: |
+          encoders="$(ffmpeg -hide_banner -encoders)"
+          grep -q libx264 <<<"$encoders"
+          grep -q libx265 <<<"$encoders"
+
+      - name: Formatting
+        shell: bash
+        run: test -z "$(gofmt -l .)"
+
+      - name: Vet
+        run: go vet ./...
+
+      # One run, kept in a file. The step fails if any test fails (pipefail
+      # carries go's exit status through tee), and the next step reads the
+      # same output, so the tests are not run twice.
+      - name: Test
+        shell: bash
+        run: go test ./... -count=1 -v 2>&1 | tee test.log
+
+      # "[[:space:]]" and not "\s": the grep on macOS does not accept "\s".
+      - name: No test was skipped
+        shell: bash
+        run: |
+          if grep -E -- '^[[:space:]]*--- SKIP' test.log; then
+            echo "a test was skipped; FFmpeg is missing or incomplete" >&2
+            exit 1
+          fi
+
+      - name: Race detector
+        if: runner.os == 'Linux'
+        run: go test ./... -count=1 -race
