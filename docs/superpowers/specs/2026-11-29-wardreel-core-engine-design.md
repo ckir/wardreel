@@ -428,7 +428,7 @@ Logs are structured, tagged per camera, with credentials removed.
 - Motion detection CPU cost (section 7.5).
 - Which camera audio codecs can be stored in fMP4 unmodified by the chosen library; to be established against
   the library when implementation starts.
-- Whether browsers seek correctly inside the fragmented segment files as written (section 6.5).
+- Whether browsers seek correctly inside the fragmented segment files as written (section 6.7).
 - Live view on a server with several network interfaces, and H.265 live view per browser.
 - Name clearance beyond GitHub and web search (section 11).
 
