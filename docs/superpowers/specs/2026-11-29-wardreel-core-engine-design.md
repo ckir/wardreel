@@ -201,8 +201,10 @@ Each run applies its rules in this order, oldest first within each:
 1. Per camera, fallback segments beyond the fallback cap (section 6.6).
 2. Per camera, segments older than the maximum age.
 3. Per camera, segments beyond the maximum total size.
-4. If free space is at the floor: closed fallback segments across all cameras, then normal segments across
-   all cameras.
+4. If free space is at the floor: closed fallback segments across all cameras. Then, only if a camera that
+   is recording normally (continuous mode, or motion mode with motion detection available) still needs the
+   space: normal segments across all cameras. A camera in fallback never causes normal segments to be
+   deleted; it pauses instead (section 6.6).
 
 - The segment currently being written is never deleted.
 - A file that cannot be deleted because it is in use is skipped and retried on the next run. On Windows,
@@ -236,8 +238,9 @@ Applies to cameras in motion mode when motion detection is unavailable for any r
   camera's child has returned no frame for the watchdog period. It counts as returned only after the child
   has delivered frames continuously for 30 seconds. A child that restarts and hangs again therefore never
   ends the fallback.
-- When motion detection returns, the camera resumes motion mode at the next segment boundary, in either
-  fallback setting. Existing fallback segments stay until the cap or normal retention removes them.
+- When motion detection returns: a camera that is writing fallback footage closes that segment at the next
+  keyframe and returns to motion mode; a camera whose fallback is paused (by setting or at the floor) returns
+  to motion mode at once. Existing fallback segments stay until the cap or normal retention removes them.
 - Status shows, per affected camera, that motion is unavailable and why, and either "continuous fallback"
   with its start time and usage against the cap, or "paused". The cameras and system pages show a warning.
 
@@ -266,9 +269,12 @@ by experiment at the start of implementation.
   up to the next keyframe is dropped. A dedicated writer moves data from the queue to the pipe, so a child
   that stops reading blocks only that writer.
 - The "motion lag bound" is 2 seconds by default: the 1 second queue plus 1 second allowed for the operating
-  system's pipe buffer and FFmpeg's own buffering and decode time. Because every decoded frame comes back
-  (see below), Go counts frames fed against frames returned; if that backlog exceeds the bound, the child is
-  restarted. The bound is thereby enforced, not assumed.
+  system's pipe buffer and FFmpeg's own buffering and decode time. It is a design target, not a quantity
+  wardreel can measure exactly at run time: the queue limit and the watchdog (section 7.4) guard it, and the
+  motion-lag test in section 10 checks it on each operating system. If that test shows the target is not
+  met, the default bound is raised to the measured figure. The difference between frames fed and frames
+  returned is published as a status counter for diagnosis only; it triggers nothing, because a decoder may
+  legitimately hold or discard frames.
 - FFmpeg scales every decoded frame to a fixed greyscale size (default 320x180, both dimensions fixed when the
   child starts) and writes y4m to standard output with frame-rate conversion disabled. A y4m frame's size
   comes from the stream header, not the frame, so the fixed size is what keeps the pipe in step. Any change
@@ -327,8 +333,9 @@ events) can be added as further producers of the same events.
 - The child's error output is always drained (and kept, rate limited, in the log) so a full pipe cannot
   stall it.
 - Watchdog: while the camera's stream is connected, if no frame has come back for the watchdog period, the
-  child is killed and restarted. The period is measured on the wall clock from the last returned frame, not
-  from successful writes, so a child that stops reading its input is still caught. It is 10 seconds in full
+  child is killed and restarted. The period is elapsed time on the monotonic clock since the last returned
+  frame, not a count of successful writes, so a child that stops reading its input is still caught and a
+  system clock change has no effect. It is 10 seconds in full
   decode mode, and the larger of 10 seconds and three keyframe intervals in keyframe-only mode.
 - Snapshots for the zone editor use a separate one-shot FFmpeg run that decodes the newest keyframe from
   `ringbuf` to a JPEG. At most one runs per camera at a time, with a 5 second timeout, and the result is
@@ -510,6 +517,11 @@ Panel round 2 (2026-11-29): agy, with seats auditing the round 1 fixes, test cov
 satisfied without effect. All 23 findings were folded. Three refined section 6.6 without changing what the
 owner approved: the order of retention steps, a resume margin after a pause at the floor, and carrying the
 fallback flag in the file name.
+
+Panel round 3 (2026-11-29): agy, under a stricter severity floor, with an end-to-end walkthrough. 4 findings,
+all folded: normal segments are never deleted on behalf of a camera in fallback; a paused camera returns to
+motion mode at once; the motion lag bound is a tested design target, not a run-time count; the watchdog uses
+the monotonic clock.
 
 ### Decided by the owner
 
