@@ -34,6 +34,8 @@ On Windows, Go installs to `C:\Program Files\Go\bin`. A shell opened before the 
 
 **Commands** are written for Git Bash on Windows and work unchanged on Linux and macOS. Run them from the repository root, `E:\Biris`.
 
+**"Expected: the build fails with `undefined: ...`"** lists the names the test needs that do not exist yet. The Go compiler stops after ten errors, so you may see only some of them. Any `undefined:` error for a name on the list is the expected failure; an error of another kind is not.
+
 **Tests that need FFmpeg skip themselves** when `ffmpeg` or `ffprobe` is not on `PATH`. A skipped test is not a passed test: on a machine without FFmpeg you have not verified this plan.
 
 **Commits.** One commit per task, on `main`, with the message given. Do not push: pushing to GitHub is the owner's decision (Task 11).
@@ -46,6 +48,9 @@ On Windows, Go installs to `C:\Program Files\Go\bin`. A shell opened before the 
 - `fmp4.Init.Marshal` and `fmp4.Part.Marshal` take an `io.WriteSeeker`; an `*os.File` satisfies it.
 - The fMP4 codec types are in `github.com/bluenviron/mediacommon/v2/pkg/formats/mp4/codecs`.
 - `fmp4.Init.Marshal` parses the SPS, so tests need real parameter sets. The hex strings in `writer_test.go` come from a real 320x180 libx264 stream.
+- `mediacommon`'s decode-time extractor returns `SPS not received yet` until it has seen a sequence parameter set inside the stream. Some cameras announce parameter sets only in the session description. `ingest` therefore supplies them to the extractor on every keyframe; without that, such a camera records nothing. `TestReadsH264WithParametersOnlyInSDP` failed with 0 frames before this was added.
+- `gortsplib`'s client waits up to 10 seconds (`ReadTimeout`) for a reply. `ingest` closes the client when its context ends, so stopping does not wait for that.
+- FFmpeg's `testsrc` pattern is RGB. Without `-pix_fmt yuv420p`, libx265 encodes it as `gbrp` and libx264 as 4:4:4, which no camera sends and browsers' hardware decoders reject. Every FFmpeg command in this plan sets the pixel format.
 
 ## What this plan covers, and what it leaves
 
@@ -57,14 +62,16 @@ Covered from the spec:
 | 5 rule 3 | A slow consumer drops its own data, never blocks ingest | `ringbuf.Subscribe` |
 | 6.1 | Arrival time from the server's monotonic clock; media time from RTP | `ingest`, `segment` |
 | 6.1 | Drift over 1 second re-anchors at the next keyframe | `segment.MaxDrift` |
-| 6.1 | Ring buffer keeps at least two keyframe groups, with a byte cap | `ringbuf` |
+| 6.1 | Ring buffer keeps at least two keyframe groups, with a byte cap that also bounds a group that never ends | `ringbuf` |
+| 6.1 | A file is placed on the timeline by when its video arrived | `segment.Writer.Wall` |
 | 6.1 | TCP by default, UDP optional | `ingest.Config.UDP` |
 | 6.2 | fMP4, one fragment per keyframe group, no re-encoding | `segment` |
 | 6.2 | New file on the first keyframe after the segment length | `segment` |
 | 6.2 | File path and name, `-fb` suffix, exclusive creation | `segment` |
 | 6.2 | Codec or parameter change starts a new file | `segment` |
 | 9 | Camera drops: file closed cleanly, reconnect with 1 to 60 second backoff | `record` |
-| 9 | Segment write error: file closed, a new one attempted | `record` |
+| 9 | Segment write error: file closed and marked damaged, a new one attempted | `segment`, `record` |
+| 9 | A camera that plays but sends nothing decodable is an error, not a silent wait | `ingest.ErrNoPicture` |
 | 9 | Normal shutdown closes the file | `record` |
 | 12 | Open item: which audio codecs fMP4 can store | Task 13 |
 | 12 | Open item: whether browsers seek in the files as written | Task 12 |
@@ -73,6 +80,7 @@ Left to later plans (nothing here blocks them):
 
 - **Audio recording.** This plan records video only. Task 13 records what was measured and how audio is added in plan 2.
 - **Credentials in logs.** The spec requires camera passwords to be kept out of logs. In this plan the password is part of the `--url` the user types, and `record` logs the error a failed connection returns, which may quote that address. Plan 2 stores credentials apart from the address and is where log redaction is implemented and tested. Until then, treat this command's log output as containing the address you gave it.
+- **Streams that switch between several picture parameter sets inside a keyframe group.** The container type in `mediacommon` holds one sequence and one picture parameter set per file, and `ingest` takes parameter sets only from keyframes. A camera that alternates between several within a group is not supported; this is uncommon and is recorded here as a known limitation, not scheduled.
 - **Database, index, lock, storage marker, crash recovery, `reindex`, `reset-admin`:** plan 2.
 - **Motion detection, fallback recording, retention:** plan 3. `segment.Writer.Fallback` and `ringbuf.Buffer.Since` exist now because plan 3 needs them and they are cheap; they are tested here.
 - **Live view, login, HTTP API, web UI:** plan 4.
@@ -122,7 +130,7 @@ Expected: `?? .claude/` as the only untracked entry, and exactly two tracked fil
 docs/superpowers/specs/2026-11-29-wardreel-core-engine-design.md
 ```
 
-A tracked `docs/superpowers/plans/` file (this plan) is also fine. If `go.mod` or `internal/` already exists, stop and report `STATE_MISMATCH`.
+A tracked `docs/superpowers/plans/` file (this plan) is also fine. So are untracked files in the repository root that are plainly not project files, such as a conversation export ending in `.txt`: leave them alone and never `git add` them. If `go.mod` or `internal/` already exists, stop and report `STATE_MISMATCH`.
 
 - [ ] **Step 2: Create the module**
 
@@ -484,6 +492,47 @@ func TestByteCapDropsGroupsAndReportsIt(t *testing.T) {
 	}
 }
 
+// A camera that stops sending keyframes must not grow the buffer without limit.
+func TestOpenGroupBeyondByteCapIsAbandoned(t *testing.T) {
+	b := New(time.Hour, 100)
+	ch, cancel := b.Subscribe(4)
+	defer cancel()
+	b.Push(unit(0, true, 30))
+	for i := 1; i <= 10; i++ {
+		b.Push(unit(i*100, false, 30))
+	}
+	s := b.Stats()
+	if s.Bytes > 100 {
+		t.Fatalf("bytes = %d, want at most the 100 byte cap", s.Bytes)
+	}
+	if s.Aborted != 1 || !s.CapHit {
+		t.Fatalf("aborted = %d, capHit = %v, want 1 and true", s.Aborted, s.CapHit)
+	}
+	// Buffering resumes at the next keyframe, and the abandoned group is never delivered.
+	b.Push(unit(2000, true, 10))
+	b.Push(unit(3000, true, 10))
+	g := <-ch
+	if g.Start() != 2*time.Second {
+		t.Fatalf("first delivered group starts at %v, want 2s", g.Start())
+	}
+}
+
+func TestClosedGroupKnowsWhenItsLastPictureEnds(t *testing.T) {
+	b := New(time.Hour, 1<<20)
+	ch, cancel := b.Subscribe(4)
+	defer cancel()
+	b.Push(media.Unit{DTS: 0, Keyframe: true, NALUs: [][]byte{{1}}})
+	b.Push(media.Unit{DTS: 3000, NALUs: [][]byte{{1}}})
+	b.Push(media.Unit{DTS: 9000, Keyframe: true, NALUs: [][]byte{{1}}})
+	if g := <-ch; !g.HasNext || g.NextDTS != 9000 {
+		t.Fatalf("NextDTS = %d, HasNext = %v, want 9000 and true", g.NextDTS, g.HasNext)
+	}
+	b.Flush()
+	if g := <-ch; g.HasNext {
+		t.Fatal("a group ended by Flush claims to know the next keyframe")
+	}
+}
+
 func TestSlowSubscriberLosesGroupsWithoutBlocking(t *testing.T) {
 	b := New(time.Hour, 1<<20)
 	_, cancel := b.Subscribe(1)
@@ -566,6 +615,12 @@ type GOP struct {
 	Params media.Params
 	Units  []media.Unit
 	Bytes  int
+
+	// NextDTS is the decode time of the keyframe that ended this group, which
+	// is when its last picture stops being shown. HasNext is false when the
+	// group was ended by Flush and no such keyframe exists.
+	NextDTS int64
+	HasNext bool
 }
 
 // Start is the arrival time of the group's keyframe.
@@ -578,6 +633,7 @@ type Stats struct {
 	Span    time.Duration // arrival time covered, open group included
 	CapHit  bool          // the byte cap forced a drop below the wanted span
 	Dropped uint64        // groups not delivered to a slow subscriber
+	Aborted uint64        // open groups discarded because one group alone exceeded the byte cap
 }
 
 // Buffer is safe for one writer and any number of readers.
@@ -591,6 +647,7 @@ type Buffer struct {
 	bytes    int
 	capHit   bool
 	dropped  uint64
+	aborted  uint64
 	subs     map[int]chan GOP
 	nextSub  int
 }
@@ -612,7 +669,7 @@ func (b *Buffer) Push(u media.Unit) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if u.Keyframe {
-		b.closeOpen()
+		b.closeOpen(&u)
 		b.open = &GOP{Params: b.params}
 	}
 	if b.open == nil {
@@ -621,22 +678,36 @@ func (b *Buffer) Push(u media.Unit) {
 	b.open.Units = append(b.open.Units, u)
 	b.open.Bytes += u.Size()
 	b.bytes += u.Size()
+	// A camera that stops sending keyframes would grow the open group without
+	// limit. Past the byte cap the group is abandoned, and buffering resumes
+	// at the next keyframe.
+	if b.open.Bytes > b.maxBytes {
+		b.bytes -= b.open.Bytes
+		b.open = nil
+		b.aborted++
+		b.capHit = true
+		return
+	}
 	b.evict()
 }
 
 // Flush closes the open group, for use when the stream ends.
 func (b *Buffer) Flush() {
 	b.mu.Lock()
-	b.closeOpen()
+	b.closeOpen(nil)
 	b.mu.Unlock()
 }
 
-func (b *Buffer) closeOpen() {
+// closeOpen ends the open group. next is the keyframe that ends it, or nil.
+func (b *Buffer) closeOpen(next *media.Unit) {
 	if b.open == nil {
 		return
 	}
 	g := *b.open
 	b.open = nil
+	if next != nil {
+		g.NextDTS, g.HasNext = next.DTS, true
+	}
 	b.closed = append(b.closed, g)
 	for _, ch := range b.subs {
 		select {
@@ -694,6 +765,7 @@ func (g GOP) duration(nextStart time.Duration) time.Duration { return nextStart 
 
 func (b *Buffer) drop() {
 	b.bytes -= b.closed[0].Bytes
+	b.closed[0] = GOP{} // release the video held by the slot the slice leaves behind
 	b.closed = b.closed[1:]
 }
 
@@ -737,7 +809,7 @@ func (b *Buffer) Since(t time.Duration) []GOP {
 func (b *Buffer) Stats() Stats {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return Stats{Groups: len(b.closed), Bytes: b.bytes, Span: b.span(), CapHit: b.capHit, Dropped: b.dropped}
+	return Stats{Groups: len(b.closed), Bytes: b.bytes, Span: b.span(), CapHit: b.capHit, Dropped: b.dropped, Aborted: b.aborted}
 }
 ```
 
@@ -757,7 +829,7 @@ git add internal/ringbuf && git commit -m "Add keyframe-grouped ring buffer"
 
 ### Task 4: Synthetic test clips
 
-Tests need video. Nothing is checked into the repository: each test generates a 4-second test pattern with FFmpeg. The clip has a keyframe every second, no B-frames, and an access unit delimiter before every picture, which is what lets the test RTSP server split it into pictures without parsing slice headers.
+Tests need video. Nothing is checked into the repository: each test generates a 4-second test pattern with FFmpeg. The clip is 4:2:0 like a camera's, has a keyframe every second, no B-frames, and an access unit delimiter before every picture, which is what lets the test RTSP server split it into pictures without parsing slice headers.
 
 **Files:**
 - Create: `internal/testclip/testclip.go`
@@ -780,7 +852,11 @@ import (
 
 func TestMakeWritesAnnexB(t *testing.T) {
 	for _, codec := range []media.Codec{media.H264, media.H265} {
-		buf, err := os.ReadFile(Make(t, codec))
+		path := Make(t, codec)
+		if got := PixelFormat(t, path); got != "yuv420p" {
+			t.Fatalf("%v: pixel format %q, want yuv420p as a camera sends", codec, got)
+		}
+		buf, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -798,7 +874,7 @@ func TestMakeWritesAnnexB(t *testing.T) {
 
 Run: `go test ./internal/testclip/`
 
-Expected: the build fails with `undefined: Make`.
+Expected: the build fails with `undefined: Make` and `undefined: PixelFormat`.
 
 - [ ] **Step 3: Write the implementation**
 
@@ -832,7 +908,7 @@ func Make(t *testing.T, codec media.Codec) string {
 	if codec == media.H265 {
 		args = append(args, "-c:v", "libx265",
 			"-x265-params", "keyint=10:min-keyint=10:bframes=0:log-level=error",
-			"-bsf:v", "hevc_metadata=aud=insert", "-f", "hevc", out)
+			"-pix_fmt", "yuv420p", "-bsf:v", "hevc_metadata=aud=insert", "-f", "hevc", out)
 	} else {
 		args = append(args, "-c:v", "libx264", "-g", "10", "-keyint_min", "10", "-bf", "0",
 			"-pix_fmt", "yuv420p", "-bsf:v", "h264_metadata=aud=insert", "-f", "h264", out)
@@ -841,6 +917,20 @@ func Make(t *testing.T, codec media.Codec) string {
 		t.Fatalf("ffmpeg: %v\n%s", err, b)
 	}
 	return out
+}
+
+// PixelFormat returns the pixel format of the first video stream in a file.
+// Cameras send 4:2:0 video, and browsers' hardware decoders accept little
+// else, so the test clips must be yuv420p. FFmpeg's test pattern is RGB and
+// is encoded as 4:4:4 or RGB unless told otherwise.
+func PixelFormat(t *testing.T, path string) string {
+	t.Helper()
+	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "stream=pix_fmt", "-of", "default=nw=1:nk=1", path).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ffprobe: %v\n%s", err, out)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // Probe returns the codec name and the number of decodable video frames in a file.
@@ -978,6 +1068,22 @@ import (
 	"github.com/ckir/wardreel/internal/media"
 )
 
+// Options describe the camera to imitate.
+type Options struct {
+	Addr  string      // listen address; "127.0.0.1:0" picks a free port
+	Path  string      // Annex-B file; every picture must begin with an access unit delimiter
+	Codec media.Codec // codec of the file
+	FPS   int         // pictures sent per second
+
+	// ParamsInSDPOnly announces the parameter sets in the session description
+	// and removes them from the stream, as some cameras do.
+	ParamsInSDPOnly bool
+
+	// SkipKeyframes never sends a keyframe, imitating a camera whose stream
+	// cannot be decoded.
+	SkipKeyframes bool
+}
+
 // Server serves one stream at URL().
 type Server struct {
 	srv    *gortsplib.Server
@@ -991,37 +1097,58 @@ type encoder interface {
 	Encode(au [][]byte) ([]*rtp.Packet, error)
 }
 
-// Start serves the Annex-B file at path, whose access units must each begin
-// with an access unit delimiter, at fps frames per second.
+// Start serves the clip at path on a free local port.
 func Start(path string, codec media.Codec, fps int) (*Server, error) {
-	return StartOn("127.0.0.1:0", path, codec, fps)
+	return StartWith(Options{Addr: "127.0.0.1:0", Path: path, Codec: codec, FPS: fps})
 }
 
 // StartOn is Start on a chosen listen address, so a test can stop a server
 // and bring another up where the first one was.
 func StartOn(addr, path string, codec media.Codec, fps int) (*Server, error) {
-	buf, err := os.ReadFile(path)
+	return StartWith(Options{Addr: addr, Path: path, Codec: codec, FPS: fps})
+}
+
+// StartWith starts a server with every option available.
+func StartWith(o Options) (*Server, error) {
+	buf, err := os.ReadFile(o.Path)
 	if err != nil {
 		return nil, err
 	}
-	aus := splitAccessUnits(splitAnnexB(buf), codec)
+	aus := splitAccessUnits(splitAnnexB(buf), o.Codec)
 	if len(aus) == 0 {
-		return nil, fmt.Errorf("rtsptest: no access units in %s", path)
+		return nil, fmt.Errorf("rtsptest: no access units in %s", o.Path)
 	}
 
 	var forma format.Format
-	switch codec {
+	switch o.Codec {
 	case media.H264:
-		forma = &format.H264{PayloadTyp: 96, PacketizationMode: 1}
+		f := &format.H264{PayloadTyp: 96, PacketizationMode: 1}
+		if o.ParamsInSDPOnly {
+			f.SPS, f.PPS = firstOfType(aus, o.Codec, 7), firstOfType(aus, o.Codec, 8)
+		}
+		forma = f
 	case media.H265:
-		forma = &format.H265{PayloadTyp: 96}
+		f := &format.H265{PayloadTyp: 96}
+		if o.ParamsInSDPOnly {
+			f.VPS, f.SPS, f.PPS = firstOfType(aus, o.Codec, 32), firstOfType(aus, o.Codec, 33), firstOfType(aus, o.Codec, 34)
+		}
+		forma = f
 	default:
-		return nil, fmt.Errorf("rtsptest: unsupported codec %v", codec)
+		return nil, fmt.Errorf("rtsptest: unsupported codec %v", o.Codec)
+	}
+	if o.ParamsInSDPOnly {
+		aus = withoutParams(aus, o.Codec)
+	}
+	if o.SkipKeyframes {
+		aus = withoutKeyframes(aus, o.Codec)
+		if len(aus) == 0 {
+			return nil, fmt.Errorf("rtsptest: %s has only keyframes", o.Path)
+		}
 	}
 
 	s := &Server{done: make(chan struct{})}
 	s.mu.Lock()
-	s.srv = &gortsplib.Server{Handler: s, RTSPAddress: addr}
+	s.srv = &gortsplib.Server{Handler: s, RTSPAddress: o.Addr}
 	if err = s.srv.Start(); err != nil {
 		s.mu.Unlock()
 		return nil, err
@@ -1051,7 +1178,7 @@ func StartOn(addr, path string, codec media.Codec, fps int) (*Server, error) {
 	}
 
 	s.wg.Add(1)
-	go s.play(enc, desc.Medias[0], aus, fps)
+	go s.play(enc, desc.Medias[0], aus, o.FPS)
 	return s, nil
 }
 
@@ -1095,6 +1222,75 @@ func (s *Server) Close() {
 	s.wg.Wait()
 	s.stream.Close()
 	s.srv.Close()
+}
+
+// naluType returns the NAL unit type for the codec.
+func naluType(n []byte, codec media.Codec) byte {
+	if codec == media.H265 {
+		return (n[0] >> 1) & 0x3f
+	}
+	return n[0] & 0x1f
+}
+
+// isParam reports whether a NAL unit is a parameter set.
+func isParam(n []byte, codec media.Codec) bool {
+	t := naluType(n, codec)
+	if codec == media.H265 {
+		return t >= 32 && t <= 34
+	}
+	return t == 7 || t == 8
+}
+
+// isKeyframeNALU reports whether a NAL unit is a slice of a keyframe.
+func isKeyframeNALU(n []byte, codec media.Codec) bool {
+	t := naluType(n, codec)
+	if codec == media.H265 {
+		return t >= 16 && t <= 21
+	}
+	return t == 5
+}
+
+func firstOfType(aus [][][]byte, codec media.Codec, typ byte) []byte {
+	for _, au := range aus {
+		for _, n := range au {
+			if naluType(n, codec) == typ {
+				return n
+			}
+		}
+	}
+	return nil
+}
+
+func withoutParams(aus [][][]byte, codec media.Codec) [][][]byte {
+	out := make([][][]byte, 0, len(aus))
+	for _, au := range aus {
+		var kept [][]byte
+		for _, n := range au {
+			if !isParam(n, codec) {
+				kept = append(kept, n)
+			}
+		}
+		if len(kept) > 0 {
+			out = append(out, kept)
+		}
+	}
+	return out
+}
+
+func withoutKeyframes(aus [][][]byte, codec media.Codec) [][][]byte {
+	var out [][][]byte
+	for _, au := range aus {
+		key := false
+		for _, n := range au {
+			if isKeyframeNALU(n, codec) {
+				key = true
+			}
+		}
+		if !key {
+			out = append(out, au)
+		}
+	}
+	return out
 }
 
 // splitAnnexB cuts an Annex-B byte stream into NAL units at each start code
@@ -1149,9 +1345,9 @@ func splitAccessUnits(nalus [][]byte, codec media.Codec) [][][]byte {
 
 func isDelimiter(n []byte, codec media.Codec) bool {
 	if codec == media.H265 {
-		return (n[0]>>1)&0x3f == 35
+		return naluType(n, codec) == 35
 	}
-	return n[0]&0x1f == 9
+	return naluType(n, codec) == 9
 }
 
 // OnDescribe implements gortsplib.ServerHandlerOnDescribe.
@@ -1202,7 +1398,9 @@ git add go.mod go.sum internal/rtsptest && git commit -m "Add in-process RTSP te
 
 ### Task 6: Ingest
 
-`RunOnce` makes one connection and returns when it ends. It does not retry; the supervisor in Task 8 does. Units before the first keyframe are dropped, and so are units that arrive before the parameter sets are complete, so everything downstream can assume a decodable stream.
+`RunOnce` makes one connection and returns when it ends. It does not retry; the supervisor in Task 8 does. Units before the first keyframe are dropped, and so are units that arrive before the parameter sets are complete, so everything downstream can assume a decodable stream. If nothing decodable arrives within `StartTimeout` of playback starting, it returns `ErrNoPicture`. When its context ends it returns promptly at any stage.
+
+The in-process server from Task 5 has two options used here: `ParamsInSDPOnly` imitates a camera that never repeats its parameter sets in the stream, and `SkipKeyframes` one whose stream cannot be decoded.
 
 **Files:**
 - Create: `internal/ingest/ingest.go`
@@ -1219,6 +1417,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -1309,6 +1508,31 @@ func checkStream(t *testing.T, codec media.Codec) {
 	}
 }
 
+// Some cameras announce their parameter sets only in the session description
+// and never repeat them in the stream. The stream must still be read.
+func checkParamsInSDPOnly(t *testing.T, codec media.Codec) {
+	clip := testclip.Make(t, codec)
+	srv, err := rtsptest.StartWith(rtsptest.Options{Addr: "127.0.0.1:0", Path: clip, Codec: codec, FPS: 10, ParamsInSDPOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	c := &collector{}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	_ = RunOnce(ctx, Config{URL: srv.URL(), Clock: func() time.Duration { return time.Since(start) }}, c)
+	if len(c.params) == 0 || !c.params[0].Complete() {
+		t.Fatalf("parameters = %+v", c.params)
+	}
+	if len(c.units) < 10 {
+		t.Fatalf("units = %d, want at least 10", len(c.units))
+	}
+}
+
+func TestReadsH264WithParametersOnlyInSDP(t *testing.T) { checkParamsInSDPOnly(t, media.H264) }
+func TestReadsH265WithParametersOnlyInSDP(t *testing.T) { checkParamsInSDPOnly(t, media.H265) }
+
 func TestReadsH264(t *testing.T) { checkStream(t, media.H264) }
 func TestReadsH265(t *testing.T) { checkStream(t, media.H265) }
 
@@ -1318,6 +1542,81 @@ func TestUnreachableCameraFails(t *testing.T) {
 	err := RunOnce(ctx, Config{URL: "rtsp://127.0.0.1:1/none", Clock: func() time.Duration { return 0 }}, &collector{})
 	if err == nil {
 		t.Fatal("no error for an address nothing listens on")
+	}
+}
+
+// A camera that never sends a keyframe must be reported, not waited on forever.
+func TestStreamWithoutKeyframesTimesOut(t *testing.T) {
+	clip := testclip.Make(t, media.H264)
+	srv, err := rtsptest.StartWith(rtsptest.Options{Addr: "127.0.0.1:0", Path: clip, Codec: media.H264, FPS: 10, SkipKeyframes: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	began := time.Now()
+	err = RunOnce(context.Background(), Config{URL: srv.URL(), StartTimeout: time.Second,
+		Clock: func() time.Duration { return time.Since(began) }}, &collector{})
+	if !errors.Is(err, ErrNoPicture) {
+		t.Fatalf("RunOnce = %v, want ErrNoPicture", err)
+	}
+	if took := time.Since(began); took > 5*time.Second {
+		t.Fatalf("took %s to give up with a 1 s limit", took)
+	}
+}
+
+// Stopping must not wait for a camera that accepted the connection and then
+// said nothing.
+func TestStopsPromptlyWhenCameraNeverAnswers(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			defer conn.Close() // held open, never answered
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(300*time.Millisecond, cancel)
+	began := time.Now()
+	err = RunOnce(ctx, Config{URL: "rtsp://" + ln.Addr().String() + "/s", Clock: func() time.Duration { return 0 }}, &collector{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunOnce = %v, want context.Canceled", err)
+	}
+	if took := time.Since(began); took > 3*time.Second {
+		t.Fatalf("took %s to stop; the library's own timeout is 10 s", took)
+	}
+}
+
+func TestHasPicture(t *testing.T) {
+	if hasPicture([][]byte{{0x67, 1}, {0x68, 2}}, media.H264) {
+		t.Fatal("parameter sets alone reported as a picture")
+	}
+	if !hasPicture([][]byte{{0x67, 1}, {0x65, 2}}, media.H264) {
+		t.Fatal("an IDR slice not reported as a picture")
+	}
+	if hasPicture([][]byte{{33 << 1, 0}}, media.H265) {
+		t.Fatal("an H265 SPS alone reported as a picture")
+	}
+	if !hasPicture([][]byte{{19 << 1, 0}}, media.H265) {
+		t.Fatal("an H265 IDR slice not reported as a picture")
+	}
+}
+
+func TestWithParamsAddsThemOnlyWhenMissing(t *testing.T) {
+	p := media.Params{Codec: media.H264, SPS: []byte{0x67, 1}, PPS: []byte{0x68, 2}}
+	idr := []byte{0x65, 3}
+	if got := withParams(p, [][]byte{idr}); len(got) != 3 || got[0][0] != 0x67 || got[2][0] != 0x65 {
+		t.Fatalf("got %x", got)
+	}
+	if got := withParams(p, [][]byte{{0x67, 9}, idr}); len(got) != 2 {
+		t.Fatalf("parameter sets added although the unit has its own: %x", got)
 	}
 }
 
@@ -1366,7 +1665,7 @@ func TestMergeParamsCopiesTheBytes(t *testing.T) {
 
 Run: `go test ./internal/ingest/`
 
-Expected: the build fails with `undefined: RunOnce`, `undefined: Config` and `undefined: mergeParams`.
+Expected: the build fails with `undefined: RunOnce`, `undefined: Config`, `undefined: ErrNoPicture`, `undefined: hasPicture`, `undefined: withParams` and `undefined: mergeParams`.
 
 - [ ] **Step 3: Write the implementation**
 
@@ -1381,6 +1680,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/bluenviron/gortsplib/v5"
@@ -1404,10 +1704,22 @@ type Config struct {
 	URL   string
 	UDP   bool                 // use UDP; the default is TCP
 	Clock func() time.Duration // server monotonic clock
+
+	// StartTimeout is how long to wait after playback starts for the first
+	// decodable picture before giving up. The default is 10 seconds.
+	StartTimeout time.Duration
+
+	// OnDrop is called, from the stream's goroutine, each time a picture is
+	// discarded, with the reason. It may be nil.
+	OnDrop func(reason string)
 }
 
 // ErrNoVideo is returned when the stream offers neither H264 nor H265.
 var ErrNoVideo = errors.New("ingest: stream has no H264 or H265 video")
+
+// ErrNoPicture is returned when a stream plays but delivers no decodable
+// picture within StartTimeout: no keyframe, or parameter sets never complete.
+var ErrNoPicture = errors.New("ingest: no decodable picture received")
 
 type decoder interface {
 	Decode(pkt *rtp.Packet) ([][]byte, error)
@@ -1418,10 +1730,27 @@ type dtsExtractor interface {
 }
 
 // RunOnce connects, plays until the stream fails or ctx ends, and returns why.
+// When ctx ends it returns ctx.Err() promptly, whatever stage it had reached.
 func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
+	if cfg.StartTimeout <= 0 {
+		cfg.StartTimeout = 10 * time.Second
+	}
+	drop := func(reason string) {
+		if cfg.OnDrop != nil {
+			cfg.OnDrop(reason)
+		}
+	}
+	// fail reports ctx's error in preference to the one it caused.
+	fail := func(err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("ingest: %w", err)
+	}
+
 	u, err := base.ParseURL(cfg.URL)
 	if err != nil {
-		return fmt.Errorf("ingest: %w", err)
+		return fail(err)
 	}
 	c := gortsplib.Client{Scheme: u.Scheme, Host: u.Host}
 	if !cfg.UDP {
@@ -1429,13 +1758,17 @@ func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
 		c.Protocol = &p
 	}
 	if err = c.Start(); err != nil {
-		return fmt.Errorf("ingest: %w", err)
+		return fail(err)
 	}
 	defer c.Close()
+	// Closing the client is what interrupts a request that is waiting on the
+	// camera; without this a cancelled context would wait out the timeout.
+	stop := context.AfterFunc(ctx, c.Close)
+	defer stop()
 
 	desc, _, err := c.Describe(u)
 	if err != nil {
-		return fmt.Errorf("ingest: %w", err)
+		return fail(err)
 	}
 
 	var (
@@ -1466,16 +1799,17 @@ func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
 		return ErrNoVideo
 	}
 	if err != nil {
-		return fmt.Errorf("ingest: %w", err)
+		return fail(err)
 	}
 	if params.Complete() {
 		sink.SetParams(params)
 	}
 
 	if _, err = c.Setup(desc.BaseURL, medi, 0, 0); err != nil {
-		return fmt.Errorf("ingest: %w", err)
+		return fail(err)
 	}
 
+	var pushed, timedOut atomic.Bool
 	started := false
 	c.OnPacketRTP(medi, forma, func(pkt *rtp.Packet) {
 		pts, ok := c.PacketPTS(medi, pkt)
@@ -1486,40 +1820,107 @@ func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
 		if derr != nil {
 			return // more packets needed, or a lost packet: the decoder resynchronises
 		}
-		if updated, changed := mergeParams(params, au); changed {
-			params = updated
-			if params.Complete() {
-				sink.SetParams(params)
-			}
+		if !hasPicture(au, params.Codec) {
+			return // parameter sets or other data sent on their own
 		}
 		key := isKey(au)
+		if key {
+			// Parameter sets are taken only from keyframes. A stream that
+			// alternates between several picture parameter sets inside a
+			// group is not supported: the container holds one of each.
+			if updated, changed := mergeParams(params, au); changed {
+				params = updated
+				if params.Complete() {
+					sink.SetParams(params)
+				}
+			}
+		}
 		if !started {
 			if !key || !params.Complete() {
 				return
 			}
 			started = true
 		}
-		d, derr := dts.Extract(au, pts)
+		// The decode-time extractor must see the parameter sets in the
+		// stream. Cameras that announce them only in the session description
+		// never send them, so they are supplied here.
+		forDTS := au
+		if key {
+			forDTS = withParams(params, au)
+		}
+		d, derr := dts.Extract(forDTS, pts)
 		if derr != nil {
+			drop("decode time: " + derr.Error())
+			started = false // resume cleanly at the next keyframe
 			return
 		}
+		pushed.Store(true)
 		sink.Push(media.Unit{Arrival: cfg.Clock(), PTS: pts, DTS: d, NALUs: au, Keyframe: key})
 	})
 
 	if _, err = c.Play(nil); err != nil {
-		return fmt.Errorf("ingest: %w", err)
+		return fail(err)
 	}
 
-	done := make(chan error, 1)
-	go func() { done <- c.Wait() }()
-	select {
-	case <-ctx.Done():
-		c.Close()
-		<-done
-		return ctx.Err()
-	case err = <-done:
-		return fmt.Errorf("ingest: %w", err)
+	watchdog := time.AfterFunc(cfg.StartTimeout, func() {
+		if !pushed.Load() {
+			timedOut.Store(true)
+			c.Close()
+		}
+	})
+	defer watchdog.Stop()
+
+	err = c.Wait()
+	if ctx.Err() == nil && timedOut.Load() {
+		return ErrNoPicture
 	}
+	return fail(err)
+}
+
+// naluType returns the NAL unit type for the codec.
+func naluType(n []byte, codec media.Codec) byte {
+	if codec == media.H265 {
+		return (n[0] >> 1) & 0x3f
+	}
+	return n[0] & 0x1f
+}
+
+// hasPicture reports whether an access unit contains coded picture data.
+func hasPicture(au [][]byte, codec media.Codec) bool {
+	for _, n := range au {
+		if len(n) == 0 {
+			continue
+		}
+		t := naluType(n, codec)
+		if codec == media.H265 {
+			if t <= 31 {
+				return true
+			}
+		} else if t >= 1 && t <= 5 {
+			return true
+		}
+	}
+	return false
+}
+
+// withParams returns au with the parameter sets in front, unless au already
+// carries a sequence parameter set of its own.
+func withParams(p media.Params, au [][]byte) [][]byte {
+	spsType := byte(7)
+	if p.Codec == media.H265 {
+		spsType = 33
+	}
+	for _, n := range au {
+		if len(n) > 0 && naluType(n, p.Codec) == spsType {
+			return au
+		}
+	}
+	out := make([][]byte, 0, len(au)+3)
+	if p.Codec == media.H265 {
+		out = append(out, p.VPS)
+	}
+	out = append(out, p.SPS, p.PPS)
+	return append(out, au...)
 }
 
 // mergeParams returns p updated with any parameter sets found in au.
@@ -1535,8 +1936,9 @@ func mergeParams(p media.Params, au [][]byte) (media.Params, bool) {
 		if len(n) == 0 {
 			continue
 		}
+		t := naluType(n, p.Codec)
 		if p.Codec == media.H265 {
-			switch (n[0] >> 1) & 0x3f {
+			switch t {
 			case 32:
 				set(&p.VPS, n)
 			case 33:
@@ -1546,7 +1948,7 @@ func mergeParams(p media.Params, au [][]byte) (media.Params, bool) {
 			}
 			continue
 		}
-		switch n[0] & 0x1f {
+		switch t {
 		case 7:
 			set(&p.SPS, n)
 		case 8:
@@ -1561,7 +1963,25 @@ func mergeParams(p media.Params, au [][]byte) (media.Params, bool) {
 
 Run: `go test ./internal/ingest/ -count=1 -v 2>&1 | grep -E "^(--- |ok|FAIL|PASS)"`
 
-Expected: `--- PASS` for `TestReadsH264`, `TestReadsH265`, `TestUnreachableCameraFails`, `TestBadAddressFails`, `TestMergeParamsH264`, `TestMergeParamsH265`, `TestMergeParamsCopiesTheBytes`, then `ok`. The package takes about 15 seconds. No test may show `SKIP`.
+Expected: `--- PASS` for all thirteen tests, then `ok`:
+
+```
+TestReadsH264WithParametersOnlyInSDP
+TestReadsH265WithParametersOnlyInSDP
+TestReadsH264
+TestReadsH265
+TestUnreachableCameraFails
+TestStreamWithoutKeyframesTimesOut
+TestStopsPromptlyWhenCameraNeverAnswers
+TestHasPicture
+TestWithParamsAddsThemOnlyWhenMissing
+TestBadAddressFails
+TestMergeParamsH264
+TestMergeParamsH265
+TestMergeParamsCopiesTheBytes
+```
+
+The package takes about 25 seconds. No test may show `SKIP`.
 
 - [ ] **Step 5: Commit**
 
@@ -1573,9 +1993,13 @@ git add internal/ingest && git commit -m "Add RTSP ingest for H.264 and H.265"
 
 ### Task 7: Segment writer
 
-One file holds an initialisation block followed by one fragment per keyframe group. A new file starts when any of these is true for the next group: none is open; the file has reached `MaxLen`; the parameter sets changed; the camera's decode clock restarted; or the camera's clock has drifted more than `MaxDrift` from the server's since the file began.
+One file holds an initialisation block followed by one fragment per keyframe group. A new file starts when any of these is true for the next group: none is open; the file has reached `MaxLen`; the parameter sets changed; the group's decode time does not follow the last picture written (a new camera session); or the camera's clock has drifted more than `MaxDrift` from the server's since the file began.
 
-The last sample of each group has no successor when the group is written, so its duration repeats the previous sample's. Each fragment carries its own base time, so this does not accumulate.
+A picture lasts until the next one decodes. For the last picture of a group, that is the next keyframe, whose decode time the ring buffer supplies (`GOP.NextDTS`). Only when the stream ends is it unknown, and then the previous picture's duration is repeated.
+
+A file is named and dated by when its first picture arrived, through `Writer.Wall`, not by when it is written. Today the two differ by one keyframe group; in plan 3, pre-trigger footage is written seconds after it arrived.
+
+If a write fails, the partial fragment is cut off so the file still ends on a whole one; if even that fails the file is reported with `Damaged` set. A file that never received a fragment is deleted and not reported.
 
 **Files:**
 - Create: `internal/segment/writer.go`
@@ -1618,7 +2042,7 @@ func testParams(t *testing.T) media.Params {
 	return media.Params{Codec: media.H264, SPS: sps, PPS: pps}
 }
 
-// gop builds a group of n units at 10 frames per second starting at decode time dts.
+// gop builds a group of n units at 10 pictures per second starting at decode time dts.
 // The payloads are not decodable video; the writer only packages them.
 func gop(dts int64, n int) []media.Unit {
 	const step = media.ClockRate / 10
@@ -1643,49 +2067,37 @@ func shift(units []media.Unit, d time.Duration) []media.Unit {
 	return units
 }
 
-func TestRotatesWhenCameraClockDrifts(t *testing.T) {
-	w, infos := newWriter(t, time.Minute)
-	p := testParams(t)
-	if err := w.WriteGOP(p, gop(0, 10)); err != nil {
-		t.Fatal(err)
-	}
-	// Within the limit: same file.
-	if err := w.WriteGOP(p, shift(gop(media.ClockRate, 10), 900*time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	// Beyond the limit: a new file.
-	if err := w.WriteGOP(p, shift(gop(2*media.ClockRate, 10), 1100*time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if len(*infos) != 2 {
-		t.Fatalf("files = %d, want 2", len(*infos))
-	}
-	if d := (*infos)[0].Duration; d != 2*time.Second {
-		t.Errorf("first file lasts %s, want 2s", d)
-	}
-}
+// epoch is the wall-clock time of arrival time zero in these tests.
+var epoch = time.Date(2026, 11, 29, 14, 5, 10, 0, time.UTC)
 
 func newWriter(t *testing.T, maxLen time.Duration) (*Writer, *[]Info) {
 	t.Helper()
 	var infos []Info
-	clock := time.Date(2026, 11, 29, 14, 5, 9, 0, time.UTC)
 	w := &Writer{Dir: t.TempDir(), Camera: "cam1", MaxLen: maxLen,
-		Now:     func() time.Time { clock = clock.Add(time.Second); return clock },
+		Wall:    func(arrival time.Duration) time.Time { return epoch.Add(arrival) },
 		OnClose: func(i Info) { infos = append(infos, i) }}
 	return w, &infos
 }
 
-func TestFileNameAndLayout(t *testing.T) {
-	w, infos := newWriter(t, time.Minute)
-	if err := w.WriteGOP(testParams(t), gop(0, 10)); err != nil {
+// put writes a group whose following keyframe is not known.
+func put(t *testing.T, w *Writer, p media.Params, units []media.Unit) {
+	t.Helper()
+	if err := w.WriteGOP(p, units, 0, false); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func closeWriter(t *testing.T, w *Writer) {
+	t.Helper()
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestFileNameAndLayout(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	put(t, w, testParams(t), gop(0, 10))
+	closeWriter(t, w)
 	rel, err := filepath.Rel(w.Dir, (*infos)[0].Path)
 	if err != nil {
 		t.Fatal(err)
@@ -1699,23 +2111,37 @@ func TestFileNameAndLayout(t *testing.T) {
 	}
 }
 
+// A file is dated by when its first picture arrived, not by when it is
+// written: footage written late from a buffer must land where it happened.
+func TestFileIsDatedByArrivalOfItsFirstPicture(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	put(t, w, testParams(t), gop(90*media.ClockRate, 10)) // arrived 90 s after the epoch
+	closeWriter(t, w)
+	i := (*infos)[0]
+	if want := epoch.Add(90 * time.Second); !i.Start.Equal(want) {
+		t.Fatalf("Start = %s, want %s", i.Start, want)
+	}
+	if !strings.Contains(filepath.Base(i.Path), "20261129T140640Z") {
+		t.Fatalf("file name %s does not carry the arrival time", filepath.Base(i.Path))
+	}
+}
+
 func TestInfoReportsDurationAndSize(t *testing.T) {
 	w, infos := newWriter(t, time.Minute)
 	p := testParams(t)
 	for i := 0; i < 3; i++ {
-		if err := w.WriteGOP(p, gop(int64(i)*media.ClockRate, 10)); err != nil {
-			t.Fatal(err)
-		}
+		put(t, w, p, gop(int64(i)*media.ClockRate, 10))
 	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
+	closeWriter(t, w)
 	if len(*infos) != 1 {
 		t.Fatalf("files = %d, want 1", len(*infos))
 	}
 	i := (*infos)[0]
 	if i.Duration != 3*time.Second {
 		t.Errorf("duration = %s, want 3s", i.Duration)
+	}
+	if i.Damaged {
+		t.Error("an untroubled file is reported damaged")
 	}
 	st, err := os.Stat(i.Path)
 	if err != nil {
@@ -1726,17 +2152,37 @@ func TestInfoReportsDurationAndSize(t *testing.T) {
 	}
 }
 
+// The last picture of a group lasts until the next keyframe decodes. When
+// that time is known it is used exactly, whatever the rate before it.
+func TestLastPictureLastsUntilTheNextKeyframe(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	units := gop(0, 10) // pictures every 0.1 s, the last at 0.9 s
+	// The next keyframe comes at 1.5 s: the last picture lasts 0.6 s, not 0.1 s.
+	if err := w.WriteGOP(testParams(t), units, 135000, true); err != nil {
+		t.Fatal(err)
+	}
+	closeWriter(t, w)
+	if d := (*infos)[0].Duration; d != 1500*time.Millisecond {
+		t.Fatalf("duration = %s, want 1.5s", d)
+	}
+}
+
+func TestUnknownNextKeyframeAssumesSteadyRate(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	put(t, w, testParams(t), gop(0, 10))
+	closeWriter(t, w)
+	if d := (*infos)[0].Duration; d != time.Second {
+		t.Fatalf("duration = %s, want 1s", d)
+	}
+}
+
 func TestRotatesAfterMaxLenAtGroupBoundary(t *testing.T) {
 	w, infos := newWriter(t, 2*time.Second)
 	p := testParams(t)
 	for i := 0; i < 5; i++ { // five groups of 1 second
-		if err := w.WriteGOP(p, gop(int64(i)*media.ClockRate, 10)); err != nil {
-			t.Fatal(err)
-		}
+		put(t, w, p, gop(int64(i)*media.ClockRate, 10))
 	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
+	closeWriter(t, w)
 	if len(*infos) != 3 {
 		t.Fatalf("files = %d, want 3 (2 s, 2 s, 1 s)", len(*infos))
 	}
@@ -1748,44 +2194,54 @@ func TestRotatesAfterMaxLenAtGroupBoundary(t *testing.T) {
 func TestRotatesWhenParametersChange(t *testing.T) {
 	w, infos := newWriter(t, time.Minute)
 	p := testParams(t)
-	if err := w.WriteGOP(p, gop(0, 10)); err != nil {
-		t.Fatal(err)
-	}
+	put(t, w, p, gop(0, 10))
 	q := p
 	q.PPS = append([]byte(nil), p.PPS...)
 	q.PPS[len(q.PPS)-1] ^= 0x40
-	if err := w.WriteGOP(q, gop(media.ClockRate, 10)); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
+	put(t, w, q, gop(media.ClockRate, 10))
+	closeWriter(t, w)
 	if len(*infos) != 2 {
 		t.Fatalf("files = %d, want 2", len(*infos))
 	}
 }
 
-func TestRotatesWhenDecodeTimeRestarts(t *testing.T) {
+// A new camera session starts its clock again. Even a small step backwards
+// must start a new file: within a file, decode times only increase.
+func TestRotatesWhenDecodeTimeDoesNotAdvance(t *testing.T) {
+	for name, next := range map[string]int64{
+		"far back":       0,
+		"slightly back":  50*media.ClockRate + 4500, // inside the group already written
+		"same as before": 50*media.ClockRate + 81000,
+	} {
+		w, infos := newWriter(t, time.Minute)
+		p := testParams(t)
+		put(t, w, p, gop(50*media.ClockRate, 10)) // last picture at 50 s + 81000 ticks
+		put(t, w, p, shift(gop(next, 10), ticks(50*media.ClockRate+90000-next)))
+		closeWriter(t, w)
+		if len(*infos) != 2 {
+			t.Errorf("%s: files = %d, want 2", name, len(*infos))
+		}
+	}
+}
+
+func TestRotatesWhenCameraClockDrifts(t *testing.T) {
 	w, infos := newWriter(t, time.Minute)
 	p := testParams(t)
-	if err := w.WriteGOP(p, gop(50*media.ClockRate, 10)); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.WriteGOP(p, gop(0, 10)); err != nil { // a new camera session
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
+	put(t, w, p, gop(0, 10))
+	put(t, w, p, shift(gop(media.ClockRate, 10), 900*time.Millisecond))    // within the limit
+	put(t, w, p, shift(gop(2*media.ClockRate, 10), 1100*time.Millisecond)) // beyond it
+	closeWriter(t, w)
 	if len(*infos) != 2 {
 		t.Fatalf("files = %d, want 2", len(*infos))
+	}
+	if d := (*infos)[0].Duration; d != 2*time.Second {
+		t.Errorf("first file lasts %s, want 2s", d)
 	}
 }
 
 func TestRejectsGroupNotStartingWithKeyframe(t *testing.T) {
 	w, _ := newWriter(t, time.Minute)
-	units := gop(0, 3)[1:]
-	if err := w.WriteGOP(testParams(t), units); err == nil {
+	if err := w.WriteGOP(testParams(t), gop(0, 3)[1:], 0, false); err == nil {
 		t.Fatal("no error for a group without a leading keyframe")
 	}
 }
@@ -1794,20 +2250,29 @@ func TestRejectsIncompleteParameters(t *testing.T) {
 	w, _ := newWriter(t, time.Minute)
 	p := testParams(t)
 	p.PPS = nil
-	if err := w.WriteGOP(p, gop(0, 3)); err == nil {
+	if err := w.WriteGOP(p, gop(0, 3), 0, false); err == nil {
 		t.Fatal("no error for missing PPS")
+	}
+}
+
+func TestRejectsDecodeTimesThatDoNotIncrease(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	units := gop(0, 3)
+	units[2].DTS = units[1].DTS
+	if err := w.WriteGOP(testParams(t), units, 0, false); err == nil {
+		t.Fatal("no error for a repeated decode time")
+	}
+	closeWriter(t, w)
+	if len(*infos) != 0 {
+		t.Fatal("a file was created for a group that was rejected")
 	}
 }
 
 func TestFallbackFilesAreMarkedInTheName(t *testing.T) {
 	w, infos := newWriter(t, time.Minute)
 	w.Fallback = true
-	if err := w.WriteGOP(testParams(t), gop(0, 10)); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
+	put(t, w, testParams(t), gop(0, 10))
+	closeWriter(t, w)
 	i := (*infos)[0]
 	if !i.Fallback || !strings.HasSuffix(i.Path, "-fb.mp4") {
 		t.Fatalf("fallback = %v, path = %s", i.Fallback, i.Path)
@@ -1817,12 +2282,8 @@ func TestFallbackFilesAreMarkedInTheName(t *testing.T) {
 func TestFileStartsWithReadableInit(t *testing.T) {
 	w, infos := newWriter(t, time.Minute)
 	p := testParams(t)
-	if err := w.WriteGOP(p, gop(0, 10)); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
+	put(t, w, p, gop(0, 10))
+	closeWriter(t, w)
 	f, err := os.Open((*infos)[0].Path)
 	if err != nil {
 		t.Fatal(err)
@@ -1841,11 +2302,50 @@ func TestFileStartsWithReadableInit(t *testing.T) {
 	}
 }
 
-func TestCloseWithoutOpenFileIsHarmless(t *testing.T) {
+// A failed write must not pass unnoticed: the file is reported, and reported
+// as damaged.
+func TestWriteErrorIsReportedAsDamage(t *testing.T) {
 	w, infos := newWriter(t, time.Minute)
-	if err := w.Close(); err != nil {
+	p := testParams(t)
+	put(t, w, p, gop(0, 10))
+	w.f.Close() // every later operation on the file now fails, as on a lost drive
+	if err := w.WriteGOP(p, gop(media.ClockRate, 10), 0, false); err == nil {
+		t.Fatal("no error writing to a closed file")
+	}
+	if err := w.Close(); err == nil {
+		t.Fatal("no error closing a file that failed")
+	}
+	if len(*infos) != 1 || !(*infos)[0].Damaged {
+		t.Fatalf("infos = %+v, want one file marked damaged", *infos)
+	}
+	// The writer is usable again: the next group opens a new file.
+	put(t, w, p, gop(2*media.ClockRate, 10))
+	closeWriter(t, w)
+	if len(*infos) != 2 || (*infos)[1].Damaged {
+		t.Fatalf("infos = %+v, want a second, undamaged file", *infos)
+	}
+}
+
+// A file that never received a fragment holds no video and must not be left
+// behind or reported, or a full disc would fill the index with empty files.
+func TestFileWithoutVideoIsRemoved(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	if err := w.open(testParams(t), gop(0, 1)[0]); err != nil {
 		t.Fatal(err)
 	}
+	path := w.info.Path
+	closeWriter(t, w)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("empty file still exists (stat error: %v)", err)
+	}
+	if len(*infos) != 0 {
+		t.Fatal("OnClose called for a file without video")
+	}
+}
+
+func TestCloseWithoutOpenFileIsHarmless(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	closeWriter(t, w)
 	if len(*infos) != 0 {
 		t.Fatal("OnClose called with no file open")
 	}
@@ -1890,58 +2390,86 @@ const MaxDrift = time.Second
 // Info describes a segment file.
 type Info struct {
 	Path     string
-	Start    time.Time     // wall clock, UTC, when the file was opened
+	Start    time.Time     // wall clock, UTC, when the file's first picture arrived
 	Duration time.Duration // media time written
 	Bytes    int64
 	Fallback bool
+	Damaged  bool // a write or close failed; the file may end in a broken fragment
 }
 
 // Writer writes one camera's video as a sequence of segment files.
 // It is not safe for concurrent use.
 type Writer struct {
-	Dir      string           // storage folder
-	Camera   string           // camera identifier, used as a folder name
-	MaxLen   time.Duration    // a new file starts at the first group after this much video
-	Now      func() time.Time // wall clock
-	OnClose  func(Info)       // called after each file is closed; may be nil
-	Fallback bool             // mark files opened from now on as fallback footage
+	Dir    string        // storage folder
+	Camera string        // camera identifier, used as a folder name
+	MaxLen time.Duration // a new file starts at the first group after this much video
+
+	// Wall converts a unit's arrival time to wall-clock time. A file is named
+	// and dated by when its first picture arrived, not by when it was written,
+	// so footage written late (from a buffer) lands at the right place on the
+	// timeline.
+	Wall func(arrival time.Duration) time.Time
+
+	OnClose  func(Info) // called after each file is closed; may be nil
+	Fallback bool       // mark files opened from now on as fallback footage
 
 	f            *os.File
 	info         Info
 	params       media.Params
 	startArrival time.Duration
 	startDTS     int64
-	endDTS       int64
+	lastDTS      int64 // decode time of the last picture written
+	endDTS       int64 // decode time at which the last picture written ends
 	seq          uint32
+	damaged      bool
 }
 
-// WriteGOP appends one keyframe group as one fragment, starting a new file
-// when none is open, when MaxLen is reached, or when the parameters change.
-func (w *Writer) WriteGOP(p media.Params, units []media.Unit) error {
+// WriteGOP appends one keyframe group as one fragment. nextDTS is the decode
+// time of the keyframe that follows the group, which fixes how long its last
+// picture lasts; pass hasNext false when that is not known.
+//
+// A new file is started when none is open, when MaxLen is reached, when the
+// parameters change, when the camera's clock restarts, or when it has drifted
+// more than MaxDrift from the server's.
+//
+// After an error the open file is intact up to the previous group and stays
+// open; the caller decides whether to Close it.
+func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, hasNext bool) error {
 	if len(units) == 0 || !units[0].Keyframe {
 		return fmt.Errorf("segment: a group must start with a keyframe")
 	}
 	if !p.Complete() {
 		return fmt.Errorf("segment: incomplete parameter sets")
 	}
-	// A decode time more than a second before the end of what was written
-	// means the camera session restarted and its clock began again.
-	restarted := units[0].DTS < w.endDTS-media.ClockRate
-	// Media time comes from the camera's clock, the timeline from the
-	// server's. When they have drifted apart by more than MaxDrift since the
-	// file began, a new file re-anchors them.
-	drift := (units[0].Arrival - w.startArrival) - ticks(units[0].DTS-w.startDTS)
-	drifted := drift > MaxDrift || drift < -MaxDrift
-	if w.f != nil && (restarted || drifted || !p.Equal(w.params) || ticks(units[0].DTS-w.startDTS) >= w.MaxLen) {
-		if err := w.Close(); err != nil {
-			return err
+	for i := 1; i < len(units); i++ {
+		if units[i].DTS <= units[i-1].DTS {
+			return fmt.Errorf("segment: decode times do not increase (%d after %d)", units[i].DTS, units[i-1].DTS)
+		}
+	}
+	last := len(units) - 1
+	if hasNext && nextDTS <= units[last].DTS {
+		hasNext = false // a restarted clock: fall back to the estimate
+	}
+
+	if w.f != nil {
+		// Decode times never go backwards within a session, so a group that
+		// does not follow the last picture written is a new camera session.
+		restarted := units[0].DTS <= w.lastDTS
+		// Media time comes from the camera's clock, the timeline from the
+		// server's. When they have drifted apart by more than MaxDrift since
+		// the file began, a new file re-anchors them.
+		drift := (units[0].Arrival - w.startArrival) - ticks(units[0].DTS-w.startDTS)
+		drifted := drift > MaxDrift || drift < -MaxDrift
+		if restarted || drifted || !p.Equal(w.params) || ticks(units[0].DTS-w.startDTS) >= w.MaxLen {
+			if err := w.Close(); err != nil {
+				return err
+			}
 		}
 	}
 	if w.f == nil {
-		if err := w.open(p, units[0].DTS); err != nil {
+		if err := w.open(p, units[0]); err != nil {
 			return err
 		}
-		w.startArrival = units[0].Arrival
 	}
 
 	samples := make([]*fmp4.Sample, len(units))
@@ -1958,36 +2486,48 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit) error {
 		}
 		samples[i] = s
 	}
-	// A sample lasts until the next one decodes. The last sample of a group
-	// has no successor yet, so it repeats the previous duration.
+	// A picture lasts until the next one decodes.
 	for i := range samples {
 		switch {
-		case i+1 < len(units):
+		case i < last:
 			samples[i].Duration = uint32(units[i+1].DTS - units[i].DTS)
+		case hasNext:
+			samples[i].Duration = uint32(nextDTS - units[i].DTS)
 		case i > 0:
-			samples[i].Duration = samples[i-1].Duration
+			samples[i].Duration = samples[i-1].Duration // unknown: assume a steady rate
 		default:
-			samples[i].Duration = media.ClockRate / 25
+			samples[i].Duration = media.ClockRate / 25 // a lone picture: assume 25 per second
 		}
 	}
 
+	offset, err := w.f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		w.damaged = true
+		return fmt.Errorf("segment: %w", err)
+	}
 	part := fmp4.Part{SequenceNumber: w.seq, Tracks: []*fmp4.PartTrack{{
 		ID:       1,
 		BaseTime: uint64(units[0].DTS - w.startDTS),
 		Samples:  samples,
 	}}}
-	if err := part.Marshal(w.f); err != nil {
+	if err = part.Marshal(w.f); err != nil {
+		// Remove the partial fragment so the file still ends on a whole one.
+		if terr := w.f.Truncate(offset); terr != nil {
+			w.damaged = true
+		} else if _, serr := w.f.Seek(offset, io.SeekStart); serr != nil {
+			w.damaged = true
+		}
 		return fmt.Errorf("segment: %w", err)
 	}
 	w.seq++
-	last := len(units) - 1
+	w.lastDTS = units[last].DTS
 	w.endDTS = units[last].DTS + int64(samples[last].Duration)
 	return nil
 }
 
-func (w *Writer) open(p media.Params, dts int64) error {
-	now := w.Now().UTC()
-	dir := filepath.Join(w.Dir, w.Camera, now.Format("2006"), now.Format("01"), now.Format("02"), now.Format("15"))
+func (w *Writer) open(p media.Params, first media.Unit) error {
+	start := w.Wall(first.Arrival).UTC()
+	dir := filepath.Join(w.Dir, w.Camera, start.Format("2006"), start.Format("01"), start.Format("02"), start.Format("15"))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("segment: %w", err)
 	}
@@ -1995,7 +2535,7 @@ func (w *Writer) open(p media.Params, dts int64) error {
 	if _, err := rand.Read(suffix[:]); err != nil {
 		return fmt.Errorf("segment: %w", err)
 	}
-	name := now.Format("20060102T150405Z") + "-" + hex.EncodeToString(suffix[:])
+	name := start.Format("20060102T150405Z") + "-" + hex.EncodeToString(suffix[:])
 	if w.Fallback {
 		name += "-fb"
 	}
@@ -2017,29 +2557,42 @@ func (w *Writer) open(p media.Params, dts int64) error {
 		os.Remove(path)
 		return fmt.Errorf("segment: %w", err)
 	}
-	w.f, w.params, w.startDTS, w.endDTS, w.seq = f, p, dts, dts, 0
-	w.info = Info{Path: path, Start: now, Fallback: w.Fallback}
+	w.f, w.params, w.seq, w.damaged = f, p, 0, false
+	w.startArrival = first.Arrival
+	w.startDTS, w.endDTS = first.DTS, first.DTS
+	w.lastDTS = first.DTS - 1
+	w.info = Info{Path: path, Start: start, Fallback: w.Fallback}
 	return nil
 }
 
-// Close finishes the current file, if any.
+// Close finishes the current file, if any. A file that holds no video is
+// deleted and not reported. OnClose is called even when closing fails, with
+// Damaged set, so a caller never loses track of a file that exists.
 func (w *Writer) Close() error {
 	if w.f == nil {
 		return nil
 	}
-	size, serr := w.f.Seek(0, io.SeekEnd)
-	err := w.f.Close()
+	f, empty := w.f, w.seq == 0
 	w.f = nil
-	if serr != nil {
-		return fmt.Errorf("segment: %w", serr)
-	}
-	if err != nil {
-		return fmt.Errorf("segment: %w", err)
+	size, serr := f.Seek(0, io.SeekEnd)
+	cerr := f.Close()
+	if empty {
+		if rerr := os.Remove(w.info.Path); rerr != nil {
+			return fmt.Errorf("segment: %w", rerr)
+		}
+		return nil
 	}
 	w.info.Bytes = size
 	w.info.Duration = ticks(w.endDTS - w.startDTS)
+	w.info.Damaged = w.damaged || serr != nil || cerr != nil
 	if w.OnClose != nil {
 		w.OnClose(w.info)
+	}
+	if serr != nil {
+		return fmt.Errorf("segment: %w", serr)
+	}
+	if cerr != nil {
+		return fmt.Errorf("segment: %w", cerr)
 	}
 	return nil
 }
@@ -2071,7 +2624,7 @@ git add go.mod go.sum internal/segment && git commit -m "Add fragmented MP4 segm
 
 ### Task 8: Camera supervisor
 
-`Run` owns one camera. A reconnect loop calls `ingest.RunOnce` again and again, waiting 1 second after the first failure and doubling up to 60 seconds; a connection that lasted 10 seconds resets the delay. A second goroutine is the only one that touches the segment writer. After each connection ends, the loop flushes the ring buffer and asks the writer goroutine to finish the file, because the next connection's clock starts again.
+`Run` owns one camera. A reconnect loop calls `ingest.RunOnce` again and again, waiting 1 second after the first failure and doubling up to 60 seconds. The delay starts again from 1 second only after a connection has delivered video for 10 seconds; a connection that merely took a long time to fail does not reset it. That rule is the pure function `nextDelay`, so it can be tested without waiting. A second goroutine is the only one that touches the segment writer. After each connection ends, the loop flushes the ring buffer and asks the writer goroutine to finish the file, because the next connection's clock starts again.
 
 **Files:**
 - Create: `internal/record/record.go`
@@ -2115,6 +2668,64 @@ func TestRejectsBadOptions(t *testing.T) {
 	}
 }
 
+func TestNextDelay(t *testing.T) {
+	const lo, hi = time.Second, 60 * time.Second
+	// Repeated failures double the wait up to the limit.
+	cur := lo
+	var waits []time.Duration
+	for i := 0; i < 8; i++ {
+		var wait time.Duration
+		wait, cur = nextDelay(cur, lo, hi, 0)
+		waits = append(waits, wait)
+	}
+	want := []time.Duration{1, 2, 4, 8, 16, 32, 60, 60}
+	for i, w := range want {
+		if waits[i] != w*time.Second {
+			t.Fatalf("waits = %v, want %v seconds", waits, want)
+		}
+	}
+	// A connection that delivered video for long enough starts again from the minimum.
+	if wait, next := nextDelay(32*time.Second, lo, hi, stableAfter); wait != lo || next != 2*lo {
+		t.Fatalf("after a stable connection: wait %s, next %s; want %s and %s", wait, next, lo, 2*lo)
+	}
+	// One that took a long time to fail without delivering video does not.
+	if wait, _ := nextDelay(32*time.Second, lo, hi, 0); wait != 32*time.Second {
+		t.Fatalf("after a slow failure: wait %s, want 32s", wait)
+	}
+	if wait, _ := nextDelay(32*time.Second, lo, hi, stableAfter-time.Millisecond); wait != 32*time.Second {
+		t.Fatalf("after a short-lived connection: wait %s, want 32s", wait)
+	}
+}
+
+// collectSegments returns an OnSegment callback and a way to read what it has seen.
+func collectSegments() (func(segment.Info), func() []segment.Info) {
+	var mu sync.Mutex
+	var infos []segment.Info
+	add := func(i segment.Info) {
+		mu.Lock()
+		infos = append(infos, i)
+		mu.Unlock()
+	}
+	get := func() []segment.Info {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]segment.Info(nil), infos...)
+	}
+	return add, get
+}
+
+// waitFor polls until cond is true, failing the test after limit.
+func waitFor(t *testing.T, limit time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %s waiting for %s", limit, what)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // TestRecordsAcrossACameraRestart drops the camera mid-stream and brings it
 // back on the same address. Recording must resume, and no file may span the gap.
 func TestRecordsAcrossACameraRestart(t *testing.T) {
@@ -2129,52 +2740,63 @@ func TestRecordsAcrossACameraRestart(t *testing.T) {
 	}
 	addr, url := srv.Addr(), srv.URL()
 
-	var mu sync.Mutex
-	var infos []segment.Info
+	add, get := collectSegments()
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Options{
 			URL: url, Dir: t.TempDir(), Camera: "cam1", SegmentLen: time.Minute,
 			Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 			RetryMin: 200 * time.Millisecond, RetryMax: 400 * time.Millisecond,
-			OnSegment: func(i segment.Info) {
-				mu.Lock()
-				infos = append(infos, i)
-				mu.Unlock()
-			},
+			OnSegment: add,
 		})
 	}()
 
-	time.Sleep(2500 * time.Millisecond)
-	srv.Close()
-	time.Sleep(500 * time.Millisecond)
-	srv2, err := rtsptest.StartOn(addr, clip, media.H264, 10)
-	if err != nil {
-		cancel()
-		t.Fatal(err)
-	}
-	defer srv2.Close()
+	// Let the first session record for a while, then drop the camera. The
+	// file for the first session is closed when the drop is noticed.
 	time.Sleep(3 * time.Second)
+	srv.Close()
+	waitFor(t, 20*time.Second, "the first session's file to close", func() bool { return len(get()) == 1 })
+
+	// Bring the camera back on the same address. Another process may hold the
+	// port for a moment, so keep trying.
+	var srv2 *rtsptest.Server
+	waitFor(t, 10*time.Second, "the camera's address to be free again", func() bool {
+		srv2, err = rtsptest.StartOn(addr, clip, media.H264, 10)
+		return err == nil
+	})
+	defer srv2.Close()
+
+	// Stop once the second session has been recording for a few seconds. Its
+	// file closes on shutdown.
+	time.Sleep(4 * time.Second)
 	cancel()
 	if err = <-done; err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
+	infos := get()
 	if len(infos) != 2 {
 		t.Fatalf("files = %d, want 2 (one per camera session)", len(infos))
 	}
-	for _, i := range infos {
+	for n, i := range infos {
 		codec, frames := testclip.Probe(t, i.Path)
 		t.Logf("%s: %s, %d frames, %s", i.Path, codec, frames, i.Duration)
-		if codec != "h264" || frames < 10 {
-			t.Errorf("%s: codec %q, %d frames", i.Path, codec, frames)
+		if codec != "h264" || frames < 1 {
+			t.Errorf("file %d: codec %q, %d frames", n, codec, frames)
 		}
-		if i.Duration > 4*time.Second {
-			t.Errorf("%s lasts %s: it spans the gap", i.Path, i.Duration)
+		if i.Damaged {
+			t.Errorf("file %d is reported damaged", n)
 		}
+		// Each session lasted a few seconds. A file spanning the gap would be
+		// longer than both together.
+		if i.Duration > 6*time.Second {
+			t.Errorf("file %d lasts %s: it spans the gap", n, i.Duration)
+		}
+	}
+	if !infos[1].Start.After(infos[0].Start) {
+		t.Errorf("the second file (%s) does not start after the first (%s)", infos[1].Start, infos[0].Start)
 	}
 }
 ```
@@ -2189,7 +2811,6 @@ import (
 	"io"
 	"log/slog"
 	"os/exec"
-	"sync"
 	"testing"
 	"time"
 
@@ -2212,48 +2833,58 @@ func recordFor(t *testing.T, codec media.Codec, d time.Duration) []segment.Info 
 	}
 	defer srv.Close()
 
-	var mu sync.Mutex
-	var infos []segment.Info
+	add, get := collectSegments()
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
+	began := time.Now()
 	err = Run(ctx, Options{
 		URL: srv.URL(), Dir: t.TempDir(), Camera: "cam1", SegmentLen: 3 * time.Second,
-		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		OnSegment: func(i segment.Info) {
-			mu.Lock()
-			infos = append(infos, i)
-			mu.Unlock()
-		},
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), OnSegment: add,
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	mu.Lock()
-	defer mu.Unlock()
+	infos := get()
+	for _, i := range infos {
+		// A file is dated by when its first picture arrived, which is during the run.
+		if i.Start.Before(began.Add(-time.Second)) || i.Start.After(time.Now()) {
+			t.Errorf("%s is dated %s, outside the run", i.Path, i.Start)
+		}
+	}
 	return infos
 }
 
 func checkRecording(t *testing.T, codec media.Codec, wantCodec string) {
-	infos := recordFor(t, codec, 8*time.Second)
-	if len(infos) < 2 {
-		t.Fatalf("files = %d, want at least 2 in 8 s with a 3 s limit", len(infos))
+	// 10 seconds leaves room for a slow connection and still closes two full files.
+	infos := recordFor(t, codec, 10*time.Second)
+	if len(infos) < 3 {
+		t.Fatalf("files = %d, want at least 3 in 10 s with a 3 s limit", len(infos))
 	}
-	for _, i := range infos {
+	for n, i := range infos {
 		got, frames := testclip.Probe(t, i.Path)
 		t.Logf("%s: %s, %d frames, %s, %d bytes", i.Path, got, frames, i.Duration, i.Bytes)
 		if got != wantCodec {
-			t.Errorf("codec = %q, want %q", got, wantCodec)
+			t.Errorf("file %d: codec = %q, want %q", n, got, wantCodec)
 		}
-		if frames < 10 {
-			t.Errorf("frames = %d, want at least 10", frames)
+		if i.Damaged {
+			t.Errorf("file %d is reported damaged", n)
 		}
-	}
-	// The clip has a keyframe every second, so a 3 s limit gives exactly 3 s and 30 frames.
-	if d := infos[0].Duration; d != 3*time.Second {
-		t.Errorf("first file lasts %s, want 3s", d)
-	}
-	if _, frames := testclip.Probe(t, infos[0].Path); frames != 30 {
-		t.Errorf("first file has %d frames, want 30", frames)
+		if n == len(infos)-1 {
+			// The last file is cut off by the shutdown and may be short.
+			if frames < 1 {
+				t.Errorf("last file has no frames")
+			}
+			continue
+		}
+		// The clip has a keyframe every second and the camera's clock is the
+		// test server's counter, so every full file is exactly 3 s and 30
+		// frames however slowly this machine runs.
+		if i.Duration != 3*time.Second {
+			t.Errorf("file %d lasts %s, want 3s", n, i.Duration)
+		}
+		if frames != 30 {
+			t.Errorf("file %d has %d frames, want 30", n, frames)
+		}
 	}
 }
 
@@ -2265,7 +2896,7 @@ func TestRecordsH265(t *testing.T) { checkRecording(t, media.H265, "hevc") }
 
 Run: `go test ./internal/record/`
 
-Expected: the build fails with `undefined: Run` and `undefined: Options`.
+Expected: the build fails with `undefined: Run`, `undefined: Options`, `undefined: nextDelay` and `undefined: stableAfter`.
 
 - [ ] **Step 3: Write the implementation**
 
@@ -2278,12 +2909,15 @@ package record
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
+	"sync/atomic"
 	"time"
 
 	"github.com/ckir/wardreel/internal/ingest"
+	"github.com/ckir/wardreel/internal/media"
 	"github.com/ckir/wardreel/internal/ringbuf"
 	"github.com/ckir/wardreel/internal/segment"
 )
@@ -2305,7 +2939,8 @@ type Options struct {
 
 var cameraName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
-// stableAfter is how long a connection must last for the reconnect delay to start again from RetryMin.
+// stableAfter is how long video must have been arriving for the reconnect
+// delay to start again from RetryMin.
 const stableAfter = 10 * time.Second
 
 func (o *Options) defaults() error {
@@ -2339,6 +2974,38 @@ func (o *Options) defaults() error {
 	return nil
 }
 
+// nextDelay decides how long to wait before reconnecting. cur is the delay
+// that would apply now; streamed is how long video arrived on the connection
+// that just ended. It returns the wait to use and the delay for next time.
+// A connection that delivered video for stableAfter starts again from lo;
+// one that failed sooner, however long it took to fail, doubles up to hi.
+func nextDelay(cur, lo, hi, streamed time.Duration) (wait, next time.Duration) {
+	if streamed >= stableAfter {
+		cur = lo
+	}
+	return cur, min(cur*2, hi)
+}
+
+// session is the sink for one connection. It notes when video first arrived.
+type session struct {
+	*ringbuf.Buffer
+	first atomic.Int64 // UnixNano of the first unit, 0 if none
+}
+
+func (s *session) Push(u media.Unit) {
+	s.first.CompareAndSwap(0, time.Now().UnixNano())
+	s.Buffer.Push(u)
+}
+
+// streamed reports how long ago the first unit arrived, or 0 if none did.
+func (s *session) streamed() time.Duration {
+	first := s.first.Load()
+	if first == 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, first))
+}
+
 // Run records until ctx ends. It returns nil on a clean stop.
 func Run(ctx context.Context, o Options) error {
 	if err := o.defaults(); err != nil {
@@ -2347,12 +3014,15 @@ func Run(ctx context.Context, o Options) error {
 	log := o.Log.With("camera", o.Camera)
 
 	start := time.Now()
+	clock := func() time.Duration { return time.Since(start) }
 	buf := ringbuf.New(o.BufferSpan, o.BufferBytes)
 	gops, cancelSub := buf.Subscribe(16)
-	w := &segment.Writer{Dir: o.Dir, Camera: o.Camera, MaxLen: o.SegmentLen, Now: time.Now, OnClose: o.OnSegment}
+	w := &segment.Writer{Dir: o.Dir, Camera: o.Camera, MaxLen: o.SegmentLen, OnClose: o.OnSegment,
+		// The wall-clock time of something that arrived at monotonic time a.
+		Wall: func(a time.Duration) time.Time { return time.Now().Add(a - clock()) }}
 
 	write := func(g ringbuf.GOP) {
-		if err := w.WriteGOP(g.Params, g.Units); err != nil {
+		if err := w.WriteGOP(g.Params, g.Units, g.NextDTS, g.HasNext); err != nil {
 			log.Error("segment write failed; closing the file", "err", err)
 			if cerr := w.Close(); cerr != nil {
 				log.Error("segment close failed", "err", cerr)
@@ -2363,11 +3033,12 @@ func Run(ctx context.Context, o Options) error {
 	rotate := make(chan chan struct{})
 	writerDone := make(chan error, 1)
 	go func() {
+		var lastClose error // result of the most recent end-of-session close
 		for {
 			select {
 			case g, ok := <-gops:
 				if !ok {
-					writerDone <- w.Close()
+					writerDone <- errors.Join(lastClose, w.Close())
 					return
 				}
 				write(g)
@@ -2386,8 +3057,8 @@ func Run(ctx context.Context, o Options) error {
 						break drain
 					}
 				}
-				if err := w.Close(); err != nil {
-					log.Error("segment close failed", "err", err)
+				if lastClose = w.Close(); lastClose != nil {
+					log.Error("segment close failed", "err", lastClose)
 				}
 				close(ack)
 			}
@@ -2396,37 +3067,40 @@ func Run(ctx context.Context, o Options) error {
 
 	delay := o.RetryMin
 	for ctx.Err() == nil {
-		began := time.Now()
+		s := &session{Buffer: buf}
+		drops, lastDrop := 0, ""
 		err := ingest.RunOnce(ctx, ingest.Config{
-			URL: o.URL, UDP: o.UDP,
-			Clock: func() time.Duration { return time.Since(start) },
-		}, buf)
+			URL: o.URL, UDP: o.UDP, Clock: clock,
+			OnDrop: func(reason string) { drops++; lastDrop = reason },
+		}, s)
 
 		buf.Flush()
 		ack := make(chan struct{})
 		rotate <- ack
 		<-ack
 
+		if drops > 0 {
+			log.Warn("pictures were discarded on this connection", "count", drops, "last_reason", lastDrop)
+		}
 		if ctx.Err() != nil {
 			break
 		}
-		if time.Since(began) >= stableAfter {
-			delay = o.RetryMin
-		}
-		log.Warn("stream ended; reconnecting", "err", err, "retry_in", delay)
+		var wait time.Duration
+		wait, delay = nextDelay(delay, o.RetryMin, o.RetryMax, s.streamed())
+		log.Warn("stream ended; reconnecting", "err", err, "retry_in", wait)
 		select {
 		case <-ctx.Done():
-		case <-time.After(delay):
+		case <-time.After(wait):
 		}
-		delay = min(delay*2, o.RetryMax)
 	}
 
 	cancelSub()
-	if err := <-writerDone; err != nil {
-		return fmt.Errorf("record: %w", err)
+	err := <-writerDone
+	if st := buf.Stats(); st.Dropped > 0 || st.Aborted > 0 {
+		log.Warn("video was lost in the buffer", "groups_writer_missed", st.Dropped, "groups_over_byte_cap", st.Aborted)
 	}
-	if s := buf.Stats(); s.Dropped > 0 {
-		log.Warn("the writer fell behind and groups were lost", "groups", s.Dropped)
+	if err != nil {
+		return fmt.Errorf("record: %w", err)
 	}
 	return nil
 }
@@ -2436,7 +3110,9 @@ func Run(ctx context.Context, o Options) error {
 
 Run: `go test ./internal/record/ -count=1 -v 2>&1 | grep -E "^(--- |ok|FAIL|PASS)"`
 
-Expected: `--- PASS` for `TestRejectsBadOptions`, `TestRecordsAcrossACameraRestart`, `TestRecordsH264` and `TestRecordsH265`, then `ok`. The package takes about 35 seconds. No test may show `SKIP`.
+Expected: `--- PASS` for `TestRecordsH264`, `TestRecordsH265`, `TestRejectsBadOptions`, `TestNextDelay` and `TestRecordsAcrossACameraRestart`, then `ok`. The package takes about 40 seconds. No test may show `SKIP`.
+
+These tests wait on conditions, not fixed moments, wherever a slow machine could otherwise fail them. The checks on full files (exactly 3 seconds, exactly 30 frames) depend only on the test camera's own counter, not on this machine's speed, with one exception: a machine that stalls for more than a second mid-test makes arrival times fall behind the camera's clock, and the drift rule then correctly starts a new file early. If a full file is shorter than 3 seconds on a heavily loaded machine, re-run before suspecting the code. The last file of a run is cut off by the shutdown and is only required to hold at least one frame.
 
 - [ ] **Step 5: Commit**
 
@@ -2569,6 +3245,10 @@ func run(ctx context.Context, args []string, stderr io.Writer) int {
 	err := record.Run(ctx, record.Options{
 		URL: *url, UDP: *udp, Dir: *out, Camera: *camera, SegmentLen: *seg, Log: log,
 		OnSegment: func(i segment.Info) {
+			if i.Damaged {
+				log.Error("segment closed with errors; it may end in a broken fragment", "camera", *camera, "path", i.Path)
+				return
+			}
 			log.Info("segment closed", "camera", *camera, "path", i.Path, "duration", i.Duration, "bytes", i.Bytes)
 		},
 	})
@@ -2651,7 +3331,8 @@ func main() {
 ```go
 // Command seekcheck serves one recorded segment and a page that reports
 // whether the browser can seek inside it. It answers an open question of the
-// design and is not part of the product.
+// design and is not part of the product. The file must be at least 20 seconds
+// long; the experiment uses a 30-second one.
 //
 //	go run ./internal/tools/seekcheck <file.mp4>
 package main
@@ -2670,6 +3351,7 @@ const page = `<!doctype html>
 <pre id="out">running...</pre>
 <script>
 const v = document.getElementById('v'), out = document.getElementById('out');
+const MIN_REACH = 20; // seconds; the file under test is 30 seconds long
 const r = {userAgent: navigator.userAgent};
 function done(pass, why) {
   r.pass = pass; r.why = why;
@@ -2681,8 +3363,16 @@ v.addEventListener('error', () => { clearTimeout(timer); done(false, 'media erro
 v.addEventListener('loadedmetadata', () => {
   r.duration = v.duration;
   r.seekableEnd = v.seekable.length ? v.seekable.end(v.seekable.length - 1) : 0;
-  r.target = Number.isFinite(v.duration) && v.duration > 0 ? v.duration / 2 : r.seekableEnd / 2;
-  if (!(r.target > 0)) { clearTimeout(timer); done(false, 'no finite duration and nothing seekable'); return; }
+  // How much of the file the browser believes it can reach. A browser that
+  // sees only the first fragment reports about one second here, and a seek
+  // to the middle of that would prove nothing.
+  r.reach = Math.max(Number.isFinite(v.duration) ? v.duration : 0, r.seekableEnd);
+  if (r.reach < MIN_REACH) {
+    clearTimeout(timer);
+    done(false, 'the browser can reach only ' + r.reach.toFixed(1) + ' s of a file that should be at least ' + MIN_REACH + ' s');
+    return;
+  }
+  r.target = r.reach / 2;
   v.currentTime = r.target;
 });
 v.addEventListener('seeked', () => {
@@ -2799,11 +3489,15 @@ jobs:
         if: runner.os == 'Windows'
         run: choco install ffmpeg -y --no-progress
 
+      # The list is captured first and searched afterwards. Piping straight
+      # into "grep -q" would let grep exit early and, under the shell's
+      # pipefail setting, fail the step when ffmpeg is cut off mid-write.
       - name: FFmpeg has the encoders the tests need
         shell: bash
         run: |
-          ffmpeg -hide_banner -encoders | grep -q libx264
-          ffmpeg -hide_banner -encoders | grep -q libx265
+          encoders="$(ffmpeg -hide_banner -encoders)"
+          grep -q libx264 <<<"$encoders"
+          grep -q libx265 <<<"$encoders"
 
       - name: Formatting
         shell: bash
@@ -2812,13 +3506,18 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # One run, kept in a file. The step fails if any test fails (pipefail
+      # carries go's exit status through tee), and the next step reads the
+      # same output, so the tests are not run twice.
       - name: Test
-        run: go test ./... -count=1
+        shell: bash
+        run: go test ./... -count=1 -v 2>&1 | tee test.log
 
+      # "[[:space:]]" and not "\s": the grep on macOS does not accept "\s".
       - name: No test was skipped
         shell: bash
         run: |
-          if go test ./... -count=1 -v | grep -E "^\s*--- SKIP"; then
+          if grep -E -- '^[[:space:]]*--- SKIP' test.log; then
             echo "a test was skipped; FFmpeg is missing or incomplete" >&2
             exit 1
           fi
@@ -2854,67 +3553,90 @@ The race detector step is the first time this code runs under `-race` (the proto
 
 Spec section 6.7 requires seeking inside a segment to work in current Chrome, Firefox and Safari, and section 12 lists it as unverified. This task finds out and records the answer. It writes no product code. If the answer is "no", the fix is a design decision for the owner, not something to improvise here.
 
+Three programs run at once in this task, each in its own shell, each stopped with Ctrl+C: the test camera (port 8554), the recorder, and the page server (port 8711). Only one camera and one page server can run at a time. Every step says what to start and what to stop.
+
 **Files:**
 - Create: `docs/decisions/0001-segment-seeking.md`
 
-- [ ] **Step 1: Record a 30-second file**
-
-Using the two shells from Task 10 Step 3, with the camera running:
+- [ ] **Step 1: Make both clips**
 
 ```bash
-rm -rf /tmp/wardreel-try/rec
-go run ./cmd/wardreel record --url rtsp://127.0.0.1:8554/stream --out /tmp/wardreel-try/rec --camera demo --segment 30s
+mkdir -p /tmp/wardreel-try
+ffmpeg -v error -y -f lavfi -i testsrc=d=4:r=10:s=320x180 -c:v libx264 -g 10 -keyint_min 10 -bf 0 -pix_fmt yuv420p -bsf:v h264_metadata=aud=insert -f h264 /tmp/wardreel-try/clip.h264
+ffmpeg -v error -y -f lavfi -i testsrc=d=4:r=10:s=320x180 -c:v libx265 -x265-params keyint=10:min-keyint=10:bframes=0:log-level=error -pix_fmt yuv420p -bsf:v hevc_metadata=aud=insert -f hevc /tmp/wardreel-try/clip.hevc
+ffprobe -v error -show_entries stream=pix_fmt -of default=nw=1:nk=1 /tmp/wardreel-try/clip.h264 /tmp/wardreel-try/clip.hevc
 ```
 
-Wait for the first `segment closed` line (`duration=30s`), then press Ctrl+C. Note the path it printed.
+Expected: `yuv420p` twice. Anything else means the clip is not like a camera's video and the experiment would mislead.
 
-- [ ] **Step 2: Serve it**
+- [ ] **Step 2: Record a 30-second H.264 file**
+
+Shell A, start the camera:
 
 ```bash
-go run ./internal/tools/seekcheck "<the path from Step 1>"
+go run ./internal/tools/testcam /tmp/wardreel-try/clip.h264 h264
+```
+
+Expected: `camera running at rtsp://127.0.0.1:8554/stream - press Ctrl+C to stop`
+
+Shell B, record:
+
+```bash
+rm -rf /tmp/wardreel-try/rec-h264
+go run ./cmd/wardreel record --url rtsp://127.0.0.1:8554/stream --out /tmp/wardreel-try/rec-h264 --camera demo --segment 30s
+```
+
+Wait for the first `segment closed` line with `duration=30s`, then press Ctrl+C in shell B. Copy the `path=` it printed. Then press Ctrl+C in shell A to stop the camera.
+
+- [ ] **Step 3: Test the H.264 file in each browser**
+
+Shell C:
+
+```bash
+go run ./internal/tools/seekcheck "<the path from Step 2>"
 ```
 
 Expected: `open http://127.0.0.1:8711/ in each browser; the page title ends in PASS or FAIL`
 
-- [ ] **Step 3: Open the page in each browser available**
-
 Open `http://127.0.0.1:8711/` in Chrome, in Firefox, and in Safari if a Mac is available. In each, wait until the title reads `seekcheck: PASS` or `seekcheck: FAIL` (at most 15 seconds) and copy the JSON shown on the page. Then drag the video's seek bar by hand to three different places and note whether the picture follows.
 
-Safari runs only on macOS. If no Mac is available, record Safari as "not tested: no macOS machine" — do not guess.
+The page fails a browser that can reach less than 20 seconds of the 30-second file, so a browser that sees only the first fragment cannot pass by seeking within it.
 
-- [ ] **Step 4: Repeat Steps 1 to 3 with H.265**
+Press Ctrl+C in shell C when done.
 
-Make an H.265 clip and run the camera with it:
+- [ ] **Step 4: Repeat with H.265**
 
-```bash
-ffmpeg -v error -y -f lavfi -i testsrc=d=4:r=10:s=320x180 -c:v libx265 -x265-params keyint=10:min-keyint=10:bframes=0:log-level=error -bsf:v hevc_metadata=aud=insert -f hevc /tmp/wardreel-try/clip.hevc
-go run ./internal/tools/testcam /tmp/wardreel-try/clip.hevc h265
-```
+Shell A: `go run ./internal/tools/testcam /tmp/wardreel-try/clip.hevc h265`
+
+Shell B, as in Step 2 but with `--out /tmp/wardreel-try/rec-h265`. Stop both when the first 30-second file has closed.
+
+Shell C: `go run ./internal/tools/seekcheck "<the H.265 path>"`, test each browser as in Step 3, then stop it.
 
 A browser that cannot play H.265 at all reports a media error. That is the limitation the spec already accepts in section 4; record it as "H.265 not supported by this browser", which is different from "plays but cannot seek".
 
 - [ ] **Step 5: Write `docs/decisions/0001-segment-seeking.md`**
 
-Use exactly this structure, replacing each bracketed instruction with what you measured:
+Use exactly this structure, replacing each bracketed instruction with what you measured. Do not record a result for a browser you did not run.
 
 ```markdown
 # Decision 0001: browser seeking in segment files
 
 Date: [the date you ran the experiment]
-Status: [Accepted, or Open - owner decision needed]
+Status: [see the rule under "Decision"]
 
 ## Question
 
-Spec section 6.7: can current browsers seek inside wardreel's segment files as
-written (fragmented MP4, one fragment per keyframe group, no index box), when
-served over HTTP with range requests?
+Spec section 6.7: can current Chrome, Firefox and Safari seek inside wardreel's
+segment files as written (fragmented MP4, one fragment per keyframe group, no
+index box), when served over HTTP with range requests?
 
 ## Method
 
 A 30-second file recorded by `wardreel record` from the synthetic test camera
-(320x180, 10 frames per second, keyframe every second), served by
-`internal/tools/seekcheck`. The page seeks to the middle of the file and
-reports the result; the seek bar was then dragged by hand.
+(320x180, 4:2:0, 10 pictures per second, keyframe every second), served by
+`internal/tools/seekcheck`. The page requires the browser to reach at least 20
+seconds of the file, seeks to the middle, and reports the result; the seek bar
+was then dragged by hand.
 
 wardreel commit: [output of git rev-parse --short HEAD]
 
@@ -2924,19 +3646,28 @@ wardreel commit: [output of git rev-parse --short HEAD]
 |---|---|---|---|---|---|
 | [one row per browser and codec tested, copied from the page's JSON] |
 
-Browsers not tested, and why: [list, or "none"]
+Browsers the spec names that were not tested, and why: [list, or "none"]
 
 ## Decision
 
-[Exactly one of the following two paragraphs.]
+[Exactly one of the following three paragraphs, with the matching status.]
 
-Seeking works in every browser tested. Segments stay as written; no change to
-the recorder is needed for spec section 6.7.
+Status "Accepted". Seeking works in Chrome, Firefox and Safari. Segments stay
+as written; no change to the recorder is needed for spec section 6.7.
 
-Seeking does not work in [browsers]. The recorder or the player must change.
-The options named in spec section 6.7 are finalising closed segments with the
-index data browsers need, or playing them through Media Source Extensions.
-This is a design decision for the owner and is not made here.
+Status "Accepted for Chrome and Firefox; Safari open". Seeking works in Chrome
+and Firefox. Safari was not tested because [reason]. Spec section 6.7 is not
+yet met. The Safari test must be run on a Mac, with these same steps, before
+plan 4 (which builds playback) is written; if it fails there, the paragraph
+below applies. Plan 2 may proceed on the Chrome and Firefox result only with
+the owner's agreement, because a Safari failure could still change the file
+format.
+
+Status "Open - owner decision needed". Seeking does not work in [browsers].
+The recorder or the player must change. The options named in spec section 6.7
+are finalising closed segments with the index data browsers need, or playing
+them through Media Source Extensions. This is a design decision for the owner
+and is not made here.
 ```
 
 - [ ] **Step 6: Commit**
@@ -2945,9 +3676,9 @@ This is a design decision for the owner and is not made here.
 git add docs/decisions/0001-segment-seeking.md && git commit -m "Record browser seeking experiment"
 ```
 
-- [ ] **Step 7: If the decision is Open, stop**
+- [ ] **Step 7: Unless the status is "Accepted", stop and ask**
 
-Report the results table to the owner and stop. Plan 2 must not be written until this is settled, because the answer may change the segment file format.
+Report the results table to the owner. With "Open", plan 2 must not be written until the format question is settled. With "Safari open", ask the owner whether plan 2 may proceed before Safari is tested.
 
 ---
 
@@ -3072,45 +3803,77 @@ Expected: `exit=1` and no file names.
 
 - [ ] **Step 4: Check each rule has its test**
 
-Every row below must name a test that exists and passes. Run `go test ./... -count=1 -v 2>&1 | grep -E "^\s*--- PASS" | sed 's/ (.*//'` and tick each one off.
+Every row below must name a test that exists and passes. Run `go test ./... -count=1 -v 2>&1 | grep -E -- '^[[:space:]]*--- PASS' | sed 's/ (.*//'` and tick each one off.
 
 | Spec rule | Test that fails if the rule is not implemented |
 |---|---|
 | Units before the first keyframe are not buffered | `ringbuf.TestDiscardsUnitsBeforeFirstKeyframe` |
 | A group is delivered when it closes, with its parameters | `ringbuf.TestClosedGroupIsDeliveredWithParams` |
+| A closed group knows when its last picture ends | `ringbuf.TestClosedGroupKnowsWhenItsLastPictureEnds` |
 | At least two keyframe groups are always kept | `ringbuf.TestKeepsTwoGroupsEvenWhenLongerThanSpan` |
 | Older groups are dropped past the configured length | `ringbuf.TestEvictsBySpan` |
 | The byte cap drops groups and is reported | `ringbuf.TestByteCapDropsGroupsAndReportsIt` |
+| A group that never ends cannot exceed the byte cap | `ringbuf.TestOpenGroupBeyondByteCapIsAbandoned` |
 | A slow consumer loses data and never blocks ingest | `ringbuf.TestSlowSubscriberLosesGroupsWithoutBlocking` |
 | A reach-back starts at the keyframe at or before its time | `ringbuf.TestSinceStartsAtGroupContainingTime` |
 | A stream's end closes the open group | `ringbuf.TestFlushClosesOpenGroup` |
 | H.264 is read with correct timestamps, starting on a keyframe | `ingest.TestReadsH264` |
 | H.265 is read with correct timestamps, starting on a keyframe | `ingest.TestReadsH265` |
+| A camera that announces parameter sets only in the session description is recorded | `ingest.TestReadsH264WithParametersOnlyInSDP`, `ingest.TestReadsH265WithParametersOnlyInSDP` |
 | Parameter sets sent in the stream are picked up | `ingest.TestMergeParamsH264`, `ingest.TestMergeParamsH265` |
+| Data sent without a picture is not treated as one | `ingest.TestHasPicture` |
 | An unreachable camera is an error, not a hang | `ingest.TestUnreachableCameraFails` |
+| A camera that sends nothing decodable is reported | `ingest.TestStreamWithoutKeyframesTimesOut` |
+| Stopping does not wait for a silent camera | `ingest.TestStopsPromptlyWhenCameraNeverAnswers` |
 | File path and name; no characters Windows forbids | `segment.TestFileNameAndLayout` |
+| A file is dated by when its video arrived | `segment.TestFileIsDatedByArrivalOfItsFirstPicture` |
+| Picture durations are exact when the next keyframe is known | `segment.TestLastPictureLastsUntilTheNextKeyframe` |
 | A new file starts at the segment length, on a group boundary | `segment.TestRotatesAfterMaxLenAtGroupBoundary` |
 | A parameter change starts a new file | `segment.TestRotatesWhenParametersChange` |
-| A restarted camera clock starts a new file | `segment.TestRotatesWhenDecodeTimeRestarts` |
+| A new camera session starts a new file, however small the step back | `segment.TestRotatesWhenDecodeTimeDoesNotAdvance` |
 | Clock drift over 1 second starts a new file | `segment.TestRotatesWhenCameraClockDrifts` |
+| Decode times within a file only increase | `segment.TestRejectsDecodeTimesThatDoNotIncrease` |
+| A failed write is reported as damage and recording continues in a new file | `segment.TestWriteErrorIsReportedAsDamage` |
+| A file without video is not left behind | `segment.TestFileWithoutVideoIsRemoved` |
 | Fallback footage carries `-fb` in its name | `segment.TestFallbackFilesAreMarkedInTheName` |
 | Every file is self-contained | `segment.TestFileStartsWithReadableInit` |
 | A recording never starts mid-group | `segment.TestRejectsGroupNotStartingWithKeyframe` |
 | The whole chain records valid H.264 | `record.TestRecordsH264` |
 | The whole chain records valid H.265 | `record.TestRecordsH265` |
 | A camera drop closes the file and recording resumes | `record.TestRecordsAcrossACameraRestart` |
+| Reconnect delay doubles to 60 seconds and resets only after video has flowed | `record.TestNextDelay` |
 | A camera name cannot escape the storage folder | `record.TestRejectsBadOptions`, `main.TestBadCameraNameFails` |
+| Test clips are 4:2:0, as a camera's video is | `testclip.TestMakeWritesAnnexB` |
 
 Not covered by an automated test in this plan, and where each goes:
 
 - **Exclusive file creation.** The name has a random suffix, so a collision cannot be arranged from outside the package without a test hook. The `O_EXCL` flag is in `segment.Writer.open`. Plan 2 adds the index, which makes a deterministic collision test natural.
-- **A segment write error closes the file and a new one is attempted.** The code path is in `record.Run`. Provoking a write error portably needs a fault-injecting file layer; that is plan 5's fault tests.
+- **The supervisor's reaction to a write error.** `segment.TestWriteErrorIsReportedAsDamage` covers the writer. That `record.Run` then closes the file and carries on is not exercised end to end, because provoking a write error portably from outside needs a fault-injecting file layer. Plan 5.
+- **A partial fragment being cut off after a failed write.** The test above closes the file underneath the writer, so the cut-off also fails and the file is reported damaged. The path where the cut-off succeeds needs the same fault-injecting layer. Plan 5.
 - **UDP transport.** `ingest.Config.UDP` is implemented and reachable from `--udp`; the in-process test server is TCP-only as configured. Plan 5.
-- **Reconnect delay growth and reset.** `TestRecordsAcrossACameraRestart` proves reconnection, not the doubling to 60 seconds or the reset after 10 seconds. Plan 5.
+- **Anything under the race detector, and anything on Linux or macOS.** First exercised by Task 11's workflow.
 
 - [ ] **Step 5: Report**
 
-Report to the owner: the output of Step 1; the decision status of Task 12; whether Task 11 Step 4 (push and CI) was done; and the four items above that have no automated test yet.
+Report to the owner: the output of Step 1; the decision status of Task 12; whether Task 11 Step 4 (push and CI) was done; and the five items above that have no automated test yet.
+
+---
+
+## Review record
+
+Panel round 1 (2026-11-29), agy, against the first version of this plan: 21 findings. Each was checked against the running prototype before anything changed.
+
+Confirmed by measurement and fixed:
+
+- A camera that announces its parameter sets only in the session description recorded nothing: a new test showed 0 frames for both codecs. `ingest` now supplies them to the decode-time extractor.
+- The H.265 test clip was encoded as `gbrp` (and H.264 would be 4:4:4 without the flag). Every clip is now `yuv420p`, and a test checks it.
+- Connection setup ignored cancellation; the library's reply timeout is 10 seconds. `ingest` now closes the client when its context ends, and a test stops a silent camera in under 3 seconds.
+
+Fixed on reading the code, each with a test where one is possible: a keyframe group that never ends is bounded by the byte cap; a camera that sends nothing decodable is reported after `StartTimeout`; data sent without a picture is ignored; decode-time errors resume at the next keyframe and are counted; any step back in decode time starts a new file, and decode times inside a file must increase; a file is dated by arrival time; the last picture's duration is exact; a failed write cuts off the partial fragment or marks the file damaged; an empty file is deleted; the reconnect delay resets only after video has flowed; the final close error is returned; an evicted group's memory is released; the recording tests no longer depend on connection speed or on a fixed port being free at a fixed moment; `seekcheck` cannot pass a browser that sees only the first fragment; Task 12's steps start and stop each program explicitly and cannot mark Safari accepted untested; the workflow's `grep` steps work under `pipefail` and on macOS.
+
+### Stand-downs
+
+- UNVERIFIED-ACCEPTED, pending the owner: streams that alternate between several picture parameter sets inside a keyframe group are not supported (see "What this plan covers, and what it leaves"). The container holds one. Whether any camera the owner cares about does this is not known.
 
 ---
 
