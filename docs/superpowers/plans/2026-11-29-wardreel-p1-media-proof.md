@@ -4102,7 +4102,7 @@ Panel round 4 (2026-11-29), agy, re-checking that fix and tracing all ten return
 ### Stand-downs
 
 - REJECTED (round 2): "calling the client's `Close` from the cancellation hook, the watchdog and the deferred call at once is unsafe". In `gortsplib` v5.7.0, `client.go` lines 808 to 811, `Close` is `c.ctxCancel()` followed by `<-c.done`: cancelling twice is harmless and any number of callers may wait on a closed channel.
-- UNVERIFIED-ACCEPTED, pending the owner: streams that alternate between several picture parameter sets inside a keyframe group are not supported (see "What this plan covers, and what it leaves"). The container holds one. Whether any camera the owner cares about does this is not known.
+- UNVERIFIED-ACCEPTED, accepted by the owner on 2026-11-29: streams that alternate between several picture parameter sets inside a keyframe group are not supported (see "What this plan covers, and what it leaves"). The container holds one. Whether any camera the owner cares about does this is not known.
 
 ---
 
