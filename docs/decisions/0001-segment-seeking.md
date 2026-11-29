@@ -76,7 +76,7 @@ The seeks were issued by the page's script. Nobody dragged a seek bar by hand.
 thrown away when it abandoned a response. It is an upper bound on what the
 browser used.
 
-wardreel commit: ddc9f61
+wardreel commit: 055552a
 
 ## Results: H.264
 
