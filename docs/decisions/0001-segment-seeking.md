@@ -15,7 +15,8 @@ No. Chrome and Edge can. Firefox cannot: asked to go to 31.2 seconds of a
 60-second file, it landed at 0.5 seconds. Safari was not tested.
 
 The same recording rewritten as an ordinary MP4 seeks correctly in all three
-browsers tested, so the file layout is the cause, not the video.
+browsers tested, so the file layout is the cause, not the video. That holds
+whether the ordinary MP4's index is at the start of the file or at the end.
 
 Adding an index to the fragmented file does not help Firefox. It helps Chrome
 and Edge, which otherwise make one request per fragment before the first seek.
@@ -34,10 +35,12 @@ below replaced it.
 - **Control.** The same recording rewritten with
   `ffmpeg -c copy -movflags +faststart`: identical pictures, no fragments, an
   ordinary index. Only the layout differs.
-- **Two further variants**, made by FFmpeg from the same recording, to see
+- **Three further variants**, made by FFmpeg from the same recording. Two test
   whether an index alone is enough: fragmented with a random-access table
   (`mfra`) at the end, and fragmented with a segment index (`sidx`) at the
-  start.
+  start. The third is an ordinary MP4 like the control but with its index at
+  the end of the file (`ffmpeg -c copy` without `+faststart`), to see whether
+  the index has to come first.
 - **Tool.** `internal/tools/seekcheck` serves one file and a page. The page
   seeks to 31.2, 6.6, 52.2 and 16.2 seconds in that order, allows 20 seconds
   per seek, and requires each to land within 1.5 seconds of the target with a
@@ -61,12 +64,15 @@ Windows 11. Chrome 158.0.8127.88, Edge 158.0.4370.45, Firefox 161.0.
 
 | File | Browser | Result | Requests completed before it reported a length | Sent before the first seek | Seek times (ms) |
 |---|---|---|---|---|---|
-| Control, ordinary MP4 | Chrome | Pass | 0 | 0.8 MB (2%) | 2162, 582, 418, 275 |
-| Control, ordinary MP4 | Edge | Pass | 0 | 1.1 MB (3%) | 593, 466, 167, 193 |
-| Control, ordinary MP4 | Firefox | Pass | 0 | 2.9 MB (9%) | 1822, 540, 291, 797 |
-| wardreel, fragmented, no index | Chrome | Pass | 31 | 8.1 MB (27%) | 574, 621, 272, 493 |
-| wardreel, fragmented, no index | Edge | Pass | 31 | 7.6 MB (25%) | 381, 354, 151, 1518 |
-| wardreel, fragmented, no index | Firefox | **Fail** | 0 | 6.0 MB (20%) | landed at 0.5 s |
+| Control, ordinary MP4, index at the start | Chrome | Pass | 0 | 0.8 MB (3%) | 2162, 582, 418, 275 |
+| Control, ordinary MP4, index at the start | Edge | Pass | 0 | 1.1 MB (4%) | 593, 466, 167, 193 |
+| Control, ordinary MP4, index at the start | Firefox | Pass | 0 | 2.9 MB (10%) | 1822, 540, 291, 797 |
+| Ordinary MP4, index at the end | Chrome | Pass | 2 | 2.4 MB (8%) | 925, 723, 526, 281 |
+| Ordinary MP4, index at the end | Edge | Pass | 2 | 1.5 MB (5%) | 384, 290, 172, 181 |
+| Ordinary MP4, index at the end | Firefox | Pass | 2 | 5.0 MB (17%) | 1269, 1178, 577, 526 |
+| wardreel, fragmented, no index | Chrome | Pass | 31 | 8.1 MB (28%) | 574, 621, 272, 493 |
+| wardreel, fragmented, no index | Edge | Pass | 31 | 7.6 MB (26%) | 381, 354, 151, 1518 |
+| wardreel, fragmented, no index | Firefox | **Fail** | 0 | 6.0 MB (21%) | landed at 0.5 s |
 | Fragmented + `mfra` at the end | Chrome | Pass | 32 | 9.2 MB (31%) | 799, 641, 267, 261 |
 | Fragmented + `mfra` at the end | Edge | Pass | 32 | 6.5 MB (22%) | 701, 330, 393, 269 |
 | Fragmented + `mfra` at the end | Firefox | **Fail** | 0 | 5.1 MB (17%) | landed at 12 s |
@@ -126,6 +132,11 @@ What the measurements say about the options:
   in every browser tested. The cost is rewriting each file once when it closes.
   A file being written would stay fragmented, which is what makes it survive a
   crash.
+- **An ordinary MP4 with its index at the end** also passed in every browser
+  tested. That matters because an index at the end can be appended to a file
+  without moving the video already written. Whether a segment finalised in
+  place that way (its fragment headers left behind as unused boxes) seeks as
+  well as the FFmpeg-made file measured here was not tested.
 - **Adding an index to the fragmented file** does not fix Firefox. On its own
   it is not a solution, though a segment index cuts what Chrome and Edge fetch
   before the first seek from about a quarter of the file to under a tenth.
