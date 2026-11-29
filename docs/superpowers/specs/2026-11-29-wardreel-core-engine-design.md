@@ -203,7 +203,9 @@ Each run applies its rules in this order, oldest first within each:
 3. Per camera, segments beyond the maximum total size.
 4. If free space is at the floor: closed fallback segments across all cameras.
 5. If free space is still at the floor: every camera currently writing fallback footage is paused
-   (section 6.6). This happens before any normal segment is considered, so fallback writing can never be
+   (section 6.6) and its open fallback segment is closed. Step 4 is then applied again, so those
+   just-closed fallback segments are deleted too. This happens before any normal segment is considered, so
+   no fallback footage outlives a normal segment deleted at the floor, and fallback writing can never be
    what consumes space freed in step 6.
 6. If free space is still at the floor and some camera is recording normally (continuous mode, or motion
    mode with motion detection available): normal segments across all cameras, only until free space is just
@@ -531,6 +533,10 @@ the monotonic clock.
 Panel round 4 (2026-11-29): agy. The end-to-end walkthrough reached its last step and the day-one
 implementer seat found nothing blocking. 1 finding, folded: at the floor, cameras in fallback are paused
 before any normal segment is deleted, and normal deletion never frees as far as the resume margin.
+
+Panel round 5 (2026-11-29): agy, sections 6.4 and 6.6 only, tracing three disc-full scenarios with literal
+values. Two scenarios ended cleanly. 1 finding, folded: a camera paused at the floor has its open fallback
+segment closed and deleted before any normal segment is considered.
 
 ### Decided by the owner
 
