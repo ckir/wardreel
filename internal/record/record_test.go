@@ -1,8 +1,8 @@
 package record
 
 import (
+	"bytes"
 	"context"
-	"io"
 	"log/slog"
 	"os/exec"
 	"strings"
@@ -130,10 +130,11 @@ func TestRecordsAcrossACameraRestart(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
+	var logged bytes.Buffer // written only by Run, read only after it has returned
 	go func() {
 		done <- Run(ctx, Options{
 			URL: url, Dir: t.TempDir(), Camera: "cam1", SegmentLen: time.Minute,
-			Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Log:      slog.New(slog.NewTextHandler(&logged, nil)),
 			RetryMin: 200 * time.Millisecond, RetryMax: 400 * time.Millisecond,
 			OnSegment: add,
 		})
@@ -183,5 +184,62 @@ func TestRecordsAcrossACameraRestart(t *testing.T) {
 	}
 	if !infos[1].Start.After(infos[0].Start) {
 		t.Errorf("the second file (%s) does not start after the first (%s)", infos[1].Start, infos[0].Start)
+	}
+	// The log tells an operator what happened: video twice, and its end once
+	// before the reconnect.
+	if n := strings.Count(logged.String(), "receiving video"); n != 2 {
+		t.Errorf("\"receiving video\" logged %d times, want 2", n)
+	}
+	if !strings.Contains(logged.String(), "stream ended; reconnecting") {
+		t.Errorf("the end of the first session is not in the log")
+	}
+}
+
+func TestDefaults(t *testing.T) {
+	o := Options{URL: "rtsp://h/s", Dir: "x", Camera: "cam1"}
+	if err := o.defaults(); err != nil {
+		t.Fatal(err)
+	}
+	if o.SegmentLen != time.Minute || o.BufferSpan != 15*time.Second || o.BufferBytes != 64<<20 ||
+		o.RetryMin != time.Second || o.RetryMax != time.Minute || o.Log == nil {
+		t.Fatalf("defaults = %+v", o)
+	}
+	o = Options{URL: "rtsp://h/s", Dir: "x", Camera: "cam1", RetryMin: 2 * time.Second, RetryMax: 5 * time.Second}
+	if err := o.defaults(); err != nil || o.RetryMin != 2*time.Second || o.RetryMax != 5*time.Second {
+		t.Fatalf("given delays not kept: %+v, %v", o, err)
+	}
+}
+
+// A file is dated by when its first picture arrived, not by when it is written.
+func TestWallClockDatesByArrival(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 10, 0, time.UTC)
+	wall := wallClock(func() time.Time { return now }, func() time.Duration { return 10 * time.Second })
+	if got, want := wall(4*time.Second), now.Add(-6*time.Second); !got.Equal(want) {
+		t.Fatalf("something that arrived 6 s ago is dated %s, want %s", got, want)
+	}
+}
+
+func TestSessionAnnouncesItsFirstPictureOnce(t *testing.T) {
+	n := 0
+	s := &session{Buffer: ringbuf.New(time.Second, 1<<20), onFirst: func() { n++ }}
+	s.Push(media.Unit{Arrival: time.Second, Keyframe: true, NALUs: [][]byte{{0x65}}})
+	s.Push(media.Unit{Arrival: 2 * time.Second, NALUs: [][]byte{{0x41}}})
+	if n != 1 {
+		t.Fatalf("announced %d times, want once", n)
+	}
+}
+
+// A camera that was never reached has not had a stream that could end.
+func TestLogSaysWhenNoVideoWasReceived(t *testing.T) {
+	var out bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	err := Run(ctx, Options{URL: "rtsp://127.0.0.1:1/none", Dir: t.TempDir(), Camera: "cam1",
+		Log: slog.New(slog.NewTextHandler(&out, nil)), RetryMin: 100 * time.Millisecond, RetryMax: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.Contains(got, "no video received") || strings.Contains(got, "stream ended") || strings.Contains(got, "receiving video") {
+		t.Fatalf("log = %s", got)
 	}
 }

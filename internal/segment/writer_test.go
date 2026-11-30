@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -490,6 +491,14 @@ type shortFile struct {
 	file
 	left       int  // bytes still accepted before the failure; negative once it has happened
 	noTruncate bool // the file cannot be cut back either
+	noRewind   bool // nor can writing be moved back to an earlier place
+}
+
+func (s *shortFile) Seek(offset int64, whence int) (int64, error) {
+	if s.noRewind && s.left < 0 && whence == io.SeekStart {
+		return 0, errors.New("cannot seek")
+	}
+	return s.file.Seek(offset, whence)
 }
 
 func (s *shortFile) Truncate(size int64) error {
@@ -633,5 +642,60 @@ func TestTicksDoesNotOverflowOnLongSpans(t *testing.T) {
 	}
 	if d := ticks(media.ClockRate/2 + 1); d != 500*time.Millisecond+time.Second/media.ClockRate {
 		t.Fatalf("half a second and one tick = %s", d)
+	}
+}
+
+// The fragment was taken out, but writing could not be moved back to where it
+// began: the next write would land in the wrong place, so the file is damaged.
+func TestDamageIsReportedWhenWritingCannotBeMovedBack(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	p := testParams(t)
+	put(t, w, p, gop(0, 10))
+	w.f = &shortFile{file: w.f, left: 20, noRewind: true}
+	if err := w.WriteGOP(p, gop(media.ClockRate, 10), 0, false); err == nil {
+		t.Fatal("no error for a write that failed part-way")
+	}
+	closeWriter(t, w)
+	if len(*infos) != 1 || !(*infos)[0].Damaged || (*infos)[0].Err == nil {
+		t.Fatalf("infos = %+v, want one file marked damaged, with the cause", *infos)
+	}
+}
+
+// Files are named and filed by UTC whatever zone the clock function answers in.
+func TestFileIsNamedInUTC(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	zone := time.FixedZone("east", 3*3600)
+	w.Wall = func(arrival time.Duration) time.Time { return epoch.Add(arrival).In(zone) }
+	put(t, w, testParams(t), gop(0, 10))
+	closeWriter(t, w)
+	i := (*infos)[0]
+	if !strings.Contains(filepath.ToSlash(i.Path), "/cam1/2026/11/29/14/20261129T140510Z-") {
+		t.Errorf("path = %s, want the UTC date and hour", i.Path)
+	}
+	if i.Start.Location() != time.UTC || !i.Start.Equal(epoch) {
+		t.Errorf("start = %s, want %s in UTC", i.Start, epoch)
+	}
+}
+
+// Parameter sets the muxer cannot use must not leave a file behind.
+func TestUnusableParametersLeaveNoFile(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	p := testParams(t)
+	p.SPS = []byte{0x67}
+	if err := w.WriteGOP(p, gop(0, 3), 0, false); err == nil {
+		t.Fatal("no error for parameter sets that cannot be parsed")
+	}
+	if n := filesIn(t, w.Dir); n != 0 || len(*infos) != 0 {
+		t.Fatalf("%d file(s) left, %d reported; want none", n, len(*infos))
+	}
+
+	// If the file cannot be taken away again, it exists and is reported.
+	remove = func(string) error { return errors.New("cannot delete") }
+	defer func() { remove = os.Remove }()
+	if err := w.WriteGOP(p, gop(0, 3), 0, false); err == nil {
+		t.Fatal("no error for parameter sets that cannot be parsed")
+	}
+	if len(*infos) != 1 || !(*infos)[0].Damaged || (*infos)[0].Err == nil || filesIn(t, w.Dir) != 1 {
+		t.Fatalf("infos = %+v, want the leftover file reported as damaged", *infos)
 	}
 }

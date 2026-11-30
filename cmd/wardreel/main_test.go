@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ckir/wardreel/internal/segment"
 )
 
 func TestUsageErrors(t *testing.T) {
@@ -63,5 +67,25 @@ func TestOptionsComeFromTheCommandLine(t *testing.T) {
 	o, ok = options([]string{"record", "--url", "rtsp://h/s", "--out", "d"}, &stderr)
 	if !ok || o.Camera != "camera" || o.SegmentLen != time.Minute || o.UDP {
 		t.Fatalf("defaults = %+v", o)
+	}
+}
+
+func TestReportSaysWhatHappenedToASegment(t *testing.T) {
+	var out bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&out, nil))
+	report(log, "yard", segment.Info{Path: "a.mp4", Duration: 5 * time.Second, Bytes: 1234})
+	good := out.String()
+	for _, want := range []string{"level=INFO", "segment closed", "camera=yard", "path=a.mp4", "duration=5s", "bytes=1234"} {
+		if !strings.Contains(good, want) {
+			t.Errorf("good segment: %q not in %s", want, good)
+		}
+	}
+	out.Reset()
+	report(log, "yard", segment.Info{Path: "b.mp4", Duration: 3 * time.Second, Bytes: 99, Damaged: true, Err: errors.New("disc gone")})
+	bad := out.String()
+	for _, want := range []string{"level=ERROR", "camera=yard", "path=b.mp4", "duration=3s", "bytes=99", "disc gone"} {
+		if !strings.Contains(bad, want) {
+			t.Errorf("damaged segment: %q not in %s", want, bad)
+		}
 	}
 }

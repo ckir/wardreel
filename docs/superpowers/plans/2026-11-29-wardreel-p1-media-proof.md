@@ -2204,6 +2204,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -2690,6 +2691,14 @@ type shortFile struct {
 	file
 	left       int  // bytes still accepted before the failure; negative once it has happened
 	noTruncate bool // the file cannot be cut back either
+	noRewind   bool // nor can writing be moved back to an earlier place
+}
+
+func (s *shortFile) Seek(offset int64, whence int) (int64, error) {
+	if s.noRewind && s.left < 0 && whence == io.SeekStart {
+		return 0, errors.New("cannot seek")
+	}
+	return s.file.Seek(offset, whence)
 }
 
 func (s *shortFile) Truncate(size int64) error {
@@ -2835,6 +2844,61 @@ func TestTicksDoesNotOverflowOnLongSpans(t *testing.T) {
 		t.Fatalf("half a second and one tick = %s", d)
 	}
 }
+
+// The fragment was taken out, but writing could not be moved back to where it
+// began: the next write would land in the wrong place, so the file is damaged.
+func TestDamageIsReportedWhenWritingCannotBeMovedBack(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	p := testParams(t)
+	put(t, w, p, gop(0, 10))
+	w.f = &shortFile{file: w.f, left: 20, noRewind: true}
+	if err := w.WriteGOP(p, gop(media.ClockRate, 10), 0, false); err == nil {
+		t.Fatal("no error for a write that failed part-way")
+	}
+	closeWriter(t, w)
+	if len(*infos) != 1 || !(*infos)[0].Damaged || (*infos)[0].Err == nil {
+		t.Fatalf("infos = %+v, want one file marked damaged, with the cause", *infos)
+	}
+}
+
+// Files are named and filed by UTC whatever zone the clock function answers in.
+func TestFileIsNamedInUTC(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	zone := time.FixedZone("east", 3*3600)
+	w.Wall = func(arrival time.Duration) time.Time { return epoch.Add(arrival).In(zone) }
+	put(t, w, testParams(t), gop(0, 10))
+	closeWriter(t, w)
+	i := (*infos)[0]
+	if !strings.Contains(filepath.ToSlash(i.Path), "/cam1/2026/11/29/14/20261129T140510Z-") {
+		t.Errorf("path = %s, want the UTC date and hour", i.Path)
+	}
+	if i.Start.Location() != time.UTC || !i.Start.Equal(epoch) {
+		t.Errorf("start = %s, want %s in UTC", i.Start, epoch)
+	}
+}
+
+// Parameter sets the muxer cannot use must not leave a file behind.
+func TestUnusableParametersLeaveNoFile(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	p := testParams(t)
+	p.SPS = []byte{0x67}
+	if err := w.WriteGOP(p, gop(0, 3), 0, false); err == nil {
+		t.Fatal("no error for parameter sets that cannot be parsed")
+	}
+	if n := filesIn(t, w.Dir); n != 0 || len(*infos) != 0 {
+		t.Fatalf("%d file(s) left, %d reported; want none", n, len(*infos))
+	}
+
+	// If the file cannot be taken away again, it exists and is reported.
+	remove = func(string) error { return errors.New("cannot delete") }
+	defer func() { remove = os.Remove }()
+	if err := w.WriteGOP(p, gop(0, 3), 0, false); err == nil {
+		t.Fatal("no error for parameter sets that cannot be parsed")
+	}
+	if len(*infos) != 1 || !(*infos)[0].Damaged || (*infos)[0].Err == nil || filesIn(t, w.Dir) != 1 {
+		t.Fatalf("infos = %+v, want the leftover file reported as damaged", *infos)
+	}
+}
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
@@ -2894,6 +2958,9 @@ type Info struct {
 	Err      error // what failed, when Damaged is set
 }
 
+// remove deletes a file. Tests replace it to make a deletion fail.
+var remove = os.Remove
+
 // file is what the writer needs of the open segment file. It is an *os.File
 // except in tests that make a write fail.
 type file interface {
@@ -2923,7 +2990,6 @@ type Writer struct {
 	params       media.Params
 	startArrival time.Duration
 	startDTS     int64
-	lastDTS      int64 // decode time of the last picture written
 	endDTS       int64 // decode time at which the last picture written ends
 	seq          uint32
 	damaged      bool
@@ -2938,7 +3004,9 @@ type Writer struct {
 // parameters change, when the camera's clock restarts, or when it has drifted
 // more than MaxDrift from the server's.
 //
-// A group that is refused for what it contains leaves the writer as it was.
+// A group that is refused for its pictures or their decode times leaves the
+// writer as it was. Parameter sets that cannot be used are found only when
+// the next file is opened, by which time the file before it has been ended.
 // After a failed write the file stays open and the caller decides whether to
 // Close it: the partly written fragment has been removed, or, where even
 // that failed, the file will be reported as damaged when it is closed.
@@ -3042,7 +3110,6 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 		return fmt.Errorf("segment: %w", err)
 	}
 	w.seq++
-	w.lastDTS = units[last].DTS
 	w.endDTS = units[last].DTS + int64(samples[last].Duration)
 	return nil
 }
@@ -3076,13 +3143,15 @@ func (w *Writer) open(p media.Params, first media.Unit) error {
 	init := fmp4.Init{Tracks: []*fmp4.InitTrack{{ID: 1, TimeScale: media.ClockRate, Codec: codec}}}
 	if err = init.Marshal(f); err != nil {
 		f.Close()
-		os.Remove(path)
+		if rerr := remove(path); rerr != nil && w.OnClose != nil {
+			// The file could not be taken away again: it exists, so it is reported.
+			w.OnClose(Info{Path: path, Start: start, Fallback: w.Fallback, Damaged: true, Err: errors.Join(err, rerr)})
+		}
 		return fmt.Errorf("segment: %w", err)
 	}
 	w.f, w.params, w.seq, w.damaged, w.failure = f, p, 0, false, nil
 	w.startArrival = first.Arrival
 	w.startDTS, w.endDTS = first.DTS, first.DTS
-	w.lastDTS = first.DTS - 1
 	w.info = Info{Path: path, Start: start, Fallback: w.Fallback}
 	return nil
 }
@@ -3100,7 +3169,7 @@ func (w *Writer) Close() error {
 	size, serr := f.Seek(0, io.SeekEnd)
 	cerr := f.Close()
 	if empty {
-		if rerr := os.Remove(w.info.Path); rerr != nil {
+		if rerr := remove(w.info.Path); rerr != nil {
 			w.info.Bytes, w.info.Damaged, w.info.Err = size, true, rerr
 			if w.OnClose != nil {
 				w.OnClose(w.info)
@@ -3168,8 +3237,8 @@ Create `internal/record/record_test.go`:
 package record
 
 import (
+	"bytes"
 	"context"
-	"io"
 	"log/slog"
 	"os/exec"
 	"strings"
@@ -3297,10 +3366,11 @@ func TestRecordsAcrossACameraRestart(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
+	var logged bytes.Buffer // written only by Run, read only after it has returned
 	go func() {
 		done <- Run(ctx, Options{
 			URL: url, Dir: t.TempDir(), Camera: "cam1", SegmentLen: time.Minute,
-			Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Log:      slog.New(slog.NewTextHandler(&logged, nil)),
 			RetryMin: 200 * time.Millisecond, RetryMax: 400 * time.Millisecond,
 			OnSegment: add,
 		})
@@ -3350,6 +3420,63 @@ func TestRecordsAcrossACameraRestart(t *testing.T) {
 	}
 	if !infos[1].Start.After(infos[0].Start) {
 		t.Errorf("the second file (%s) does not start after the first (%s)", infos[1].Start, infos[0].Start)
+	}
+	// The log tells an operator what happened: video twice, and its end once
+	// before the reconnect.
+	if n := strings.Count(logged.String(), "receiving video"); n != 2 {
+		t.Errorf("\"receiving video\" logged %d times, want 2", n)
+	}
+	if !strings.Contains(logged.String(), "stream ended; reconnecting") {
+		t.Errorf("the end of the first session is not in the log")
+	}
+}
+
+func TestDefaults(t *testing.T) {
+	o := Options{URL: "rtsp://h/s", Dir: "x", Camera: "cam1"}
+	if err := o.defaults(); err != nil {
+		t.Fatal(err)
+	}
+	if o.SegmentLen != time.Minute || o.BufferSpan != 15*time.Second || o.BufferBytes != 64<<20 ||
+		o.RetryMin != time.Second || o.RetryMax != time.Minute || o.Log == nil {
+		t.Fatalf("defaults = %+v", o)
+	}
+	o = Options{URL: "rtsp://h/s", Dir: "x", Camera: "cam1", RetryMin: 2 * time.Second, RetryMax: 5 * time.Second}
+	if err := o.defaults(); err != nil || o.RetryMin != 2*time.Second || o.RetryMax != 5*time.Second {
+		t.Fatalf("given delays not kept: %+v, %v", o, err)
+	}
+}
+
+// A file is dated by when its first picture arrived, not by when it is written.
+func TestWallClockDatesByArrival(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 10, 0, time.UTC)
+	wall := wallClock(func() time.Time { return now }, func() time.Duration { return 10 * time.Second })
+	if got, want := wall(4*time.Second), now.Add(-6*time.Second); !got.Equal(want) {
+		t.Fatalf("something that arrived 6 s ago is dated %s, want %s", got, want)
+	}
+}
+
+func TestSessionAnnouncesItsFirstPictureOnce(t *testing.T) {
+	n := 0
+	s := &session{Buffer: ringbuf.New(time.Second, 1<<20), onFirst: func() { n++ }}
+	s.Push(media.Unit{Arrival: time.Second, Keyframe: true, NALUs: [][]byte{{0x65}}})
+	s.Push(media.Unit{Arrival: 2 * time.Second, NALUs: [][]byte{{0x41}}})
+	if n != 1 {
+		t.Fatalf("announced %d times, want once", n)
+	}
+}
+
+// A camera that was never reached has not had a stream that could end.
+func TestLogSaysWhenNoVideoWasReceived(t *testing.T) {
+	var out bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	err := Run(ctx, Options{URL: "rtsp://127.0.0.1:1/none", Dir: t.TempDir(), Camera: "cam1",
+		Log: slog.New(slog.NewTextHandler(&out, nil)), RetryMin: 100 * time.Millisecond, RetryMax: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.Contains(got, "no video received") || strings.Contains(got, "stream ended") || strings.Contains(got, "receiving video") {
+		t.Fatalf("log = %s", got)
 	}
 }
 ```
@@ -3554,11 +3681,15 @@ type session struct {
 	*ringbuf.Buffer
 	first atomic.Int64 // arrival of the first unit in nanoseconds, plus one; 0 if none
 	last  atomic.Int64 // arrival of the latest unit in nanoseconds, plus one
+
+	onFirst func() // called once, when the first unit arrives; may be nil
 }
 
 func (s *session) Push(u media.Unit) {
 	at := int64(u.Arrival) + 1
-	s.first.CompareAndSwap(0, at)
+	if s.first.CompareAndSwap(0, at) && s.onFirst != nil {
+		s.onFirst()
+	}
 	s.last.Store(at)
 	s.Buffer.Push(u)
 }
@@ -3574,6 +3705,13 @@ func (s *session) streamed() time.Duration {
 	return time.Duration(s.last.Load() - first)
 }
 
+// wallClock returns the function that gives the wall-clock time of something
+// that arrived at monotonic time a. now and clock read the two clocks at the
+// same moment.
+func wallClock(now func() time.Time, clock func() time.Duration) func(time.Duration) time.Time {
+	return func(a time.Duration) time.Time { return now().Add(a - clock()) }
+}
+
 // Run records until ctx ends. It returns nil on a clean stop.
 func Run(ctx context.Context, o Options) error {
 	if err := o.defaults(); err != nil {
@@ -3586,8 +3724,7 @@ func Run(ctx context.Context, o Options) error {
 	buf := ringbuf.New(o.BufferSpan, o.BufferBytes)
 	gops, cancelSub := buf.Subscribe(16)
 	w := &segment.Writer{Dir: o.Dir, Camera: o.Camera, MaxLen: o.SegmentLen, OnClose: o.OnSegment,
-		// The wall-clock time of something that arrived at monotonic time a.
-		Wall: func(a time.Duration) time.Time { return time.Now().Add(a - clock()) }}
+		Wall: wallClock(time.Now, clock)}
 
 	write := func(g ringbuf.GOP) {
 		if err := w.WriteGOP(g.Params, g.Units, g.NextDTS, g.HasNext); err != nil {
@@ -3635,7 +3772,7 @@ func Run(ctx context.Context, o Options) error {
 
 	delay := o.RetryMin
 	for ctx.Err() == nil {
-		s := &session{Buffer: buf}
+		s := &session{Buffer: buf, onFirst: func() { log.Info("receiving video") }}
 		drops, lastDrop := 0, ""
 		err := ingest.RunOnce(ctx, ingest.Config{
 			URL: o.URL, UDP: o.UDP, Clock: clock,
@@ -3655,7 +3792,11 @@ func Run(ctx context.Context, o Options) error {
 		}
 		var wait time.Duration
 		wait, delay = nextDelay(delay, o.RetryMin, o.RetryMax, s.streamed())
-		log.Warn("stream ended; reconnecting", "err", err, "retry_in", wait)
+		if s.first.Load() == 0 {
+			log.Warn("no video received; trying again", "err", err, "retry_in", wait)
+		} else {
+			log.Warn("stream ended; reconnecting", "err", err, "retry_in", wait)
+		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(wait):
@@ -3706,9 +3847,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ckir/wardreel/internal/segment"
 )
 
 func TestUsageErrors(t *testing.T) {
@@ -3766,6 +3911,26 @@ func TestOptionsComeFromTheCommandLine(t *testing.T) {
 	o, ok = options([]string{"record", "--url", "rtsp://h/s", "--out", "d"}, &stderr)
 	if !ok || o.Camera != "camera" || o.SegmentLen != time.Minute || o.UDP {
 		t.Fatalf("defaults = %+v", o)
+	}
+}
+
+func TestReportSaysWhatHappenedToASegment(t *testing.T) {
+	var out bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&out, nil))
+	report(log, "yard", segment.Info{Path: "a.mp4", Duration: 5 * time.Second, Bytes: 1234})
+	good := out.String()
+	for _, want := range []string{"level=INFO", "segment closed", "camera=yard", "path=a.mp4", "duration=5s", "bytes=1234"} {
+		if !strings.Contains(good, want) {
+			t.Errorf("good segment: %q not in %s", want, good)
+		}
+	}
+	out.Reset()
+	report(log, "yard", segment.Info{Path: "b.mp4", Duration: 3 * time.Second, Bytes: 99, Damaged: true, Err: errors.New("disc gone")})
+	bad := out.String()
+	for _, want := range []string{"level=ERROR", "camera=yard", "path=b.mp4", "duration=3s", "bytes=99", "disc gone"} {
+		if !strings.Contains(bad, want) {
+			t.Errorf("damaged segment: %q not in %s", want, bad)
+		}
 	}
 }
 ```
@@ -3840,6 +4005,16 @@ func options(args []string, stderr io.Writer) (o record.Options, ok bool) {
 	return record.Options{URL: *url, UDP: *udp, Dir: *out, Camera: *camera, SegmentLen: *seg}, true
 }
 
+// report logs a segment file that has been closed.
+func report(log *slog.Logger, camera string, i segment.Info) {
+	if i.Damaged {
+		log.Error("segment closed with errors; it may be incomplete", "camera", camera, "path", i.Path,
+			"duration", i.Duration, "bytes", i.Bytes, "err", i.Err)
+		return
+	}
+	log.Info("segment closed", "camera", camera, "path", i.Path, "duration", i.Duration, "bytes", i.Bytes)
+}
+
 // run is main without the process-wide parts, so it can be tested.
 func run(ctx context.Context, args []string, stderr io.Writer) int {
 	o, ok := options(args, stderr)
@@ -3848,13 +4023,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) int {
 	}
 	log := slog.New(slog.NewTextHandler(stderr, nil))
 	o.Log = log
-	o.OnSegment = func(i segment.Info) {
-		if i.Damaged {
-			log.Error("segment closed with errors; it may end in a broken fragment", "camera", o.Camera, "path", i.Path, "err", i.Err)
-			return
-		}
-		log.Info("segment closed", "camera", o.Camera, "path", i.Path, "duration", i.Duration, "bytes", i.Bytes)
-	}
+	o.OnSegment = func(i segment.Info) { report(log, o.Camera, i) }
 	err := record.Run(ctx, o)
 	if err != nil {
 		fmt.Fprintln(stderr, "wardreel:", err)
@@ -4839,6 +5008,7 @@ Tasks 1 to 11 were carried out one at a time by subagents working from this plan
 - **No test sends B-frames through ingest and the recorder.** `rtsptest` stamps packets in decode order, so it cannot play a B-frame clip correctly. The spec promises that B-frame display offsets are preserved, and no test checks it: every test clip has display time equal to decode time.
 - **A final review of the code changed it (2026-11-30).** A code review and the first round of the closing review by a second reviewer were each checked by running what they claimed. Fixed, each with a test that fails without the fix: when the file due to end could not be closed, the group that should have started the next file was dropped (`segment.Writer.WriteGOP`); a next keyframe a whole file's length ahead, from a camera clock that jumped, made the last picture of a file last that long; a step between two pictures of 28 hours or more made a file's duration negative; a picture with no data was written as an empty sample; a camera named after a Windows device (`nul` fails on Windows 11; `con`, `aux`, `com1` did not when tried) was accepted. Tests added for behaviour that had none: the times and keyframe flags inside the fragments, a camera clock that runs fast, a next keyframe that is not later than the last picture, removal of a fragment that was only partly written, and exit code 0 when told to stop. The code blocks of Tasks 7, 8 and 9 in this plan show the code after these changes. Three claims were measured and found false and changed nothing.
 - **The second round of the closing review changed it again (2026-11-30).** It found the bound chosen for clock jumps in the first round to be the wrong quantity: tied to the length of a file, it refused a stream of one picture a second when files were one second long, and overflowed for very long files. By the owner's decision the bound is now a fixed minute between two pictures (`segment.MaxStep`). A smaller jump inside a group is not caught: it shows as one long picture, and the drift check starts a new file at the next group; comparing each step with the arrival time is left to plan 2, to be tuned against a real camera. Also changed: a segment's report now carries the error that damaged it (`segment.Info.Err`), and an empty file that cannot be deleted is reported; a group that starts before the previous one has ended starts a new file; the conversion from clock ticks no longer overflows on long spans; `main` reads its flags in a function of its own so that they are tested. Tests added for the damaged flag when a fragment cannot be removed, a lone picture, a camera name of 65 valid characters, and the flags. The code blocks of Tasks 7, 8 and 9 show the code after these changes.
+- **The third round (2026-11-30)** found no fault in how video is written and several in what an operator is told. The log now says "receiving video" when a session's first picture arrives and "no video received" when a camera was never reached, where it used to say "stream ended" for both; a damaged segment's line carries its duration, size and cause. A file left behind because its parameter sets could not be used and it could not be deleted again is reported. Tests added for file names in UTC whatever the clock's zone, the default settings, dating a file by arrival time, a failed reposition after a failed write, and these log lines.
 - **Continuous integration passed on the first push.** Run 46297335561 on GitHub: Linux, Windows and macOS with Go 1.26.0, 66 tests passed and none skipped on each, and the race detector ran on Linux over 9 packages.
 - **Firefox updated itself** from 151.0.2 to 161.0 while the experiment was running. The record's final figures are from 161.0; an earlier round on 151.0.2 gave the same outcome.
 

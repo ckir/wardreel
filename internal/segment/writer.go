@@ -42,6 +42,9 @@ type Info struct {
 	Err      error // what failed, when Damaged is set
 }
 
+// remove deletes a file. Tests replace it to make a deletion fail.
+var remove = os.Remove
+
 // file is what the writer needs of the open segment file. It is an *os.File
 // except in tests that make a write fail.
 type file interface {
@@ -71,7 +74,6 @@ type Writer struct {
 	params       media.Params
 	startArrival time.Duration
 	startDTS     int64
-	lastDTS      int64 // decode time of the last picture written
 	endDTS       int64 // decode time at which the last picture written ends
 	seq          uint32
 	damaged      bool
@@ -86,7 +88,9 @@ type Writer struct {
 // parameters change, when the camera's clock restarts, or when it has drifted
 // more than MaxDrift from the server's.
 //
-// A group that is refused for what it contains leaves the writer as it was.
+// A group that is refused for its pictures or their decode times leaves the
+// writer as it was. Parameter sets that cannot be used are found only when
+// the next file is opened, by which time the file before it has been ended.
 // After a failed write the file stays open and the caller decides whether to
 // Close it: the partly written fragment has been removed, or, where even
 // that failed, the file will be reported as damaged when it is closed.
@@ -190,7 +194,6 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 		return fmt.Errorf("segment: %w", err)
 	}
 	w.seq++
-	w.lastDTS = units[last].DTS
 	w.endDTS = units[last].DTS + int64(samples[last].Duration)
 	return nil
 }
@@ -224,13 +227,15 @@ func (w *Writer) open(p media.Params, first media.Unit) error {
 	init := fmp4.Init{Tracks: []*fmp4.InitTrack{{ID: 1, TimeScale: media.ClockRate, Codec: codec}}}
 	if err = init.Marshal(f); err != nil {
 		f.Close()
-		os.Remove(path)
+		if rerr := remove(path); rerr != nil && w.OnClose != nil {
+			// The file could not be taken away again: it exists, so it is reported.
+			w.OnClose(Info{Path: path, Start: start, Fallback: w.Fallback, Damaged: true, Err: errors.Join(err, rerr)})
+		}
 		return fmt.Errorf("segment: %w", err)
 	}
 	w.f, w.params, w.seq, w.damaged, w.failure = f, p, 0, false, nil
 	w.startArrival = first.Arrival
 	w.startDTS, w.endDTS = first.DTS, first.DTS
-	w.lastDTS = first.DTS - 1
 	w.info = Info{Path: path, Start: start, Fallback: w.Fallback}
 	return nil
 }
@@ -248,7 +253,7 @@ func (w *Writer) Close() error {
 	size, serr := f.Seek(0, io.SeekEnd)
 	cerr := f.Close()
 	if empty {
-		if rerr := os.Remove(w.info.Path); rerr != nil {
+		if rerr := remove(w.info.Path); rerr != nil {
 			w.info.Bytes, w.info.Damaged, w.info.Err = size, true, rerr
 			if w.OnClose != nil {
 				w.OnClose(w.info)

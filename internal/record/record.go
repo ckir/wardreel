@@ -96,11 +96,15 @@ type session struct {
 	*ringbuf.Buffer
 	first atomic.Int64 // arrival of the first unit in nanoseconds, plus one; 0 if none
 	last  atomic.Int64 // arrival of the latest unit in nanoseconds, plus one
+
+	onFirst func() // called once, when the first unit arrives; may be nil
 }
 
 func (s *session) Push(u media.Unit) {
 	at := int64(u.Arrival) + 1
-	s.first.CompareAndSwap(0, at)
+	if s.first.CompareAndSwap(0, at) && s.onFirst != nil {
+		s.onFirst()
+	}
 	s.last.Store(at)
 	s.Buffer.Push(u)
 }
@@ -116,6 +120,13 @@ func (s *session) streamed() time.Duration {
 	return time.Duration(s.last.Load() - first)
 }
 
+// wallClock returns the function that gives the wall-clock time of something
+// that arrived at monotonic time a. now and clock read the two clocks at the
+// same moment.
+func wallClock(now func() time.Time, clock func() time.Duration) func(time.Duration) time.Time {
+	return func(a time.Duration) time.Time { return now().Add(a - clock()) }
+}
+
 // Run records until ctx ends. It returns nil on a clean stop.
 func Run(ctx context.Context, o Options) error {
 	if err := o.defaults(); err != nil {
@@ -128,8 +139,7 @@ func Run(ctx context.Context, o Options) error {
 	buf := ringbuf.New(o.BufferSpan, o.BufferBytes)
 	gops, cancelSub := buf.Subscribe(16)
 	w := &segment.Writer{Dir: o.Dir, Camera: o.Camera, MaxLen: o.SegmentLen, OnClose: o.OnSegment,
-		// The wall-clock time of something that arrived at monotonic time a.
-		Wall: func(a time.Duration) time.Time { return time.Now().Add(a - clock()) }}
+		Wall: wallClock(time.Now, clock)}
 
 	write := func(g ringbuf.GOP) {
 		if err := w.WriteGOP(g.Params, g.Units, g.NextDTS, g.HasNext); err != nil {
@@ -177,7 +187,7 @@ func Run(ctx context.Context, o Options) error {
 
 	delay := o.RetryMin
 	for ctx.Err() == nil {
-		s := &session{Buffer: buf}
+		s := &session{Buffer: buf, onFirst: func() { log.Info("receiving video") }}
 		drops, lastDrop := 0, ""
 		err := ingest.RunOnce(ctx, ingest.Config{
 			URL: o.URL, UDP: o.UDP, Clock: clock,
@@ -197,7 +207,11 @@ func Run(ctx context.Context, o Options) error {
 		}
 		var wait time.Duration
 		wait, delay = nextDelay(delay, o.RetryMin, o.RetryMax, s.streamed())
-		log.Warn("stream ended; reconnecting", "err", err, "retry_in", wait)
+		if s.first.Load() == 0 {
+			log.Warn("no video received; trying again", "err", err, "retry_in", wait)
+		} else {
+			log.Warn("stream ended; reconnecting", "err", err, "retry_in", wait)
+		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(wait):
