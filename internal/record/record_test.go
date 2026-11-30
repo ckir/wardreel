@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -23,7 +24,7 @@ func TestRejectsBadOptions(t *testing.T) {
 		"empty name":      {URL: "rtsp://h/s", Dir: "x"},
 		"path in name":    {URL: "rtsp://h/s", Dir: "x", Camera: "../etc"},
 		"space in name":   {URL: "rtsp://h/s", Dir: "x", Camera: "front door"},
-		"too long a name": {URL: "rtsp://h/s", Dir: "x", Camera: string(make([]byte, 65))},
+		"too long a name": {URL: "rtsp://h/s", Dir: "x", Camera: strings.Repeat("a", 65)},
 		"device name":     {URL: "rtsp://h/s", Dir: "x", Camera: "NUL"},
 		"numbered device": {URL: "rtsp://h/s", Dir: "x", Camera: "com3"},
 	}

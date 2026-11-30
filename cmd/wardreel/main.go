@@ -32,11 +32,12 @@ func main() {
 	os.Exit(run(ctx, os.Args[1:], os.Stderr))
 }
 
-// run is main without the process-wide parts, so it can be tested.
-func run(ctx context.Context, args []string, stderr io.Writer) int {
+// options reads the command line. ok is false when it is not a usable record
+// command; the usage text has then been printed.
+func options(args []string, stderr io.Writer) (o record.Options, ok bool) {
 	if len(args) == 0 || args[0] != "record" {
 		fmt.Fprint(stderr, usage)
-		return 2
+		return o, false
 	}
 	fs := flag.NewFlagSet("record", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -47,24 +48,31 @@ func run(ctx context.Context, args []string, stderr io.Writer) int {
 	seg := fs.Duration("segment", time.Minute, "")
 	udp := fs.Bool("udp", false, "")
 	if err := fs.Parse(args[1:]); err != nil {
-		return 2
+		return o, false
 	}
 	if *url == "" || *out == "" || fs.NArg() != 0 {
 		fmt.Fprint(stderr, usage)
+		return o, false
+	}
+	return record.Options{URL: *url, UDP: *udp, Dir: *out, Camera: *camera, SegmentLen: *seg}, true
+}
+
+// run is main without the process-wide parts, so it can be tested.
+func run(ctx context.Context, args []string, stderr io.Writer) int {
+	o, ok := options(args, stderr)
+	if !ok {
 		return 2
 	}
-
 	log := slog.New(slog.NewTextHandler(stderr, nil))
-	err := record.Run(ctx, record.Options{
-		URL: *url, UDP: *udp, Dir: *out, Camera: *camera, SegmentLen: *seg, Log: log,
-		OnSegment: func(i segment.Info) {
-			if i.Damaged {
-				log.Error("segment closed with errors; it may end in a broken fragment", "camera", *camera, "path", i.Path)
-				return
-			}
-			log.Info("segment closed", "camera", *camera, "path", i.Path, "duration", i.Duration, "bytes", i.Bytes)
-		},
-	})
+	o.Log = log
+	o.OnSegment = func(i segment.Info) {
+		if i.Damaged {
+			log.Error("segment closed with errors; it may end in a broken fragment", "camera", o.Camera, "path", i.Path, "err", i.Err)
+			return
+		}
+		log.Info("segment closed", "camera", o.Camera, "path", i.Path, "duration", i.Duration, "bytes", i.Bytes)
+	}
+	err := record.Run(ctx, o)
 	if err != nil {
 		fmt.Fprintln(stderr, "wardreel:", err)
 		return 1

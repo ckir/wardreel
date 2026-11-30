@@ -305,8 +305,8 @@ func TestWriteErrorIsReportedAsDamage(t *testing.T) {
 	if err := w.Close(); err == nil {
 		t.Fatal("no error closing a file that failed")
 	}
-	if len(*infos) != 1 || !(*infos)[0].Damaged {
-		t.Fatalf("infos = %+v, want one file marked damaged", *infos)
+	if len(*infos) != 1 || !(*infos)[0].Damaged || (*infos)[0].Err == nil {
+		t.Fatalf("infos = %+v, want one file marked damaged, with the cause", *infos)
 	}
 	// The writer is usable again: the next group opens a new file.
 	put(t, w, p, gop(2*media.ClockRate, 10))
@@ -398,6 +398,9 @@ func TestRotatesWhenCameraClockRunsFast(t *testing.T) {
 	if len(*infos) != 2 {
 		t.Fatalf("files = %d, want 2", len(*infos))
 	}
+	if d := (*infos)[0].Duration; d != 2*time.Second {
+		t.Errorf("first file lasts %s, want 2s", d)
+	}
 }
 
 // A next keyframe that is not later than the group's last picture comes from
@@ -413,7 +416,7 @@ func TestNextKeyframeBeforeLastPictureIsIgnored(t *testing.T) {
 	}
 }
 
-// Nor does one that is a whole file's length away: the camera's clock jumped.
+// Nor does one that is a minute or more away: the camera's clock jumped.
 func TestNextKeyframeFarAheadIsIgnored(t *testing.T) {
 	w, infos := newWriter(t, time.Minute)
 	if err := w.WriteGOP(testParams(t), gop(0, 10), 600*media.ClockRate, true); err != nil {
@@ -445,7 +448,7 @@ func TestRejectsDecodeTimesThatJump(t *testing.T) {
 	units[2].DTS += 60 * media.ClockRate
 	units[2].PTS = units[2].DTS
 	if err := w.WriteGOP(testParams(t), units, 0, false); err == nil {
-		t.Fatal("no error for a picture a whole file's length after the one before")
+		t.Fatal("no error for a picture a minute after the one before")
 	}
 	if n := filesIn(t, w.Dir); n != 0 {
 		t.Fatalf("%d file(s) created for a rejected group", n)
@@ -485,7 +488,15 @@ func TestGroupIsKeptWhenClosingTheOldFileFails(t *testing.T) {
 // shortFile fails a write part-way, once, as a disc that fills up does.
 type shortFile struct {
 	file
-	left int // bytes still accepted before the failure; negative once it has happened
+	left       int  // bytes still accepted before the failure; negative once it has happened
+	noTruncate bool // the file cannot be cut back either
+}
+
+func (s *shortFile) Truncate(size int64) error {
+	if s.noTruncate {
+		return errors.New("cannot truncate")
+	}
+	return s.file.Truncate(size)
 }
 
 func (s *shortFile) Write(b []byte) (int, error) {
@@ -532,5 +543,95 @@ func TestPartlyWrittenFragmentIsRemoved(t *testing.T) {
 	}
 	if d := (*infos)[0].Duration; d != 2*time.Second {
 		t.Fatalf("duration = %s, want 2s", d)
+	}
+}
+
+// When the partly written fragment cannot be taken out, the file ends in a
+// broken one and must be reported as damaged, although closing it succeeds.
+func TestDamageIsReportedWhenAFragmentCannotBeRemoved(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	p := testParams(t)
+	put(t, w, p, gop(0, 10))
+	w.f = &shortFile{file: w.f, left: 20, noTruncate: true}
+	if err := w.WriteGOP(p, gop(media.ClockRate, 10), 0, false); err == nil {
+		t.Fatal("no error for a write that failed part-way")
+	}
+	closeWriter(t, w)
+	if len(*infos) != 1 || !(*infos)[0].Damaged || (*infos)[0].Err == nil {
+		t.Fatalf("infos = %+v, want one file marked damaged, with the cause", *infos)
+	}
+}
+
+func TestLonePictureIsAssumedToLastATwentyFifthOfASecond(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	put(t, w, testParams(t), gop(0, 1))
+	closeWriter(t, w)
+	if d := (*infos)[0].Duration; d != 40*time.Millisecond {
+		t.Fatalf("duration = %s, want 40ms", d)
+	}
+}
+
+// A group must start where the one before it ended, or later. One that starts
+// earlier, even after the last picture's own decode time, would lie on top of
+// video already in the file.
+func TestGroupStartingBeforeTheLastEndedStartsANewFile(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	p := testParams(t)
+	if err := w.WriteGOP(p, gop(0, 3), media.ClockRate, true); err != nil { // lasts until 1 s
+		t.Fatal(err)
+	}
+	put(t, w, p, gop(media.ClockRate/2, 2)) // starts at 0.5 s
+	closeWriter(t, w)
+	if len(*infos) != 2 {
+		t.Fatalf("files = %d, want 2", len(*infos))
+	}
+	if d := (*infos)[0].Duration; d != time.Second {
+		t.Errorf("first file lasts %s, want 1s", d)
+	}
+}
+
+// An empty file that cannot be deleted still exists, so it is reported.
+func TestEmptyFileThatCannotBeDeletedIsReported(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	if err := w.open(testParams(t), gop(0, 1)[0]); err != nil {
+		t.Fatal(err)
+	}
+	// Point the writer at something that cannot be removed: a folder that is not empty.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "x"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w.info.Path = dir
+	if err := w.Close(); err == nil {
+		t.Fatal("no error when the empty file could not be deleted")
+	}
+	if len(*infos) != 1 || !(*infos)[0].Damaged || (*infos)[0].Err == nil {
+		t.Fatalf("infos = %+v, want the file reported as damaged, with the cause", *infos)
+	}
+}
+
+// The limit on a step between pictures does not depend on how long a file may
+// be: one picture a second is a real stream, also with one-second files.
+func TestSlowStreamIsAcceptedWhateverTheFileLength(t *testing.T) {
+	w, infos := newWriter(t, time.Second)
+	p := testParams(t)
+	units := gop(0, 2)
+	units[1].DTS, units[1].PTS = media.ClockRate, media.ClockRate
+	units[1].Arrival = time.Second
+	if err := w.WriteGOP(p, units, 2*media.ClockRate, true); err != nil {
+		t.Fatal(err)
+	}
+	closeWriter(t, w)
+	if d := (*infos)[0].Duration; d != 2*time.Second {
+		t.Fatalf("duration = %s, want 2s", d)
+	}
+}
+
+func TestTicksDoesNotOverflowOnLongSpans(t *testing.T) {
+	if d := ticks(200 * 3600 * media.ClockRate); d != 200*time.Hour {
+		t.Fatalf("200 hours of ticks = %s", d)
+	}
+	if d := ticks(media.ClockRate/2 + 1); d != 500*time.Millisecond+time.Second/media.ClockRate {
+		t.Fatalf("half a second and one tick = %s", d)
 	}
 }

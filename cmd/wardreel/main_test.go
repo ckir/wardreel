@@ -50,3 +50,18 @@ func TestStopRequestExitsCleanly(t *testing.T) {
 		t.Fatalf("exit code %d, want 0; stderr: %s", code, stderr.String())
 	}
 }
+
+func TestOptionsComeFromTheCommandLine(t *testing.T) {
+	var stderr bytes.Buffer
+	o, ok := options([]string{"record", "--url", "rtsp://h/s", "--out", "d", "--camera", "yard", "--segment", "90s", "--udp"}, &stderr)
+	if !ok {
+		t.Fatalf("not accepted: %s", stderr.String())
+	}
+	if o.URL != "rtsp://h/s" || o.Dir != "d" || o.Camera != "yard" || o.SegmentLen != 90*time.Second || !o.UDP {
+		t.Fatalf("options = %+v", o)
+	}
+	o, ok = options([]string{"record", "--url", "rtsp://h/s", "--out", "d"}, &stderr)
+	if !ok || o.Camera != "camera" || o.SegmentLen != time.Minute || o.UDP {
+		t.Fatalf("defaults = %+v", o)
+	}
+}

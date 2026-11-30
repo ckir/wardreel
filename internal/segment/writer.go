@@ -4,6 +4,7 @@ package segment
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,6 +21,16 @@ import (
 // one file before a new file is started.
 const MaxDrift = time.Second
 
+// MaxStep is the longest time one picture may last. A longer step between
+// decode times is a jump of the camera's clock, not a picture. It is far
+// above any real frame interval and far below what the duration fields can
+// hold. A smaller jump is not caught here: it shows as one long picture, and
+// the drift check starts a new file at the next group.
+const MaxStep = time.Minute
+
+// maxStep is MaxStep in clock ticks.
+const maxStep = int64(MaxStep/time.Second) * media.ClockRate
+
 // Info describes a segment file.
 type Info struct {
 	Path     string
@@ -27,7 +38,8 @@ type Info struct {
 	Duration time.Duration // media time written
 	Bytes    int64
 	Fallback bool
-	Damaged  bool // a write or close failed; the file may end in a broken fragment
+	Damaged  bool  // a write or close failed; the file may end in a broken fragment
+	Err      error // what failed, when Damaged is set
 }
 
 // file is what the writer needs of the open segment file. It is an *os.File
@@ -63,6 +75,7 @@ type Writer struct {
 	endDTS       int64 // decode time at which the last picture written ends
 	seq          uint32
 	damaged      bool
+	failure      error // what set damaged
 }
 
 // WriteGOP appends one keyframe group as one fragment. nextDTS is the decode
@@ -73,8 +86,10 @@ type Writer struct {
 // parameters change, when the camera's clock restarts, or when it has drifted
 // more than MaxDrift from the server's.
 //
-// After an error the open file is intact up to the previous group and stays
-// open; the caller decides whether to Close it.
+// A group that is refused for what it contains leaves the writer as it was.
+// After a failed write the file stays open and the caller decides whether to
+// Close it: the partly written fragment has been removed, or, where even
+// that failed, the file will be reported as damaged when it is closed.
 func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, hasNext bool) error {
 	if len(units) == 0 || !units[0].Keyframe {
 		return fmt.Errorf("segment: a group must start with a keyframe")
@@ -82,10 +97,6 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 	if !p.Complete() {
 		return fmt.Errorf("segment: incomplete parameter sets")
 	}
-	// No picture lasts as long as a whole file. A longer step between decode
-	// times is a jump of the camera's clock, and would also overflow the
-	// duration fields.
-	maxStep := int64(w.MaxLen) * media.ClockRate / int64(time.Second)
 	for i, u := range units {
 		if len(u.NALUs) == 0 {
 			return fmt.Errorf("segment: picture %d of the group has no data", i)
@@ -96,7 +107,7 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 		if u.DTS <= units[i-1].DTS {
 			return fmt.Errorf("segment: decode times do not increase (%d after %d)", u.DTS, units[i-1].DTS)
 		}
-		if maxStep > 0 && u.DTS-units[i-1].DTS >= maxStep {
+		if u.DTS-units[i-1].DTS >= maxStep {
 			return fmt.Errorf("segment: decode times jump (%d after %d)", u.DTS, units[i-1].DTS)
 		}
 	}
@@ -104,14 +115,15 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 	if hasNext && nextDTS <= units[last].DTS {
 		hasNext = false // a restarted clock: fall back to the estimate
 	}
-	if hasNext && maxStep > 0 && nextDTS-units[last].DTS >= maxStep {
+	if hasNext && nextDTS-units[last].DTS >= maxStep {
 		hasNext = false // a clock that jumped ahead: likewise
 	}
 
 	if w.f != nil {
 		// Decode times never go backwards within a session, so a group that
-		// does not follow the last picture written is a new camera session.
-		restarted := units[0].DTS <= w.lastDTS
+		// starts before the last picture written has ended is a new camera
+		// session.
+		restarted := units[0].DTS < w.endDTS
 		// Media time comes from the camera's clock, the timeline from the
 		// server's. When they have drifted apart by more than MaxDrift since
 		// the file began, a new file re-anchors them.
@@ -160,7 +172,7 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 
 	offset, err := w.f.Seek(0, io.SeekCurrent)
 	if err != nil {
-		w.damaged = true
+		w.damaged, w.failure = true, err
 		return fmt.Errorf("segment: %w", err)
 	}
 	part := fmp4.Part{SequenceNumber: w.seq, Tracks: []*fmp4.PartTrack{{
@@ -171,9 +183,9 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 	if err = part.Marshal(w.f); err != nil {
 		// Remove the partial fragment so the file still ends on a whole one.
 		if terr := w.f.Truncate(offset); terr != nil {
-			w.damaged = true
+			w.damaged, w.failure = true, errors.Join(err, terr)
 		} else if _, serr := w.f.Seek(offset, io.SeekStart); serr != nil {
-			w.damaged = true
+			w.damaged, w.failure = true, errors.Join(err, serr)
 		}
 		return fmt.Errorf("segment: %w", err)
 	}
@@ -215,7 +227,7 @@ func (w *Writer) open(p media.Params, first media.Unit) error {
 		os.Remove(path)
 		return fmt.Errorf("segment: %w", err)
 	}
-	w.f, w.params, w.seq, w.damaged = f, p, 0, false
+	w.f, w.params, w.seq, w.damaged, w.failure = f, p, 0, false, nil
 	w.startArrival = first.Arrival
 	w.startDTS, w.endDTS = first.DTS, first.DTS
 	w.lastDTS = first.DTS - 1
@@ -224,8 +236,9 @@ func (w *Writer) open(p media.Params, first media.Unit) error {
 }
 
 // Close finishes the current file, if any. A file that holds no video is
-// deleted and not reported. OnClose is called even when closing fails, with
-// Damaged set, so a caller never loses track of a file that exists.
+// deleted and not reported. OnClose is called even when closing fails, or
+// when an empty file could not be deleted, with Damaged and Err set, so a
+// caller never loses track of a file that exists.
 func (w *Writer) Close() error {
 	if w.f == nil {
 		return nil
@@ -236,6 +249,10 @@ func (w *Writer) Close() error {
 	cerr := f.Close()
 	if empty {
 		if rerr := os.Remove(w.info.Path); rerr != nil {
+			w.info.Bytes, w.info.Damaged, w.info.Err = size, true, rerr
+			if w.OnClose != nil {
+				w.OnClose(w.info)
+			}
 			return fmt.Errorf("segment: %w", rerr)
 		}
 		return nil
@@ -243,6 +260,7 @@ func (w *Writer) Close() error {
 	w.info.Bytes = size
 	w.info.Duration = ticks(w.endDTS - w.startDTS)
 	w.info.Damaged = w.damaged || serr != nil || cerr != nil
+	w.info.Err = errors.Join(w.failure, serr, cerr)
 	if w.OnClose != nil {
 		w.OnClose(w.info)
 	}
@@ -255,6 +273,8 @@ func (w *Writer) Close() error {
 	return nil
 }
 
+// ticks converts clock ticks to a duration. Whole seconds are converted
+// apart from the rest so that long spans do not overflow.
 func ticks(n int64) time.Duration {
-	return time.Duration(n) * time.Second / media.ClockRate
+	return time.Duration(n/media.ClockRate)*time.Second + time.Duration(n%media.ClockRate)*time.Second/media.ClockRate
 }
