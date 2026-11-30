@@ -24,11 +24,17 @@ func TestRejectsBadOptions(t *testing.T) {
 		"path in name":    {URL: "rtsp://h/s", Dir: "x", Camera: "../etc"},
 		"space in name":   {URL: "rtsp://h/s", Dir: "x", Camera: "front door"},
 		"too long a name": {URL: "rtsp://h/s", Dir: "x", Camera: string(make([]byte, 65))},
+		"device name":     {URL: "rtsp://h/s", Dir: "x", Camera: "NUL"},
+		"numbered device": {URL: "rtsp://h/s", Dir: "x", Camera: "com3"},
 	}
 	for name, o := range cases {
-		if err := Run(context.Background(), o); err == nil {
+		// Options that are wrongly accepted would start recording; the time
+		// limit turns that into a failure and not a hang.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := Run(ctx, o); err == nil {
 			t.Errorf("%s: no error", name)
 		}
+		cancel()
 	}
 }
 

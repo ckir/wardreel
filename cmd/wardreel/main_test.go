@@ -5,6 +5,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestUsageErrors(t *testing.T) {
@@ -35,5 +36,17 @@ func TestBadCameraNameFails(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "camera name") {
 		t.Fatalf("stderr = %q", stderr.String())
+	}
+}
+
+// Being told to stop is not a failure: the command exits with 0 even when the
+// camera was never reached.
+func TestStopRequestExitsCleanly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(300*time.Millisecond, cancel)
+	var stderr bytes.Buffer
+	code := run(ctx, []string{"record", "--url", "rtsp://127.0.0.1:1/none", "--out", t.TempDir()}, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code %d, want 0; stderr: %s", code, stderr.String())
 	}
 }

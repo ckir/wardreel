@@ -34,6 +34,11 @@ type Options struct {
 
 var cameraName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
+// deviceName matches the names Windows reserves for devices. The camera name
+// becomes a folder, and a storage folder may be moved between systems, so
+// they are refused everywhere.
+var deviceName = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9]|lpt[0-9])$`)
+
 // stableAfter is how long video must have been arriving for the reconnect
 // delay to start again from RetryMin.
 const stableAfter = 10 * time.Second
@@ -47,6 +52,9 @@ func (o *Options) defaults() error {
 	}
 	if !cameraName.MatchString(o.Camera) {
 		return fmt.Errorf("record: camera name %q must be 1 to 64 letters, digits, '-' or '_'", o.Camera)
+	}
+	if deviceName.MatchString(o.Camera) {
+		return fmt.Errorf("record: camera name %q is a device name on Windows and cannot be a folder", o.Camera)
 	}
 	if o.SegmentLen <= 0 {
 		o.SegmentLen = 60 * time.Second

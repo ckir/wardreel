@@ -1,7 +1,9 @@
 package segment
 
 import (
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -336,5 +338,199 @@ func TestCloseWithoutOpenFileIsHarmless(t *testing.T) {
 	closeWriter(t, w)
 	if len(*infos) != 0 {
 		t.Fatal("OnClose called with no file open")
+	}
+}
+
+// parts reads the fragments of a segment file.
+func parts(t *testing.T, path string) fmp4.Parts {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	off := 0
+	for off+8 <= len(b) && string(b[off+4:off+8]) != "moof" {
+		off += int(binary.BigEndian.Uint32(b[off:]))
+	}
+	var ps fmp4.Parts
+	if err = ps.Unmarshal(b[off:]); err != nil {
+		t.Fatal(err)
+	}
+	return ps
+}
+
+// Each fragment says where on the file's timeline it starts and how long each
+// picture lasts. A player seeks by these, so they are checked in the file.
+func TestFragmentsCarryTheirTimes(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	p := testParams(t)
+	if err := w.WriteGOP(p, gop(0, 10), 135000, true); err != nil { // next keyframe at 1.5 s
+		t.Fatal(err)
+	}
+	put(t, w, p, gop(135000, 10))
+	closeWriter(t, w)
+	ps := parts(t, (*infos)[0].Path)
+	if len(ps) != 2 || len(ps[0].Tracks) != 1 || len(ps[1].Tracks) != 1 {
+		t.Fatalf("fragments = %d", len(ps))
+	}
+	if b := ps[0].Tracks[0].BaseTime; b != 0 {
+		t.Errorf("first fragment starts at %d, want 0", b)
+	}
+	if b := ps[1].Tracks[0].BaseTime; b != 135000 {
+		t.Errorf("second fragment starts at %d, want 135000", b)
+	}
+	s := ps[0].Tracks[0].Samples
+	if len(s) != 10 || s[0].Duration != 9000 || s[9].Duration != 54000 {
+		t.Errorf("first fragment: %d pictures, durations %d and %d, want 10, 9000 and 54000", len(s), s[0].Duration, s[9].Duration)
+	}
+	if s[0].IsNonSyncSample || !s[1].IsNonSyncSample {
+		t.Errorf("keyframe flags: first %v, second %v", !s[0].IsNonSyncSample, !s[1].IsNonSyncSample)
+	}
+}
+
+func TestRotatesWhenCameraClockRunsFast(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	p := testParams(t)
+	put(t, w, p, shift(gop(0, 10), 2*time.Second))
+	put(t, w, p, shift(gop(media.ClockRate, 10), 2*time.Second-900*time.Millisecond))    // within the limit
+	put(t, w, p, shift(gop(2*media.ClockRate, 10), 2*time.Second-1100*time.Millisecond)) // beyond it
+	closeWriter(t, w)
+	if len(*infos) != 2 {
+		t.Fatalf("files = %d, want 2", len(*infos))
+	}
+}
+
+// A next keyframe that is not later than the group's last picture comes from
+// a restarted clock and says nothing about how long that picture lasts.
+func TestNextKeyframeBeforeLastPictureIsIgnored(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	if err := w.WriteGOP(testParams(t), gop(0, 10), 81000, true); err != nil {
+		t.Fatal(err)
+	}
+	closeWriter(t, w)
+	if d := (*infos)[0].Duration; d != time.Second {
+		t.Fatalf("duration = %s, want 1s", d)
+	}
+}
+
+// Nor does one that is a whole file's length away: the camera's clock jumped.
+func TestNextKeyframeFarAheadIsIgnored(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	if err := w.WriteGOP(testParams(t), gop(0, 10), 600*media.ClockRate, true); err != nil {
+		t.Fatal(err)
+	}
+	closeWriter(t, w)
+	if d := (*infos)[0].Duration; d != time.Second {
+		t.Fatalf("duration = %s, want 1s", d)
+	}
+}
+
+func filesIn(t *testing.T, dir string) (n int) {
+	t.Helper()
+	err := filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			n++
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestRejectsDecodeTimesThatJump(t *testing.T) {
+	w, _ := newWriter(t, time.Minute)
+	units := gop(0, 3)
+	units[2].DTS += 60 * media.ClockRate
+	units[2].PTS = units[2].DTS
+	if err := w.WriteGOP(testParams(t), units, 0, false); err == nil {
+		t.Fatal("no error for a picture a whole file's length after the one before")
+	}
+	if n := filesIn(t, w.Dir); n != 0 {
+		t.Fatalf("%d file(s) created for a rejected group", n)
+	}
+}
+
+func TestRejectsPictureWithoutData(t *testing.T) {
+	w, _ := newWriter(t, time.Minute)
+	units := gop(0, 3)
+	units[1].NALUs = nil
+	if err := w.WriteGOP(testParams(t), units, 0, false); err == nil {
+		t.Fatal("no error for a picture with no data")
+	}
+	if n := filesIn(t, w.Dir); n != 0 {
+		t.Fatalf("%d file(s) created for a rejected group", n)
+	}
+}
+
+// When the file that is due to end cannot be closed, the group that starts
+// the next file must still be written: the old file is reported as damaged
+// and the video goes on.
+func TestGroupIsKeptWhenClosingTheOldFileFails(t *testing.T) {
+	w, infos := newWriter(t, time.Second)
+	p := testParams(t)
+	put(t, w, p, gop(0, 10))
+	w.f.Close() // closing the file again will fail, as on a lost drive
+	put(t, w, p, gop(media.ClockRate, 10))
+	closeWriter(t, w)
+	if len(*infos) != 2 || !(*infos)[0].Damaged || (*infos)[1].Damaged {
+		t.Fatalf("infos = %+v, want a damaged file and then a good one", *infos)
+	}
+	if d := (*infos)[1].Duration; d != time.Second {
+		t.Fatalf("second file lasts %s, want 1s", d)
+	}
+}
+
+// shortFile fails a write part-way, once, as a disc that fills up does.
+type shortFile struct {
+	file
+	left int // bytes still accepted before the failure; negative once it has happened
+}
+
+func (s *shortFile) Write(b []byte) (int, error) {
+	if s.left < 0 || len(b) <= s.left {
+		if s.left >= 0 {
+			s.left -= len(b)
+		}
+		return s.file.Write(b)
+	}
+	n, _ := s.file.Write(b[:s.left])
+	s.left = -1
+	return n, errors.New("no space left")
+}
+
+// A fragment that could not be written whole is taken out again, so the file
+// still ends on a complete one and can go on being written.
+func TestPartlyWrittenFragmentIsRemoved(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	p := testParams(t)
+	put(t, w, p, gop(0, 10))
+	before, err := os.Stat(w.info.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.f = &shortFile{file: w.f, left: 20}
+	if err = w.WriteGOP(p, gop(media.ClockRate, 10), 0, false); err == nil {
+		t.Fatal("no error for a write that failed part-way")
+	}
+	after, err := os.Stat(w.info.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() != before.Size() {
+		t.Fatalf("file is %d bytes after the failed write, want the %d it had before", after.Size(), before.Size())
+	}
+	put(t, w, p, gop(media.ClockRate, 10))
+	closeWriter(t, w)
+	if len(*infos) != 1 || (*infos)[0].Damaged {
+		t.Fatalf("infos = %+v, want one undamaged file", *infos)
+	}
+	ps := parts(t, (*infos)[0].Path)
+	if len(ps) != 2 || ps[1].Tracks[0].BaseTime != media.ClockRate {
+		t.Fatalf("fragments = %d, want 2 with the second at 1 s", len(ps))
+	}
+	if d := (*infos)[0].Duration; d != 2*time.Second {
+		t.Fatalf("duration = %s, want 2s", d)
 	}
 }

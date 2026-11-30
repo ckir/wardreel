@@ -30,6 +30,14 @@ type Info struct {
 	Damaged  bool // a write or close failed; the file may end in a broken fragment
 }
 
+// file is what the writer needs of the open segment file. It is an *os.File
+// except in tests that make a write fail.
+type file interface {
+	io.WriteSeeker
+	Truncate(size int64) error
+	Close() error
+}
+
 // Writer writes one camera's video as a sequence of segment files.
 // It is not safe for concurrent use.
 type Writer struct {
@@ -46,7 +54,7 @@ type Writer struct {
 	OnClose  func(Info) // called after each file is closed; may be nil
 	Fallback bool       // mark files opened from now on as fallback footage
 
-	f            *os.File
+	f            file
 	info         Info
 	params       media.Params
 	startArrival time.Duration
@@ -74,14 +82,30 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 	if !p.Complete() {
 		return fmt.Errorf("segment: incomplete parameter sets")
 	}
-	for i := 1; i < len(units); i++ {
-		if units[i].DTS <= units[i-1].DTS {
-			return fmt.Errorf("segment: decode times do not increase (%d after %d)", units[i].DTS, units[i-1].DTS)
+	// No picture lasts as long as a whole file. A longer step between decode
+	// times is a jump of the camera's clock, and would also overflow the
+	// duration fields.
+	maxStep := int64(w.MaxLen) * media.ClockRate / int64(time.Second)
+	for i, u := range units {
+		if len(u.NALUs) == 0 {
+			return fmt.Errorf("segment: picture %d of the group has no data", i)
+		}
+		if i == 0 {
+			continue
+		}
+		if u.DTS <= units[i-1].DTS {
+			return fmt.Errorf("segment: decode times do not increase (%d after %d)", u.DTS, units[i-1].DTS)
+		}
+		if maxStep > 0 && u.DTS-units[i-1].DTS >= maxStep {
+			return fmt.Errorf("segment: decode times jump (%d after %d)", u.DTS, units[i-1].DTS)
 		}
 	}
 	last := len(units) - 1
 	if hasNext && nextDTS <= units[last].DTS {
 		hasNext = false // a restarted clock: fall back to the estimate
+	}
+	if hasNext && maxStep > 0 && nextDTS-units[last].DTS >= maxStep {
+		hasNext = false // a clock that jumped ahead: likewise
 	}
 
 	if w.f != nil {
@@ -94,9 +118,10 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 		drift := (units[0].Arrival - w.startArrival) - ticks(units[0].DTS-w.startDTS)
 		drifted := drift > MaxDrift || drift < -MaxDrift
 		if restarted || drifted || !p.Equal(w.params) || ticks(units[0].DTS-w.startDTS) >= w.MaxLen {
-			if err := w.Close(); err != nil {
-				return err
-			}
+			// A failure to close the old file has been reported through
+			// OnClose, with the file marked damaged. It must not cost the
+			// group in hand, which belongs to the next file.
+			_ = w.Close()
 		}
 	}
 	if w.f == nil {

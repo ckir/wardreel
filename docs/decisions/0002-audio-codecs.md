@@ -12,8 +12,8 @@ which codecs that is.
 ## Measurement
 
 The audio codec types accepted by `mediacommon` v2.10.0's `fmp4` package are
-MPEG-4 Audio (AAC), Opus, LPCM, AC-3 and MPEG-1 Audio. There is no type for
-G.711 (PCMA or PCMU).
+MPEG-4 Audio (AAC), Opus, LPCM, AC-3, E-AC-3, FLAC and MPEG-1 Audio
+(`internal/mp4/codec_info.go`). There is no type for G.711 (PCMA or PCMU).
 
 ## Decision
 

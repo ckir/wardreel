@@ -2201,7 +2201,9 @@ Create `internal/segment/writer_test.go`:
 package segment
 
 import (
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -2538,6 +2540,200 @@ func TestCloseWithoutOpenFileIsHarmless(t *testing.T) {
 		t.Fatal("OnClose called with no file open")
 	}
 }
+
+// parts reads the fragments of a segment file.
+func parts(t *testing.T, path string) fmp4.Parts {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	off := 0
+	for off+8 <= len(b) && string(b[off+4:off+8]) != "moof" {
+		off += int(binary.BigEndian.Uint32(b[off:]))
+	}
+	var ps fmp4.Parts
+	if err = ps.Unmarshal(b[off:]); err != nil {
+		t.Fatal(err)
+	}
+	return ps
+}
+
+// Each fragment says where on the file's timeline it starts and how long each
+// picture lasts. A player seeks by these, so they are checked in the file.
+func TestFragmentsCarryTheirTimes(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	p := testParams(t)
+	if err := w.WriteGOP(p, gop(0, 10), 135000, true); err != nil { // next keyframe at 1.5 s
+		t.Fatal(err)
+	}
+	put(t, w, p, gop(135000, 10))
+	closeWriter(t, w)
+	ps := parts(t, (*infos)[0].Path)
+	if len(ps) != 2 || len(ps[0].Tracks) != 1 || len(ps[1].Tracks) != 1 {
+		t.Fatalf("fragments = %d", len(ps))
+	}
+	if b := ps[0].Tracks[0].BaseTime; b != 0 {
+		t.Errorf("first fragment starts at %d, want 0", b)
+	}
+	if b := ps[1].Tracks[0].BaseTime; b != 135000 {
+		t.Errorf("second fragment starts at %d, want 135000", b)
+	}
+	s := ps[0].Tracks[0].Samples
+	if len(s) != 10 || s[0].Duration != 9000 || s[9].Duration != 54000 {
+		t.Errorf("first fragment: %d pictures, durations %d and %d, want 10, 9000 and 54000", len(s), s[0].Duration, s[9].Duration)
+	}
+	if s[0].IsNonSyncSample || !s[1].IsNonSyncSample {
+		t.Errorf("keyframe flags: first %v, second %v", !s[0].IsNonSyncSample, !s[1].IsNonSyncSample)
+	}
+}
+
+func TestRotatesWhenCameraClockRunsFast(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	p := testParams(t)
+	put(t, w, p, shift(gop(0, 10), 2*time.Second))
+	put(t, w, p, shift(gop(media.ClockRate, 10), 2*time.Second-900*time.Millisecond))    // within the limit
+	put(t, w, p, shift(gop(2*media.ClockRate, 10), 2*time.Second-1100*time.Millisecond)) // beyond it
+	closeWriter(t, w)
+	if len(*infos) != 2 {
+		t.Fatalf("files = %d, want 2", len(*infos))
+	}
+}
+
+// A next keyframe that is not later than the group's last picture comes from
+// a restarted clock and says nothing about how long that picture lasts.
+func TestNextKeyframeBeforeLastPictureIsIgnored(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	if err := w.WriteGOP(testParams(t), gop(0, 10), 81000, true); err != nil {
+		t.Fatal(err)
+	}
+	closeWriter(t, w)
+	if d := (*infos)[0].Duration; d != time.Second {
+		t.Fatalf("duration = %s, want 1s", d)
+	}
+}
+
+// Nor does one that is a whole file's length away: the camera's clock jumped.
+func TestNextKeyframeFarAheadIsIgnored(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	if err := w.WriteGOP(testParams(t), gop(0, 10), 600*media.ClockRate, true); err != nil {
+		t.Fatal(err)
+	}
+	closeWriter(t, w)
+	if d := (*infos)[0].Duration; d != time.Second {
+		t.Fatalf("duration = %s, want 1s", d)
+	}
+}
+
+func filesIn(t *testing.T, dir string) (n int) {
+	t.Helper()
+	err := filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			n++
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestRejectsDecodeTimesThatJump(t *testing.T) {
+	w, _ := newWriter(t, time.Minute)
+	units := gop(0, 3)
+	units[2].DTS += 60 * media.ClockRate
+	units[2].PTS = units[2].DTS
+	if err := w.WriteGOP(testParams(t), units, 0, false); err == nil {
+		t.Fatal("no error for a picture a whole file's length after the one before")
+	}
+	if n := filesIn(t, w.Dir); n != 0 {
+		t.Fatalf("%d file(s) created for a rejected group", n)
+	}
+}
+
+func TestRejectsPictureWithoutData(t *testing.T) {
+	w, _ := newWriter(t, time.Minute)
+	units := gop(0, 3)
+	units[1].NALUs = nil
+	if err := w.WriteGOP(testParams(t), units, 0, false); err == nil {
+		t.Fatal("no error for a picture with no data")
+	}
+	if n := filesIn(t, w.Dir); n != 0 {
+		t.Fatalf("%d file(s) created for a rejected group", n)
+	}
+}
+
+// When the file that is due to end cannot be closed, the group that starts
+// the next file must still be written: the old file is reported as damaged
+// and the video goes on.
+func TestGroupIsKeptWhenClosingTheOldFileFails(t *testing.T) {
+	w, infos := newWriter(t, time.Second)
+	p := testParams(t)
+	put(t, w, p, gop(0, 10))
+	w.f.Close() // closing the file again will fail, as on a lost drive
+	put(t, w, p, gop(media.ClockRate, 10))
+	closeWriter(t, w)
+	if len(*infos) != 2 || !(*infos)[0].Damaged || (*infos)[1].Damaged {
+		t.Fatalf("infos = %+v, want a damaged file and then a good one", *infos)
+	}
+	if d := (*infos)[1].Duration; d != time.Second {
+		t.Fatalf("second file lasts %s, want 1s", d)
+	}
+}
+
+// shortFile fails a write part-way, once, as a disc that fills up does.
+type shortFile struct {
+	file
+	left int // bytes still accepted before the failure; negative once it has happened
+}
+
+func (s *shortFile) Write(b []byte) (int, error) {
+	if s.left < 0 || len(b) <= s.left {
+		if s.left >= 0 {
+			s.left -= len(b)
+		}
+		return s.file.Write(b)
+	}
+	n, _ := s.file.Write(b[:s.left])
+	s.left = -1
+	return n, errors.New("no space left")
+}
+
+// A fragment that could not be written whole is taken out again, so the file
+// still ends on a complete one and can go on being written.
+func TestPartlyWrittenFragmentIsRemoved(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	p := testParams(t)
+	put(t, w, p, gop(0, 10))
+	before, err := os.Stat(w.info.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.f = &shortFile{file: w.f, left: 20}
+	if err = w.WriteGOP(p, gop(media.ClockRate, 10), 0, false); err == nil {
+		t.Fatal("no error for a write that failed part-way")
+	}
+	after, err := os.Stat(w.info.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() != before.Size() {
+		t.Fatalf("file is %d bytes after the failed write, want the %d it had before", after.Size(), before.Size())
+	}
+	put(t, w, p, gop(media.ClockRate, 10))
+	closeWriter(t, w)
+	if len(*infos) != 1 || (*infos)[0].Damaged {
+		t.Fatalf("infos = %+v, want one undamaged file", *infos)
+	}
+	ps := parts(t, (*infos)[0].Path)
+	if len(ps) != 2 || ps[1].Tracks[0].BaseTime != media.ClockRate {
+		t.Fatalf("fragments = %d, want 2 with the second at 1 s", len(ps))
+	}
+	if d := (*infos)[0].Duration; d != 2*time.Second {
+		t.Fatalf("duration = %s, want 2s", d)
+	}
+}
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
@@ -2585,6 +2781,14 @@ type Info struct {
 	Damaged  bool // a write or close failed; the file may end in a broken fragment
 }
 
+// file is what the writer needs of the open segment file. It is an *os.File
+// except in tests that make a write fail.
+type file interface {
+	io.WriteSeeker
+	Truncate(size int64) error
+	Close() error
+}
+
 // Writer writes one camera's video as a sequence of segment files.
 // It is not safe for concurrent use.
 type Writer struct {
@@ -2601,7 +2805,7 @@ type Writer struct {
 	OnClose  func(Info) // called after each file is closed; may be nil
 	Fallback bool       // mark files opened from now on as fallback footage
 
-	f            *os.File
+	f            file
 	info         Info
 	params       media.Params
 	startArrival time.Duration
@@ -2629,14 +2833,30 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 	if !p.Complete() {
 		return fmt.Errorf("segment: incomplete parameter sets")
 	}
-	for i := 1; i < len(units); i++ {
-		if units[i].DTS <= units[i-1].DTS {
-			return fmt.Errorf("segment: decode times do not increase (%d after %d)", units[i].DTS, units[i-1].DTS)
+	// No picture lasts as long as a whole file. A longer step between decode
+	// times is a jump of the camera's clock, and would also overflow the
+	// duration fields.
+	maxStep := int64(w.MaxLen) * media.ClockRate / int64(time.Second)
+	for i, u := range units {
+		if len(u.NALUs) == 0 {
+			return fmt.Errorf("segment: picture %d of the group has no data", i)
+		}
+		if i == 0 {
+			continue
+		}
+		if u.DTS <= units[i-1].DTS {
+			return fmt.Errorf("segment: decode times do not increase (%d after %d)", u.DTS, units[i-1].DTS)
+		}
+		if maxStep > 0 && u.DTS-units[i-1].DTS >= maxStep {
+			return fmt.Errorf("segment: decode times jump (%d after %d)", u.DTS, units[i-1].DTS)
 		}
 	}
 	last := len(units) - 1
 	if hasNext && nextDTS <= units[last].DTS {
 		hasNext = false // a restarted clock: fall back to the estimate
+	}
+	if hasNext && maxStep > 0 && nextDTS-units[last].DTS >= maxStep {
+		hasNext = false // a clock that jumped ahead: likewise
 	}
 
 	if w.f != nil {
@@ -2649,9 +2869,10 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 		drift := (units[0].Arrival - w.startArrival) - ticks(units[0].DTS-w.startDTS)
 		drifted := drift > MaxDrift || drift < -MaxDrift
 		if restarted || drifted || !p.Equal(w.params) || ticks(units[0].DTS-w.startDTS) >= w.MaxLen {
-			if err := w.Close(); err != nil {
-				return err
-			}
+			// A failure to close the old file has been reported through
+			// OnClose, with the file marked damaged. It must not cost the
+			// group in hand, which belongs to the next file.
+			_ = w.Close()
 		}
 	}
 	if w.f == nil {
@@ -2849,11 +3070,17 @@ func TestRejectsBadOptions(t *testing.T) {
 		"path in name":    {URL: "rtsp://h/s", Dir: "x", Camera: "../etc"},
 		"space in name":   {URL: "rtsp://h/s", Dir: "x", Camera: "front door"},
 		"too long a name": {URL: "rtsp://h/s", Dir: "x", Camera: string(make([]byte, 65))},
+		"device name":     {URL: "rtsp://h/s", Dir: "x", Camera: "NUL"},
+		"numbered device": {URL: "rtsp://h/s", Dir: "x", Camera: "com3"},
 	}
 	for name, o := range cases {
-		if err := Run(context.Background(), o); err == nil {
+		// Options that are wrongly accepted would start recording; the time
+		// limit turns that into a failure and not a hang.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := Run(ctx, o); err == nil {
 			t.Errorf("%s: no error", name)
 		}
+		cancel()
 	}
 }
 
@@ -3143,6 +3370,11 @@ type Options struct {
 
 var cameraName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
+// deviceName matches the names Windows reserves for devices. The camera name
+// becomes a folder, and a storage folder may be moved between systems, so
+// they are refused everywhere.
+var deviceName = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9]|lpt[0-9])$`)
+
 // stableAfter is how long video must have been arriving for the reconnect
 // delay to start again from RetryMin.
 const stableAfter = 10 * time.Second
@@ -3156,6 +3388,9 @@ func (o *Options) defaults() error {
 	}
 	if !cameraName.MatchString(o.Camera) {
 		return fmt.Errorf("record: camera name %q must be 1 to 64 letters, digits, '-' or '_'", o.Camera)
+	}
+	if deviceName.MatchString(o.Camera) {
+		return fmt.Errorf("record: camera name %q is a device name on Windows and cannot be a folder", o.Camera)
 	}
 	if o.SegmentLen <= 0 {
 		o.SegmentLen = 60 * time.Second
@@ -3351,6 +3586,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestUsageErrors(t *testing.T) {
@@ -3381,6 +3617,18 @@ func TestBadCameraNameFails(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "camera name") {
 		t.Fatalf("stderr = %q", stderr.String())
+	}
+}
+
+// Being told to stop is not a failure: the command exits with 0 even when the
+// camera was never reached.
+func TestStopRequestExitsCleanly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(300*time.Millisecond, cancel)
+	var stderr bytes.Buffer
+	code := run(ctx, []string{"record", "--url", "rtsp://127.0.0.1:1/none", "--out", t.TempDir()}, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code %d, want 0; stderr: %s", code, stderr.String())
 	}
 }
 ```
@@ -4272,8 +4520,8 @@ which codecs that is.
 ## Measurement
 
 The audio codec types accepted by `mediacommon` v2.10.0's `fmp4` package are
-MPEG-4 Audio (AAC), Opus, LPCM, AC-3 and MPEG-1 Audio. There is no type for
-G.711 (PCMA or PCMU).
+MPEG-4 Audio (AAC), Opus, LPCM, AC-3, E-AC-3, FLAC and MPEG-1 Audio
+(`internal/mp4/codec_info.go`). There is no type for G.711 (PCMA or PCMU).
 
 ## Decision
 
@@ -4444,6 +4692,7 @@ Tasks 1 to 11 were carried out one at a time by subagents working from this plan
 - **The fix was chosen on 2026-11-30.** A segment stays fragmented while it is written, with a slot reserved in front of its first index, and is turned into an ordinary MP4 in place when it closes, by three small writes; it is rewritten whole only if the index does not fit the slot. The layout was measured in Chrome, Edge and Firefox, with and without B-frames, on files assembled by a throwaway program, and its wording was agreed with a second reviewer over two rounds. The full text and what it does not claim are in the "Chosen" section of `docs/decisions/0001-segment-seeking.md`. No recorder code does this yet.
 - **`seekcheck` passed a file it should have failed.** A file with an empty keyframe table was reported as a pass in all three browsers: Chrome and Edge took 8 to 12 seconds a seek, decoding from the start, and Firefox reported seeks done in 16 ms with 8% of the file sent. A pass from the tool means the browser reported the seek done at the right time, no more. Every pass in the record was checked again against the byte counts. The tool is to be strengthened in plan 2 before it is used to accept files the recorder writes.
 - **No test sends B-frames through ingest and the recorder.** `rtsptest` stamps packets in decode order, so it cannot play a B-frame clip correctly. The spec promises that B-frame display offsets are preserved, and no test checks it: every test clip has display time equal to decode time.
+- **A final review of the code changed it (2026-11-30).** A code review and the first round of the closing review by a second reviewer were each checked by running what they claimed. Fixed, each with a test that fails without the fix: when the file due to end could not be closed, the group that should have started the next file was dropped (`segment.Writer.WriteGOP`); a next keyframe a whole file's length ahead, from a camera clock that jumped, made the last picture of a file last that long; a step between two pictures of 28 hours or more made a file's duration negative; a picture with no data was written as an empty sample; a camera named after a Windows device (`nul` fails on Windows 11; `con`, `aux`, `com1` did not when tried) was accepted. Tests added for behaviour that had none: the times and keyframe flags inside the fragments, a camera clock that runs fast, a next keyframe that is not later than the last picture, removal of a fragment that was only partly written, and exit code 0 when told to stop. The code blocks of Tasks 7, 8 and 9 in this plan show the code after these changes. Three claims were measured and found false and changed nothing.
 - **Continuous integration passed on the first push.** Run 46297335561 on GitHub: Linux, Windows and macOS with Go 1.26.0, 66 tests passed and none skipped on each, and the race detector ran on Linux over 9 packages.
 - **Firefox updated itself** from 151.0.2 to 161.0 while the experiment was running. The record's final figures are from 161.0; an earlier round on 151.0.2 gave the same outcome.
 
@@ -4458,7 +4707,7 @@ Tasks 1 to 11 were carried out one at a time by subagents working from this plan
 
 These are outlines, not plans. Each is written at line level only when the code it builds on exists in the repository, after the plan before it has been executed.
 
-- **Plan 2, persistence.** SQLite schema and migrations, data-folder lock, configuration store, segment index, storage marker, crash recovery of open segments, `reindex`, `reset-admin`, several cameras from configuration. Audio recording (decision 0002). The segment format chosen in decision 0001: the reserved slot, the recorder's own index, finalising in place, the rewrite when the index does not fit, the `unfinalised` state, and recovery by file layout, with a test that a repaired file has the same index as one closed normally and a test of what each interrupted write leaves behind. Before any of it is accepted: `seekcheck` made to check the picture actually presented and how long a seek takes, and `rtsptest` made able to play B-frames so that they are tested through ingest. Spec section 6 is amended for the chosen format first, and this plan is not written until that amendment is approved.
+- **Plan 2, persistence.** SQLite schema and migrations, data-folder lock, configuration store, segment index, storage marker, crash recovery of open segments, `reindex`, `reset-admin`, several cameras from configuration. Audio recording (decision 0002). The segment format chosen in decision 0001: the reserved slot, the recorder's own index, finalising in place, the rewrite when the index does not fit, the `unfinalised` state, and recovery by file layout, with a test that a repaired file has the same index as one closed normally and a test of what each interrupted write leaves behind. Before any of it is accepted: `seekcheck` made to check the picture actually presented and how long a seek takes, and `rtsptest` made able to play B-frames so that they are tested through ingest. Spec section 6 was amended for the chosen format on 2026-11-30 (section 6.8). Also for this plan: when the last group cannot be written as the recorder stops, `record.Run` logs the failure and still returns as for a clean stop, because the helper that writes a group drops the error of the close that follows (`internal/record/record.go`, `write`); the writer loop is rebuilt for finalising in this plan and must return that error.
 - **Plan 3, motion, fallback and retention.** `framesource` with the FFmpeg child, motion maths and zones, motion-mode recording with pre-trigger, fallback recording, the six-step retention task. Measures motion CPU cost and lag.
 - **Plan 4, live view, API and web UI.** WebRTC live view, administrator account and sessions, the `/api/v1` routes, the embedded pages.
 - **Plan 5, faults and coverage.** The remaining fault tests of spec section 9, browser tests, and the complete rule-to-test table of spec section 10.
