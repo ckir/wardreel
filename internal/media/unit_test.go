@@ -50,3 +50,30 @@ func TestCodecString(t *testing.T) {
 		t.Fatal("unexpected codec names")
 	}
 }
+
+// Every parameter set counts: a camera that changes resolution sends a new
+// SPS (and, for H.265, VPS) while the PPS may stay the same.
+func TestParamsEqualComparesEverySet(t *testing.T) {
+	a := Params{Codec: H265, VPS: []byte{1}, SPS: []byte{2}, PPS: []byte{3}}
+	for name, b := range map[string]Params{
+		"VPS": {Codec: H265, VPS: []byte{9}, SPS: []byte{2}, PPS: []byte{3}},
+		"SPS": {Codec: H265, VPS: []byte{1}, SPS: []byte{9}, PPS: []byte{3}},
+		"PPS": {Codec: H265, VPS: []byte{1}, SPS: []byte{2}, PPS: []byte{9}},
+	} {
+		if a.Equal(b) {
+			t.Errorf("a different %s reported as equal", name)
+		}
+	}
+}
+
+func TestParamsCompleteNeedsEverySet(t *testing.T) {
+	for name, p := range map[string]Params{
+		"h264 without sps": {Codec: H264, PPS: []byte{2}},
+		"h265 without sps": {Codec: H265, VPS: []byte{1}, PPS: []byte{3}},
+		"h265 without pps": {Codec: H265, VPS: []byte{1}, SPS: []byte{2}},
+	} {
+		if p.Complete() {
+			t.Errorf("%s reported as complete", name)
+		}
+	}
+}

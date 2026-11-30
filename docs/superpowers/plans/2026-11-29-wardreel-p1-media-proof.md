@@ -291,6 +291,33 @@ func TestCodecString(t *testing.T) {
 		t.Fatal("unexpected codec names")
 	}
 }
+
+// Every parameter set counts: a camera that changes resolution sends a new
+// SPS (and, for H.265, VPS) while the PPS may stay the same.
+func TestParamsEqualComparesEverySet(t *testing.T) {
+	a := Params{Codec: H265, VPS: []byte{1}, SPS: []byte{2}, PPS: []byte{3}}
+	for name, b := range map[string]Params{
+		"VPS": {Codec: H265, VPS: []byte{9}, SPS: []byte{2}, PPS: []byte{3}},
+		"SPS": {Codec: H265, VPS: []byte{1}, SPS: []byte{9}, PPS: []byte{3}},
+		"PPS": {Codec: H265, VPS: []byte{1}, SPS: []byte{2}, PPS: []byte{9}},
+	} {
+		if a.Equal(b) {
+			t.Errorf("a different %s reported as equal", name)
+		}
+	}
+}
+
+func TestParamsCompleteNeedsEverySet(t *testing.T) {
+	for name, p := range map[string]Params{
+		"h264 without sps": {Codec: H264, PPS: []byte{2}},
+		"h265 without sps": {Codec: H265, VPS: []byte{1}, PPS: []byte{3}},
+		"h265 without pps": {Codec: H265, VPS: []byte{1}, SPS: []byte{2}},
+	} {
+		if p.Complete() {
+			t.Errorf("%s reported as complete", name)
+		}
+	}
+}
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -585,6 +612,22 @@ func TestCancelClosesChannel(t *testing.T) {
 	cancel() // a second call is harmless
 	if _, ok := <-ch; ok {
 		t.Fatal("channel still open after cancel")
+	}
+}
+
+// Over the byte cap, old groups go until one closed group is left; that one
+// stays even when it and the open group together exceed the cap.
+func TestByteCapKeepsExactlyOneClosedGroup(t *testing.T) {
+	b := New(time.Hour, 100)
+	pushGroups(b, 0, 10, 20) // 40 bytes per group; the tenth is still open
+	if s := b.Stats(); s.Groups != 1 || s.Bytes != 80 {
+		t.Fatalf("after many small groups: %d closed groups, %d bytes; want 1 and 80", s.Groups, s.Bytes)
+	}
+
+	b = New(time.Hour, 100)
+	pushGroups(b, 0, 2, 30) // 60 bytes per group: one closed and one open exceed the cap
+	if s := b.Stats(); s.Groups != 1 || s.Bytes != 120 {
+		t.Fatalf("one closed group and the open one: %d closed groups, %d bytes; want 1 and 120", s.Groups, s.Bytes)
 	}
 }
 ```
@@ -1826,6 +1869,48 @@ func TestMergeParamsCopiesTheBytes(t *testing.T) {
 		t.Fatal("the stored SPS shares memory with the packet buffer")
 	}
 }
+
+// Only coded slices are pictures: a unit holding just supplemental data or a
+// delimiter is not one.
+func TestHasPictureIgnoresUnitsWithoutSlices(t *testing.T) {
+	if hasPicture([][]byte{{0x06, 1}}, media.H264) {
+		t.Fatal("supplemental data alone reported as a picture")
+	}
+	if hasPicture([][]byte{{0x09, 0xf0}}, media.H264) {
+		t.Fatal("a delimiter alone reported as a picture")
+	}
+}
+
+// A camera may send an empty unit; it is skipped, not read.
+func TestEmptyNALUsAreSkipped(t *testing.T) {
+	if !hasPicture([][]byte{{}, {0x65, 2}}, media.H264) {
+		t.Fatal("a picture after an empty unit was not found")
+	}
+	if hasPicture([][]byte{{}}, media.H264) {
+		t.Fatal("an empty unit reported as a picture")
+	}
+	p, changed := mergeParams(media.Params{Codec: media.H264}, [][]byte{{}, {0x67, 1}})
+	if !changed || !bytes.Equal(p.SPS, []byte{0x67, 1}) {
+		t.Fatalf("params = %+v, changed = %v", p, changed)
+	}
+	sets := media.Params{Codec: media.H264, SPS: []byte{0x67, 1}, PPS: []byte{0x68, 2}}
+	if got := withParams(sets, [][]byte{{}, {0x65, 3}}); len(got) != 4 {
+		t.Fatalf("got %x", got)
+	}
+}
+
+// An H.265 picture needs all three parameter sets in front of it.
+func TestWithParamsAddsAllThreeForH265(t *testing.T) {
+	p := media.Params{Codec: media.H265, VPS: []byte{32 << 1, 0}, SPS: []byte{33 << 1, 0}, PPS: []byte{34 << 1, 0}}
+	idr := []byte{19 << 1, 0}
+	got := withParams(p, [][]byte{idr})
+	if len(got) != 4 || !bytes.Equal(got[0], p.VPS) || !bytes.Equal(got[1], p.SPS) || !bytes.Equal(got[2], p.PPS) || !bytes.Equal(got[3], idr) {
+		t.Fatalf("got %x", got)
+	}
+	if got = withParams(p, [][]byte{{33 << 1, 9}, idr}); len(got) != 2 {
+		t.Fatalf("parameter sets added although the unit has its own: %x", got)
+	}
+}
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
@@ -2899,6 +2984,48 @@ func TestUnusableParametersLeaveNoFile(t *testing.T) {
 		t.Fatalf("infos = %+v, want the leftover file reported as damaged", *infos)
 	}
 }
+
+// The limit on the distance to the next keyframe is MaxStep exactly: one tick
+// less is still believed, the limit itself is not.
+func TestNextKeyframeIsBelievedUpToMaxStep(t *testing.T) {
+	const last = 9 * media.ClockRate / 10 // decode time of the last picture of gop(0, 10)
+	w, infos := newWriter(t, time.Hour)
+	if err := w.WriteGOP(testParams(t), gop(0, 10), last+maxStep-1, true); err != nil {
+		t.Fatal(err)
+	}
+	closeWriter(t, w)
+	if d, want := (*infos)[0].Duration, ticks(last+maxStep-1); d != want {
+		t.Fatalf("one tick under the limit: duration = %s, want %s", d, want)
+	}
+
+	w, infos = newWriter(t, time.Hour)
+	if err := w.WriteGOP(testParams(t), gop(0, 10), last+maxStep, true); err != nil {
+		t.Fatal(err)
+	}
+	closeWriter(t, w)
+	if d := (*infos)[0].Duration; d != time.Second {
+		t.Fatalf("at the limit: duration = %s, want 1s (the estimate)", d)
+	}
+}
+
+// Fragments are numbered in the order they were written.
+func TestFragmentsAreNumberedInOrder(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	p := testParams(t)
+	for i := int64(0); i < 3; i++ {
+		put(t, w, p, gop(i*media.ClockRate, 10))
+	}
+	closeWriter(t, w)
+	ps := parts(t, (*infos)[0].Path)
+	if len(ps) != 3 {
+		t.Fatalf("fragments = %d, want 3", len(ps))
+	}
+	for i := 1; i < len(ps); i++ {
+		if ps[i].SequenceNumber != ps[i-1].SequenceNumber+1 {
+			t.Fatalf("fragment %d is numbered %d after %d", i, ps[i].SequenceNumber, ps[i-1].SequenceNumber)
+		}
+	}
+}
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
@@ -3241,6 +3368,7 @@ import (
 	"context"
 	"log/slog"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -3477,6 +3605,61 @@ func TestLogSaysWhenNoVideoWasReceived(t *testing.T) {
 	}
 	if got := out.String(); !strings.Contains(got, "no video received") || strings.Contains(got, "stream ended") || strings.Contains(got, "receiving video") {
 		t.Fatalf("log = %s", got)
+	}
+}
+
+// lockedBuffer is a log destination that can be read while Run is writing.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// A camera that stays unreachable is tried less and less often.
+func TestRunWaitsLongerAfterEachFailure(t *testing.T) {
+	var out lockedBuffer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Options{URL: "rtsp://127.0.0.1:1/none", Dir: t.TempDir(), Camera: "cam1",
+			Log: slog.New(slog.NewTextHandler(&out, nil)), RetryMin: 50 * time.Millisecond, RetryMax: 150 * time.Millisecond})
+	}()
+	retry := regexp.MustCompile(`retry_in=(\S+)`)
+	var waits []string
+	waitFor(t, 30*time.Second, "four failed attempts", func() bool {
+		waits = waits[:0]
+		for _, m := range retry.FindAllStringSubmatch(out.String(), -1) {
+			waits = append(waits, m[1])
+		}
+		return len(waits) >= 4
+	})
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(waits[:4], " "), "50ms 100ms 150ms 150ms"; got != want {
+		t.Fatalf("waits = %s, want %s", got, want)
+	}
+}
+
+func TestAcceptsEveryAllowedCameraName(t *testing.T) {
+	for _, name := range []string{strings.Repeat("a", 64), "front-door_2", "console", "com10", "A"} {
+		o := Options{URL: "rtsp://h/s", Dir: "x", Camera: name}
+		if err := o.defaults(); err != nil {
+			t.Errorf("%q refused: %v", name, err)
+		}
 	}
 }
 ```
@@ -3853,7 +4036,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ckir/wardreel/internal/media"
+	"github.com/ckir/wardreel/internal/rtsptest"
 	"github.com/ckir/wardreel/internal/segment"
+	"github.com/ckir/wardreel/internal/testclip"
 )
 
 func TestUsageErrors(t *testing.T) {
@@ -3931,6 +4117,26 @@ func TestReportSaysWhatHappenedToASegment(t *testing.T) {
 		if !strings.Contains(bad, want) {
 			t.Errorf("damaged segment: %q not in %s", want, bad)
 		}
+	}
+}
+
+// The command tells the operator about every file it closes.
+func TestRecordingLogsItsClosedSegments(t *testing.T) {
+	clip := testclip.Make(t, media.H264)
+	srv, err := rtsptest.Start(clip, media.H264, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var stderr bytes.Buffer
+	code := run(ctx, []string{"record", "--url", srv.URL(), "--out", t.TempDir(), "--camera", "yard"}, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code %d; stderr: %s", code, stderr.String())
+	}
+	if got := stderr.String(); !strings.Contains(got, "segment closed") || !strings.Contains(got, "camera=yard") || !strings.Contains(got, ".mp4") {
+		t.Fatalf("no closed segment in the log: %s", got)
 	}
 }
 ```
@@ -5009,6 +5215,7 @@ Tasks 1 to 11 were carried out one at a time by subagents working from this plan
 - **A final review of the code changed it (2026-11-30).** A code review and the first round of the closing review by a second reviewer were each checked by running what they claimed. Fixed, each with a test that fails without the fix: when the file due to end could not be closed, the group that should have started the next file was dropped (`segment.Writer.WriteGOP`); a next keyframe a whole file's length ahead, from a camera clock that jumped, made the last picture of a file last that long; a step between two pictures of 28 hours or more made a file's duration negative; a picture with no data was written as an empty sample; a camera named after a Windows device (`nul` fails on Windows 11; `con`, `aux`, `com1` did not when tried) was accepted. Tests added for behaviour that had none: the times and keyframe flags inside the fragments, a camera clock that runs fast, a next keyframe that is not later than the last picture, removal of a fragment that was only partly written, and exit code 0 when told to stop. The code blocks of Tasks 7, 8 and 9 in this plan show the code after these changes. Three claims were measured and found false and changed nothing.
 - **The second round of the closing review changed it again (2026-11-30).** It found the bound chosen for clock jumps in the first round to be the wrong quantity: tied to the length of a file, it refused a stream of one picture a second when files were one second long, and overflowed for very long files. By the owner's decision the bound is now a fixed minute between two pictures (`segment.MaxStep`). A smaller jump inside a group is not caught: it shows as one long picture, and the drift check starts a new file at the next group; comparing each step with the arrival time is left to plan 2, to be tuned against a real camera. Also changed: a segment's report now carries the error that damaged it (`segment.Info.Err`), and an empty file that cannot be deleted is reported; a group that starts before the previous one has ended starts a new file; the conversion from clock ticks no longer overflows on long spans; `main` reads its flags in a function of its own so that they are tested. Tests added for the damaged flag when a fragment cannot be removed, a lone picture, a camera name of 65 valid characters, and the flags. The code blocks of Tasks 7, 8 and 9 show the code after these changes.
 - **The third round (2026-11-30)** found no fault in how video is written and several in what an operator is told. The log now says "receiving video" when a session's first picture arrives and "no video received" when a camera was never reached, where it used to say "stream ended" for both; a damaged segment's line carries its duration, size and cause. A file left behind because its parameter sets could not be used and it could not be deleted again is reported. Tests added for file names in UTC whatever the clock's zone, the default settings, dating a file by arrival time, a failed reposition after a failed write, and these log lines.
+- **An audit of the tests followed the closing review (2026-11-30).** A second reviewer named twelve ways of breaking the code that the tests would not notice; each was tried, and all twelve were real. Seven were closed with tests alone, each of which fails when the code is broken in that way: the limit on the distance to the next keyframe at exactly one minute; the buffer's byte cap leaving exactly one closed group; every parameter set counting when two sets are compared, and when a set is checked for completeness; camera names of 64 characters and with `-` and `_`; empty units and units without a picture from the network; the wait before reconnecting growing inside `record.Run`; and the command logging each file it closes. Fragment sequence numbers are now checked too. Five need the test camera to do things it cannot do yet and are listed under plan 2.
 - **Continuous integration passed on the first push.** Run 46297335561 on GitHub: Linux, Windows and macOS with Go 1.26.0, 66 tests passed and none skipped on each, and the race detector ran on Linux over 9 packages.
 - **Firefox updated itself** from 151.0.2 to 161.0 while the experiment was running. The record's final figures are from 161.0; an earlier round on 151.0.2 gave the same outcome.
 
@@ -5023,7 +5230,7 @@ Tasks 1 to 11 were carried out one at a time by subagents working from this plan
 
 These are outlines, not plans. Each is written at line level only when the code it builds on exists in the repository, after the plan before it has been executed.
 
-- **Plan 2, persistence.** SQLite schema and migrations, data-folder lock, configuration store, segment index, storage marker, crash recovery of open segments, `reindex`, `reset-admin`, several cameras from configuration. Audio recording (decision 0002). The segment format chosen in decision 0001: the reserved slot, the recorder's own index, finalising in place, the rewrite when the index does not fit, the `unfinalised` state, and recovery by file layout, with a test that a repaired file has the same index as one closed normally and a test of what each interrupted write leaves behind. Before any of it is accepted: `seekcheck` made to check the picture actually presented and how long a seek takes, and `rtsptest` made able to play B-frames so that they are tested through ingest. Spec section 6 was amended for the chosen format on 2026-11-30 (section 6.8). Also for this plan: when the last group cannot be written as the recorder stops, `record.Run` logs the failure and still returns as for a clean stop, because the helper that writes a group drops the error of the close that follows (`internal/record/record.go`, `write`); the writer loop is rebuilt for finalising in this plan and must return that error. A jump of the camera's clock inside a keyframe group that is shorter than a minute is written as one long picture; detect it by comparing the step in camera time with the step in arrival time, with a tolerance measured on a real camera (network bursts delay healthy video too).
+- **Plan 2, persistence.** SQLite schema and migrations, data-folder lock, configuration store, segment index, storage marker, crash recovery of open segments, `reindex`, `reset-admin`, several cameras from configuration. Audio recording (decision 0002). The segment format chosen in decision 0001: the reserved slot, the recorder's own index, finalising in place, the rewrite when the index does not fit, the `unfinalised` state, and recovery by file layout, with a test that a repaired file has the same index as one closed normally and a test of what each interrupted write leaves behind. Before any of it is accepted: `seekcheck` made to check the picture actually presented and how long a seek takes, and `rtsptest` made able to play B-frames so that they are tested through ingest. Spec section 6 was amended for the chosen format on 2026-11-30 (section 6.8). Also for this plan: when the last group cannot be written as the recorder stops, `record.Run` logs the failure and still returns as for a clean stop, because the helper that writes a group drops the error of the close that follows (`internal/record/record.go`, `write`); the writer loop is rebuilt for finalising in this plan and must return that error. A jump of the camera's clock inside a keyframe group that is shorter than a minute is written as one long picture; detect it by comparing the step in camera time with the step in arrival time, with a tolerance measured on a real camera (network bursts delay healthy video too). Tests the audit of plan 1 found missing and that need `rtsptest` extended first: a stream that offers no H.264 or H.265 video (`ingest.ErrNoVideo`); a decode-time error in mid-stream, the count of discarded pictures and the wait for the next keyframe (`ingest.go`, `OnDrop`); a keyframe that arrives before the parameter sets are complete; a session over UDP (`--udp` today only leaves the transport to the library's choice, and nothing runs it); and, in `record.Run`, a write that fails while recording (the file must be closed and the failure logged). Breaking the code in each of these ways leaves all tests passing today.
 - **Plan 3, motion, fallback and retention.** `framesource` with the FFmpeg child, motion maths and zones, motion-mode recording with pre-trigger, fallback recording, the six-step retention task. Measures motion CPU cost and lag.
 - **Plan 4, live view, API and web UI.** WebRTC live view, administrator account and sessions, the `/api/v1` routes, the embedded pages.
 - **Plan 5, faults and coverage.** The remaining fault tests of spec section 9, browser tests, and the complete rule-to-test table of spec section 10.

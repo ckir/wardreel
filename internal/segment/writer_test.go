@@ -699,3 +699,45 @@ func TestUnusableParametersLeaveNoFile(t *testing.T) {
 		t.Fatalf("infos = %+v, want the leftover file reported as damaged", *infos)
 	}
 }
+
+// The limit on the distance to the next keyframe is MaxStep exactly: one tick
+// less is still believed, the limit itself is not.
+func TestNextKeyframeIsBelievedUpToMaxStep(t *testing.T) {
+	const last = 9 * media.ClockRate / 10 // decode time of the last picture of gop(0, 10)
+	w, infos := newWriter(t, time.Hour)
+	if err := w.WriteGOP(testParams(t), gop(0, 10), last+maxStep-1, true); err != nil {
+		t.Fatal(err)
+	}
+	closeWriter(t, w)
+	if d, want := (*infos)[0].Duration, ticks(last+maxStep-1); d != want {
+		t.Fatalf("one tick under the limit: duration = %s, want %s", d, want)
+	}
+
+	w, infos = newWriter(t, time.Hour)
+	if err := w.WriteGOP(testParams(t), gop(0, 10), last+maxStep, true); err != nil {
+		t.Fatal(err)
+	}
+	closeWriter(t, w)
+	if d := (*infos)[0].Duration; d != time.Second {
+		t.Fatalf("at the limit: duration = %s, want 1s (the estimate)", d)
+	}
+}
+
+// Fragments are numbered in the order they were written.
+func TestFragmentsAreNumberedInOrder(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	p := testParams(t)
+	for i := int64(0); i < 3; i++ {
+		put(t, w, p, gop(i*media.ClockRate, 10))
+	}
+	closeWriter(t, w)
+	ps := parts(t, (*infos)[0].Path)
+	if len(ps) != 3 {
+		t.Fatalf("fragments = %d, want 3", len(ps))
+	}
+	for i := 1; i < len(ps); i++ {
+		if ps[i].SequenceNumber != ps[i-1].SequenceNumber+1 {
+			t.Fatalf("fragment %d is numbered %d after %d", i, ps[i].SequenceNumber, ps[i-1].SequenceNumber)
+		}
+	}
+}

@@ -9,7 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ckir/wardreel/internal/media"
+	"github.com/ckir/wardreel/internal/rtsptest"
 	"github.com/ckir/wardreel/internal/segment"
+	"github.com/ckir/wardreel/internal/testclip"
 )
 
 func TestUsageErrors(t *testing.T) {
@@ -87,5 +90,25 @@ func TestReportSaysWhatHappenedToASegment(t *testing.T) {
 		if !strings.Contains(bad, want) {
 			t.Errorf("damaged segment: %q not in %s", want, bad)
 		}
+	}
+}
+
+// The command tells the operator about every file it closes.
+func TestRecordingLogsItsClosedSegments(t *testing.T) {
+	clip := testclip.Make(t, media.H264)
+	srv, err := rtsptest.Start(clip, media.H264, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var stderr bytes.Buffer
+	code := run(ctx, []string{"record", "--url", srv.URL(), "--out", t.TempDir(), "--camera", "yard"}, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code %d; stderr: %s", code, stderr.String())
+	}
+	if got := stderr.String(); !strings.Contains(got, "segment closed") || !strings.Contains(got, "camera=yard") || !strings.Contains(got, ".mp4") {
+		t.Fatalf("no closed segment in the log: %s", got)
 	}
 }

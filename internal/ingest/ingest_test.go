@@ -375,3 +375,45 @@ func TestMergeParamsCopiesTheBytes(t *testing.T) {
 		t.Fatal("the stored SPS shares memory with the packet buffer")
 	}
 }
+
+// Only coded slices are pictures: a unit holding just supplemental data or a
+// delimiter is not one.
+func TestHasPictureIgnoresUnitsWithoutSlices(t *testing.T) {
+	if hasPicture([][]byte{{0x06, 1}}, media.H264) {
+		t.Fatal("supplemental data alone reported as a picture")
+	}
+	if hasPicture([][]byte{{0x09, 0xf0}}, media.H264) {
+		t.Fatal("a delimiter alone reported as a picture")
+	}
+}
+
+// A camera may send an empty unit; it is skipped, not read.
+func TestEmptyNALUsAreSkipped(t *testing.T) {
+	if !hasPicture([][]byte{{}, {0x65, 2}}, media.H264) {
+		t.Fatal("a picture after an empty unit was not found")
+	}
+	if hasPicture([][]byte{{}}, media.H264) {
+		t.Fatal("an empty unit reported as a picture")
+	}
+	p, changed := mergeParams(media.Params{Codec: media.H264}, [][]byte{{}, {0x67, 1}})
+	if !changed || !bytes.Equal(p.SPS, []byte{0x67, 1}) {
+		t.Fatalf("params = %+v, changed = %v", p, changed)
+	}
+	sets := media.Params{Codec: media.H264, SPS: []byte{0x67, 1}, PPS: []byte{0x68, 2}}
+	if got := withParams(sets, [][]byte{{}, {0x65, 3}}); len(got) != 4 {
+		t.Fatalf("got %x", got)
+	}
+}
+
+// An H.265 picture needs all three parameter sets in front of it.
+func TestWithParamsAddsAllThreeForH265(t *testing.T) {
+	p := media.Params{Codec: media.H265, VPS: []byte{32 << 1, 0}, SPS: []byte{33 << 1, 0}, PPS: []byte{34 << 1, 0}}
+	idr := []byte{19 << 1, 0}
+	got := withParams(p, [][]byte{idr})
+	if len(got) != 4 || !bytes.Equal(got[0], p.VPS) || !bytes.Equal(got[1], p.SPS) || !bytes.Equal(got[2], p.PPS) || !bytes.Equal(got[3], idr) {
+		t.Fatalf("got %x", got)
+	}
+	if got = withParams(p, [][]byte{{33 << 1, 9}, idr}); len(got) != 2 {
+		t.Fatalf("parameter sets added although the unit has its own: %x", got)
+	}
+}

@@ -180,3 +180,19 @@ func TestCancelClosesChannel(t *testing.T) {
 		t.Fatal("channel still open after cancel")
 	}
 }
+
+// Over the byte cap, old groups go until one closed group is left; that one
+// stays even when it and the open group together exceed the cap.
+func TestByteCapKeepsExactlyOneClosedGroup(t *testing.T) {
+	b := New(time.Hour, 100)
+	pushGroups(b, 0, 10, 20) // 40 bytes per group; the tenth is still open
+	if s := b.Stats(); s.Groups != 1 || s.Bytes != 80 {
+		t.Fatalf("after many small groups: %d closed groups, %d bytes; want 1 and 80", s.Groups, s.Bytes)
+	}
+
+	b = New(time.Hour, 100)
+	pushGroups(b, 0, 2, 30) // 60 bytes per group: one closed and one open exceed the cap
+	if s := b.Stats(); s.Groups != 1 || s.Bytes != 120 {
+		t.Fatalf("one closed group and the open one: %d closed groups, %d bytes; want 1 and 120", s.Groups, s.Bytes)
+	}
+}

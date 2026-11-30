@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -241,5 +242,60 @@ func TestLogSaysWhenNoVideoWasReceived(t *testing.T) {
 	}
 	if got := out.String(); !strings.Contains(got, "no video received") || strings.Contains(got, "stream ended") || strings.Contains(got, "receiving video") {
 		t.Fatalf("log = %s", got)
+	}
+}
+
+// lockedBuffer is a log destination that can be read while Run is writing.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// A camera that stays unreachable is tried less and less often.
+func TestRunWaitsLongerAfterEachFailure(t *testing.T) {
+	var out lockedBuffer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Options{URL: "rtsp://127.0.0.1:1/none", Dir: t.TempDir(), Camera: "cam1",
+			Log: slog.New(slog.NewTextHandler(&out, nil)), RetryMin: 50 * time.Millisecond, RetryMax: 150 * time.Millisecond})
+	}()
+	retry := regexp.MustCompile(`retry_in=(\S+)`)
+	var waits []string
+	waitFor(t, 30*time.Second, "four failed attempts", func() bool {
+		waits = waits[:0]
+		for _, m := range retry.FindAllStringSubmatch(out.String(), -1) {
+			waits = append(waits, m[1])
+		}
+		return len(waits) >= 4
+	})
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(waits[:4], " "), "50ms 100ms 150ms 150ms"; got != want {
+		t.Fatalf("waits = %s, want %s", got, want)
+	}
+}
+
+func TestAcceptsEveryAllowedCameraName(t *testing.T) {
+	for _, name := range []string{strings.Repeat("a", 64), "front-door_2", "console", "com10", "A"} {
+		o := Options{URL: "rtsp://h/s", Dir: "x", Camera: name}
+		if err := o.defaults(); err != nil {
+			t.Errorf("%q refused: %v", name, err)
+		}
 	}
 }
