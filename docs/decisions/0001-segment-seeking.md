@@ -1,7 +1,7 @@
 # Decision 0001: browser seeking in segment files
 
 Date: 2026-11-29
-Status: Open - owner decision needed
+Status: Accepted 2026-11-30 - finalise in place (see "Chosen")
 
 ## Question
 
@@ -314,6 +314,109 @@ What the measurements say about the options:
 - **Playing segments through Media Source Extensions**, the other option spec
   section 6.7 names, was not measured here.
 
-This is a design decision for the owner and is not made here. Plan 2 must not
-be written until it is settled, because the answer may change the segment
-file format.
+### Chosen (2026-11-30)
+
+The owner chose finalising in place, with the slot reserved in front of the
+first index. The wording below was agreed with a second reviewer over two
+rounds. Spec section 6 has not been amended yet; until it is, this section is
+the reference, and plan 2 is written only after that amendment is approved.
+
+Let `F` be the size of `ftyp`, `S` the size of the slot box and `M` the size
+of the final `moov`.
+
+1. **While a segment is open** the file is
+   `ftyp | free (S, the slot) | free (16 bytes) | moov with mvex | (moof mdat)*`,
+   one fragment per keyframe group. The slot's payload is written as real zero
+   bytes when the file is created. `S` is the larger of 64 KiB and 2 KiB for
+   each second of the longest segment allowed, rounded up to 4 KiB, plus 0 to
+   12 bytes so that `F + S` is a multiple of 16. This is a starting value that
+   has not been measured against real cameras, and it can be changed in
+   configuration.
+2. **The final index** is built when the segment closes, from the recorder's
+   own record of what it wrote. One chunk per track per fragment. `stco`, or
+   `co64` if any offset is above 0xFFFFFFFF. `stss` from the recorder's own
+   keyframe flags, never empty for a video track. `ctts` version 0 with
+   offsets that are not negative (shifted if any were), and an `elst` whenever
+   the first picture displayed is not at media time 0.
+3. **Finalising is three writes, each followed by a sync.** It requires
+   `M == S` or `M <= S - 8`.
+   (a) At `F + 8`: `moov[8:M]`, then, if `M < S`, the 8-byte header
+   `[S - M, 'free']`. The slot's own header is untouched, so the file is still
+   the open layout.
+   (b) At `F + S`: `[1, 'mdat', uint64(EOF - (F + S))]` over the 16-byte box.
+   (c) At 0, as one write of `F + 8` bytes: an `ftyp` of the same length that
+   lists only ordinary MP4 brands, then `[M, 'moov']`.
+4. **A file finalised in place** is
+   `ftyp | moov (M) | free (S - M, absent when M == S) | mdat (64-bit size)`.
+   Its `mdat` holds, byte for byte as written, the first `moov` and every
+   `moof` and `mdat`. Every segment whose database state is `closed` is an
+   ordinary MP4, with a `moov` that has no `mvex` near the start and no `moof`
+   at the top level: either this layout or the rewrite of point 5.
+5. **When the index does not fit**, the segment is rewritten as an ordinary
+   MP4 through `pmp4`: a temporary file in the same folder, written and
+   synced; the original closed before the rename; the folder synced where the
+   system allows it; the temporary file deleted on any error. **When
+   finalising or rewriting cannot complete** (no space, I/O error) the file is
+   kept as it is, in the open layout or as it stands after write (b), and
+   recorded as `unfinalised`, a state of its own and not `damaged`. It is not
+   served while it is being finalised or renamed. Finalising is tried again at
+   start-up, on `reindex`, and after retention has freed space. A file that
+   proves to be corrupt, or that keeps failing for a reason other than space,
+   becomes `damaged`.
+6. **Recovery and `reindex`** first delete temporary files left by point 5,
+   then classify each file:
+   - an `ftyp` with ordinary brands, a `moov` with no `mvex`, no unused box
+     inside it, a keyframe table that is not empty and offsets that fall
+     inside the `mdat`, an optional `free`, and an `mdat` reaching the end of
+     the file: finished, `closed`;
+   - nothing, or a cut-off beginning of the open layout with no complete first
+     `moov` and no `mdat`: left by a crash while the file was being created,
+     and deleted;
+   - `ftyp, free, free (16), moov with mvex, ...`: the open layout. Anything
+     after the last complete fragment is cut off. With no complete fragment
+     the file is deleted. Otherwise the index is rebuilt and the file
+     finalised;
+   - `ftyp, free, mdat (size field 1) reaching the end of the file`:
+     finalising was interrupted between (b) and (c). The first `moov` is at
+     `F + S + 16`. It must have an `mvex`, and complete fragments must follow
+     it up to exactly the end of the file; then the index is rebuilt and the
+     file finalised. The same applies when write (b) or (c) was itself torn
+     and those contents can still be found: at `F + S + 16`, or, if the slot's
+     header is unreadable, after the 16 bytes `[1, 'mdat', EOF - offset]`
+     found by looking at offsets that are multiples of 16. If the contents are
+     not as expected the file is `damaged` and is not modified;
+   - anything else: `damaged`. Kept, never deleted by recovery.
+
+   Rebuilding an index reads the keyframe flags from the fragments with the
+   recorder's own reader, checks them against the pictures themselves, and
+   never relies on `mediacommon`'s fragment reader alone (see "A fault the
+   tool did not catch"). Bytes found in the slot are never trusted.
+7. **Not claimed.** Everything under "Not tested", and also: the recorder
+   itself doing any of this (every file measured was assembled afterwards by a
+   throwaway program); what is left after a crash at each write; shifting of
+   negative display offsets (the B-frame file had offsets of 1024 to 4096, all
+   positive, so that path never ran; wardreel's own ingest derives decode
+   times that are never later than display times); the rewrite of point 5 with
+   B-frames; the open layout with B-frames in a browser; whether the picture
+   shown after a seek is the right one (see above); Firefox range seeking
+   beyond the first two seeks (in these runs its third and fourth seeks
+   transferred nothing new); whether a small write is all-or-nothing, and what
+   a full disc does to an overwrite, on network or copy-on-write file systems.
+
+Three things were measured on 2026-11-30 while this was agreed:
+
+- `pmp4` writes `ftyp, moov, mdat` with no unused box, so the first rule of
+  point 6 must not require one.
+- On Windows with Go 1.27.4, renaming onto a file that a reader holds open
+  fails with "Access is denied", and succeeds once the reader has closed it.
+  Point 5's "not served while it is being renamed" is therefore needed there,
+  not only prudent.
+- The throwaway program's list of brands for write (c) includes `iso5` and
+  `iso6`, which belong to fragmented files. They were never written, because
+  the `ftyp` here has room for four brands and those are sixth and seventh in
+  the list. The recorder must list ordinary brands only.
+
+Proposed and not adopted, kept for plan 2 to consider: a slot size that
+follows each camera's largest index so far; running retention before a
+rewrite when space is short; keeping the final index beside the file and
+splicing it in when serving, for a disc too full to rewrite.
