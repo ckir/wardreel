@@ -62,6 +62,8 @@ Accepted limitations:
 - H.265 live view and playback work only in browsers that play H.265 natively. H.265 cameras record correctly
   regardless.
 - The release is for a trusted local network: plain HTTP only.
+- An H.264 camera that never sends an IDR picture (one that refreshes its picture gradually instead) is
+  not recorded: for H.264 only an IDR picture counts as a keyframe (section 6.8).
 - Motion detection requires FFmpeg to be installed by the user. Recording and live view do not.
 
 ## 5. Architecture
@@ -177,7 +179,8 @@ caught within one segment.
 
 With the marker present, the index is reconciled with the disc: a row whose file is missing is removed, and a
 file with no row is classified as section 6.8 describes and added. This runs at start-up and again whenever missing storage returns, together with
-the repair of open and unfinalised segments.
+the repair of open and unfinalised segments; the rows of missing files are removed when the list of files to
+classify is made (section 6.8), before recording to that storage starts or resumes.
 
 The files on disc are the source of truth for recordings. `wardreel reindex` rebuilds the `segments` table from
 them. If the database is unusable, `wardreel reindex --new-database --storage <folder>` sets it aside and
@@ -204,9 +207,11 @@ Each run applies its rules in this order, oldest first within each:
 1. Per camera, fallback segments beyond the fallback cap (section 6.6).
 2. Per camera, segments older than the maximum age.
 3. Per camera, segments beyond the maximum total size.
-4. If free space is at the floor: closed fallback segments across all cameras.
-5. If free space is still at the floor: every camera currently writing fallback footage is paused
-   (section 6.6) and its open fallback segment is closed. Step 4 is then applied again, so those
+4. If free space is at the floor: fallback segments across all cameras that are closed or have stopped being
+   written (including those waiting to be finalised, as the note below says).
+5. If free space is still at the floor: every camera in continuous fallback (section 6.6) is paused, whether
+   or not it is writing a segment at that moment (it may be between segments, reconnecting, or waiting for
+   its first keyframe), and its open fallback segment, if any, is closed. Step 4 is then applied again, so those
    just-closed fallback segments are deleted too. This happens before any normal segment is considered, so
    no fallback footage outlives a normal segment deleted at the floor, and fallback writing can never be
    what consumes space freed in step 6.
@@ -236,10 +241,11 @@ The API returns segments and events for a camera and time range and serves segme
 requests. Files are addressed by segment identifier, never by path. The browser plays the files directly, one
 after another; a brief pause between consecutive files is accepted in this release. The segment currently
 being written is not offered for playback until it closes. Unfinalised and damaged segments (section 6.8) are listed with their state. A damaged segment is not served
-(status 409). An unfinalised segment is served if no try at finalising it is running (otherwise status 503
-with `Retry-After`) and the beginning of its file, read at that moment, is still the open layout (otherwise
-status 409); it may then not seek in every browser. Every response for a segment file carries a validator
-that changes when the file is finalised or rewritten (not the modification time alone, which may not move
+(status 409). An unfinalised segment is served if no try at finalising it is running, it is not on a recovery list, and
+it is not marked as not yet classified (section 6.8) (otherwise status 503
+with `Retry-After`) and the beginning of its file, read at that moment, is still the open layout up to and including
+the 16-byte `free` box (otherwise status 409); it may then not seek in every browser. Every response for a segment file carries a validator
+that changes whenever the file changes (finalised, rewritten or cut) (not the modification time alone, which may not move
 within one second), and `If-Range` is honoured, so that a browser part-way
 through a file that changes underneath it starts again and does not mix the two.
 
@@ -316,7 +322,8 @@ what it wrote, never by reading the file back.
    untouched, so the file is still in the open layout.
 2. At `F + S`: `[1, 'mdat', uint64(EOF - (F + S))]` over the 16-byte box.
 3. At 0, as one write of `F + 8` bytes: an `ftyp` of the same length, then `[M, 'moov']`. The `ftyp` has
-   major brand `isom` and compatible brands taken in order from `isom`, `iso2`, `mp41`, `mp42`, repeated
+   major brand `isom`, minor version 1 (as the open file's `ftyp` has, so that only the brands change), and
+   compatible brands taken in order from `isom`, `iso2`, `mp41`, `mp42`, repeated
    from the start of that list if there is room for more than four.
 
 The result is `ftyp | moov (M) | free (S - M, absent when M == S) | mdat (64-bit size)`. Its `mdat` holds,
@@ -362,7 +369,8 @@ box: a `moov` with no `mvex` near the start and no `moof` at the top level.
 - A normal shutdown finalises the segments it closes and those already waiting, for up to 10 seconds. What
   is not finished by then is left as it is and is recovered at the next start-up.
 - A segment that had a write error (section 9) is not finalised. Its file is closed as it stands and its
-  state is `damaged`, which it keeps while wardreel runs. `reindex` classifies its file like any other, so a
+  state is `damaged`, which it keeps while wardreel runs; its row keeps the duration and size the recorder
+  had written when it closed the file. `reindex` classifies its file like any other, so a
   file whose fragments are intact may come back as `closed`.
 
 **When finalising or rewriting cannot complete** (no space, I/O error), the file is kept as it is and the
@@ -377,11 +385,24 @@ logged with its reason.
 whose path has exactly the form section 6.2 gives. `reindex` classifies every such file. Start-up, and the
 return of missing storage, classify only files whose row is `open` or `unfinalised` and files with no row.
 The list of those files is made before recording to that storage starts or resumes, so it can never
-contain a file of the present run; the files on it are then handled after recording has started, through
+contain a file of the present run. Every file on it has its size read from the file and recorded then; one that has no row is also given
+one then (state `open`, with that size, its fallback flag and start time taken from its name and its duration unknown), so that
+retention sees it. Until it has been classified, a file on the list counts, for serving and for retention
+alike, as a segment waiting to be finalised (sections 6.4 and 6.5); and a file that
+is gone by the time its turn comes has its row removed and nothing more. The files on the list are then handled after recording has started, through
 the same one-at-a-time queue, without delaying ingest, live view or retention. Temporary files of that form with `.tmp` added, left by an interrupted rewrite, are
-deleted first, when no rewrite is running. Whenever a file is deleted, its row is deleted with it. A file
+deleted first, when no rewrite is running. Whenever a file is deleted, its row is deleted with it. When the index cannot be built from a file's
+contents (a check of the index rules fails, not a lack of space or an I/O error), the file is `damaged` and is
+not modified. A row that recovery makes or changes takes its duration from the rebuilt index and its size
+from the file after any cut; a file found `closed` takes its duration from its own index; a `damaged`
+file's duration, and that of a file recovery could not read, is recorded as unknown; any row whose duration
+is unknown is found by its start time alone when segments are listed for a time range (section 6.5). A file
 that should be finalised and cannot be, for lack of space or an I/O error, is recorded as `unfinalised` and
-the work goes on with the next file. In the rules below "finalised" means in place, or by the rewrite when
+the work goes on with the next file. A file whose classification is stopped by a read error, at whatever point
+the reading had reached (its first bytes, a fragment, or a picture read while the index is rebuilt), is left
+as it is and recorded as `unfinalised` too, marked as not yet classified: it leaves the list, is not served
+until a later try has classified it, and is otherwise treated as any unfinalised segment. A segment of the
+present run that became `unfinalised` without being read back is not so marked. In the rules below "finalised" means in place, or by the rewrite when
 the rebuilt index does not fit the slot.
 
 Each file is classified by what it contains. The first rule that fits applies.
@@ -391,34 +412,70 @@ Each file is classified by what it contains. The first rule that fits applies.
    one video track holding at least one picture, in which every video track has a keyframe table
    that is not empty, and every chunk of every track lies wholly inside the payload of the `mdat`; then an optional `free`; then an `mdat` whose stated size ends it
    exactly at the end of the file (a size field of 0, meaning "to the end", is not accepted).
-2. Left by a crash during creation: an empty file, or one that ends before the first `moov` is complete,
-   whose bytes up to there are the beginning of the open layout with every slot byte present being zero,
-   and that is no longer than `F + S + 16` plus 64 KiB. Deleted. A longer file, or one with other bytes in
-   the slot, has a damaged size field and not a missing end; it falls to the rules below.
-3. The open layout, complete up to and including the first `moov`. What follows must be complete fragments
-   and then nothing, or one fragment cut short by the end of the file, which is removed. A fragment is
-   complete when the size of its `mdat` is the one its `moof` calls for (the sum of its sample sizes). What
-   follows the first `moov` or the last complete fragment counts as a fragment cut short only if it is one
-   of these: fewer than 8
-   bytes; a `moof` whose stated end is beyond the end of the file, with less than 1 MiB of it present; a
-   complete `moof` followed by fewer than 8 bytes; or a complete `moof` followed by an `mdat` that has the
-   size the `moof` calls for and whose stated end is beyond the end of the file. If no complete
-   fragment remains, the file is deleted. Otherwise the index is rebuilt and the file finalised. If anything
-   else follows the first `moov` or a complete fragment (a box of another type, or a box that ends before
-   the end of the file and is not a fragment), the file is `damaged` and is not modified: that is damage
-   inside the file, not a crash while writing.
+2. Left by a crash during creation: an empty file, or one that is, from its first byte to its last, the
+   beginning of the head the recorder writes in one piece when it creates a file: the open `ftyp`, a slot
+   header of a size the recorder can write (any `S` that "While open" allows, not only the one now
+   configured), zero bytes, the 16-byte `free` box, and the beginning of a first
+   `moov` that follows the grammar below as far as its bytes go and whose stated end lies beyond the end of
+   the file. Deleted. A file with any other byte in that head, or in which the first `moov` or one of its
+   boxes ends where the grammar allows nothing to end, has a damaged size field and not a missing end; it
+   falls to the rules below. (This replaces a length limit of 64 KiB after the slot, which would have
+   deleted a short low-bit-rate recording whose first `moov` size field was changed.)
+3. The open layout, complete up to and including a first `moov` that follows the grammar below. What
+   follows must be complete fragments and then one of: nothing; one fragment cut short by the end of the
+   file, which is removed; or bytes that are all zero, which are removed (after a power cut a file can be
+   longer than what reached the disc, the rest reading as zeros). Fragments are walked first and zeros
+   are looked for only where a fragment would begin: the last bytes of an `mdat` may be zero. A fragment is complete when its `moof`
+   follows the grammar below and is followed by an `mdat` with an 8-byte header and the size the `moof`
+   calls for (the sum of its sample sizes). What follows the first `moov` or the last complete fragment
+   counts as a fragment cut short only if it is the beginning of a fragment the recorder writes in one
+   piece: fewer than 8 bytes that begin a `moof` header of a size within the grammar's limit; a `moof` whose
+   stated end is beyond the end of the file and whose bytes follow the grammar as far as they go, including
+   the check of the data offset in the first `traf` once those bytes are present; a complete `moof` followed by
+   fewer than 8 bytes that begin the `mdat` header it calls for; or a complete `moof` followed by an `mdat`
+   that has the size the `moof` calls for and whose stated end is beyond the end of the file. If no complete
+   fragment remains, the file is deleted. Otherwise the index is rebuilt and the file finalised; the index
+   is built before anything is cut, so a file whose index cannot be built is not modified. If anything else
+   follows the first `moov` or a complete fragment, the file is `damaged` and is not modified: that is damage
+   inside the file, not a crash while writing. (This replaces a limit of 1 MiB on a cut-short `moof`, which
+   would have cut, or deleted, a short recording whose `moof` size field was changed.)
 4. Finalising was interrupted. The file begins with an `ftyp` of the size the recorder writes, in which
    every byte is the one that either the open file's `ftyp` or the finished file's `ftyp` has in that
    place (an interrupted third write can leave a mixture of the two, and nothing else); it fits none of
    the rules above; and the first `moov` can still be found. It is looked for first at `F + X + 16`, if the box at `F` is a
-   `free` of size `X`; if it is not there, directly after the 16 bytes `[1, 'mdat', EOF - offset]`, looked
+   `free` of size `X`; it is accepted there only if the 8 bytes at `F + 8` are the start of the final index,
+   the size and type of the first `moov`'s `mvhd` (the first write, which puts them there, is synced before the
+   second starts), and each of the 16 bytes at
+   `F + X` is the byte that either the open layout or the second write puts there; if it is not there, directly after the 16 bytes `[1, 'mdat', EOF - offset]`, looked
    for at every offset that is a multiple of 16 from 64 KiB to 16 MiB + 4 KiB. The place found must be
    at least 64 KiB beyond `F`. That `moov` must have an `mvex`, and complete fragments must follow
    it to exactly the end of the file. Then the index is rebuilt and the file finalised again, all
-   three writes being repeated, when the index fits, with `S` taken from where the `moov` was found. If the contents are not as expected, the file is `damaged` and
-   is not modified.
+   three writes being repeated, when the index fits, with `S` taken from where the `moov` was found. A file finalised in place whose index area alone was damaged
+   (for instance one size field in the final index or the box after it) also fits this rule, and finalising
+   it again restores exactly the finished file. (A rewritten file damaged in the same way fits this rule too
+   when its index ends at a multiple of 16 within the range looked through, and is restored the same way;
+   otherwise it is `damaged` under rule 5, kept and not modified.) If the contents are not as expected, the file is `damaged`
+   and is not modified.
 5. Anything else: `damaged`. Kept, never deleted by recovery. This includes a plain fragmented file with no
    slot, as the `record` command wrote before this format existed.
+
+**The boxes recovery reads.** In the first `moov` and in each fragment's `moof` and `mdat`, rules 2 to 4
+accept only boxes as the recorder writes them, with 8-byte headers (a 64-bit size, or a size of 0, is not
+accepted there). A first `moov` holds, in this order, an `mvhd`, one or more `trak`, and an `mvex`, which
+ends it; it is at most 256 KiB. A `trak` holds a `tkhd` and an `mdia`; the `mdia` holds an `mdhd`, an `hdlr`
+and a `minf`; the `minf` holds a `vmhd` or `smhd`, a `dinf` and an `stbl`, whose `stsd` holds one sample
+description and whose other tables hold no entries; the `mvex` holds one `trex` for each track. A `moof`
+holds, in this order, an `mfhd` and one or more `traf`, each holding, in this order, a `tfhd`
+whose only flag is "data relative to the moof", a `tfdt` of version 1 and a `trun` of version 1 that
+carries a data offset and every sample's duration and size, and may carry sample flags and display
+offsets; a `moof` is at most 16 MiB. The data offset of the `trun` in the first `traf` is always the size of
+the `moof` plus 8: it places that track's first sample just after the `mdat` header. Because that offset lies near the start
+of every `moof`, it shows a changed `moof` size field even in a small file. Where the bytes of a box end before the box does, a
+box inside it whose own header is cut short is accepted only if the bytes present are the beginning of a
+header the grammar allows at that place: a size of at least 8 that fits in the room left in the box around it, then
+(as far as the bytes go) a type the grammar allows there. A file that departs from this grammar where it
+is checked is `damaged`. Every file recovery deletes, and every file it cuts, is logged with the rule
+that applied and, for a cut, how many bytes were removed.
 
 Rebuilding an index reads the keyframe flags from the fragments with the recorder's own reader and checks
 them against the pictures themselves: an H.264 picture is a keyframe if it is an IDR picture, an H.265
@@ -645,11 +702,14 @@ lives; the table is what proves coverage.
   a keyframe flag that disagrees with its picture; a rewritten file, also one in which every picture is a keyframe, classified
   afterwards as closed; a fallback segment waiting to be finalised when the floor is reached; a
   file finalised or rewritten between two range requests of one playback; storage that disappears while
-  segments wait to be finalised; a file with one size field changed in each of the first boxes and in a
+  segments wait to be finalised; a file with one size field changed in each of the first boxes (the 16-byte box included, and the first
+  `moov`'s changed to reach exactly the end of the file), in a file short enough that a length limit would not
+  have protected it, and in a
   fragment, which must end up neither deleted nor cut; an index built from pictures with negative display
   offsets, from an audio track that starts late and has a gap, and from offsets above 4 GiB (given to the
-  index builder directly, with no file of that size); and B-frames carried from the camera through to the
-  finished file. Seeking in a finished file of the default length is tested in Chrome and Firefox, on a
+  index builder directly, with no file of that size); a file ending in zero bytes after its last complete
+  fragment, and one with zero bytes in place of a fragment that another fragment follows; and B-frames carried from the camera through to
+  the finished file. Seeking in a finished file of the default length is tested in Chrome and Firefox, on a
   file too large for the browser to hold whole, checking which picture is shown after each seek and how
   long the seek took.
 - **Fallback:** each rule of section 6.6, using a stand-in for FFmpeg availability: both settings, the cap,
@@ -696,6 +756,10 @@ lives; the table is what proves coverage.
   unused box but has not itself been built.
   The full list is in decision 0001.
 - Live view on a server with several network interfaces, and H.265 live view per browser.
+- What a power cut leaves in a segment file depends on the file system, its settings and, for a network
+  share, the server. Recovery handles a file cut short and a file lengthened with zero bytes; other patterns
+  (for example zeros in place of a fragment that is followed by intact ones) leave the file `damaged`,
+  kept and not served. Not measured on any file system.
 - Name clearance beyond GitHub and web search (section 11).
 
 ## 13. Review record
@@ -759,7 +823,32 @@ Not adopted from that panel:
 - REJECTED: "the free-space check before a rewrite does not stop the rewrite running out of space". It is
   not meant to. A rewrite that runs out of space deletes its temporary file and is tried again later.
 
+Recovery rules amendment (2026-11-30 to 2026-12-01). A prototype of section 6.8 showed that the recovery
+rules as first written could delete or cut a short recording whose size fields were damaged, and agy's
+consult (`.clavity/scratch/recovery-rules/analysis.md`, verified by measurement in the prototype) found that
+a first `moov` whose size was changed to reach the end of the file made the whole recording look empty and
+deleted it, that a changed size of the 16-byte box made recovery modify the file, and that a tail of zeros
+after a power cut made an intact recording `damaged`. Rules 2 to 4 were rewritten from length limits to
+checks of content against the grammar of "The boxes recovery reads", and sections 4, 6.3, 6.4, 6.5, 10 and 12
+were changed to match. The amendment was reviewed in a panel of its own: a solo pass (6 findings), then
+eight agy rounds (5, 2, 5, 2, 4, 2, 2 findings, then clean), all folded except as listed below. Several
+later findings concerned a rule changed in one section and not in another that reads the same state; round 6
+and round 7 checked every sentence that reads or writes a segment's state, its row's size and duration, the
+recovery list and the fallback flag. Round 8, on the last edit only, was clean. While this was reviewed,
+step 5 of section 6.4 was corrected: it now pauses every camera in continuous fallback, not only those
+writing a segment at that instant, which is what its own last sentence already required.
+
+Not adopted from that panel:
+
+- REJECTED: "a finished file with one changed size field in its index area is modified instead of kept
+  `damaged`". Measured in the prototype: rule 4 finalises it again, and the result is byte for byte the
+  finished file as it was before the damage; nothing is deleted or cut. A sentence in rule 4 now says so.
+
 ### Decided by the owner
+
+- The recovery rules of section 6.8 decide by content, not by length limits (2026-11-30), as the driver and
+  agy recommended; the finished `ftyp` keeps minor version 1; for H.264 only an IDR picture is a keyframe, and
+  a camera that never sends one is an accepted limitation (section 4).
 
 - The segment file format of section 6.8, chosen on 2026-11-30 after the experiment section 6.7 called for
   and two rounds of negotiation between the driver and agy. On three points where they differed (finding the
