@@ -321,6 +321,15 @@ first index. The wording below was agreed with a second reviewer over two
 rounds. Spec section 6 has not been amended yet; until it is, this section is
 the reference, and plan 2 is written only after that amendment is approved.
 
+Spec section 6.8 was written from this section on 2026-11-30, reviewed, and is
+now the reference. It differs from the text below in two ways the owner
+accepted that day. The rewrite of point 5 does not use `pmp4`, which cannot
+write a file of 4 GiB or more: it produces the same layout as a file finalised
+in place. And a file never becomes `damaged` for failing to finalise, only for
+what it contains. The spec also tightens the recovery rules of point 6. The
+owner was asked again about the search for the `mdat` header when the slot's
+header is torn, and kept it.
+
 Let `F` be the size of `ftyp`, `S` the size of the slot box and `M` the size
 of the final `moov`.
 

@@ -118,11 +118,12 @@ Rules that every component obeys:
 
 ### 6.2 Recording
 
-- Format: fragmented MP4, one fragment per keyframe group, video copied without re-encoding.
+- Format: MP4, video copied without re-encoding. A segment is fragmented while it is being written, one
+  fragment per keyframe group, and becomes an ordinary MP4 when it closes (section 6.8).
 - A new segment file starts on the first keyframe after 60 seconds. Every segment file is self-contained
   (carries its own initialisation data) and playable on its own.
 - Path: `<storage>/<camera-id>/YYYY/MM/DD/HH/<YYYYMMDD>T<HHMMSS>Z-<suffix>.mp4`, where the time is the
-  segment's UTC start and `<suffix>` is a short random token. A fallback segment (section 6.6) has `-fb`
+  segment's UTC start and `<suffix>` is a random token of exactly 8 lowercase hexadecimal digits. A fallback segment (section 6.6) has `-fb`
   before `.mp4`, so the flag survives a `reindex`. The name contains no characters that are illegal on
   Windows. Files are created exclusively (creation fails if the name exists), so a clock that
   jumps backwards can never overwrite earlier footage.
@@ -156,25 +157,27 @@ recordings is configured separately and may be a network share.
 | `cameras` | Name, enabled flag, removed flag, recording mode, retention limits, motion settings |
 | `streams` | Per camera: role (main or sub), RTSP address without credentials, user name, password, transport |
 | `zones` | Per camera: name, polygon points as fractions of picture size, include or exclude |
-| `segments` | Camera, file path, start time (UTC), duration, size, state (open, closed, damaged), fallback flag |
+| `segments` | Camera, file path, start time (UTC), duration, size, state (open, closed, unfinalised, damaged), fallback flag |
 | `events` | Camera, zone name (copied, so deleting a zone keeps its history), start, end, peak score |
 
 Segment identifiers are not stable across a `reindex`; nothing stored refers to a segment by identifier.
 Events relate to recordings by camera and time only.
 
-A segment row is written when its file opens and completed when it closes. At start-up, rows still marked open
-are repaired: the file is scanned and truncated after its last complete fragment.
+A segment row is written before its file is created and completed when it closes, so a file being written
+always has a row. At start-up, rows still marked open
+or unfinalised are repaired from the contents of their files, as section 6.8 describes. That section also
+says what a row holds between the end of writing and the end of finalising.
 
 **Storage marker.** When a storage folder is first configured, wardreel writes a marker file in it holding a
 random identifier that is also stored in the database. If the marker is absent or different (an unmounted
 drive leaving an empty mount point, a wrong folder), the storage is treated as missing (section 9): nothing is
 written there and no reconciliation runs. The marker is checked at start-up, before every new segment file is
-created, and by every retention run, so a drive that disappears mid-run leaving a writable empty folder is
+created, before every try at finalising a segment (section 6.8), and by every retention run, so a drive that disappears mid-run leaving a writable empty folder is
 caught within one segment.
 
 With the marker present, the index is reconciled with the disc: a row whose file is missing is removed, and a
-file with no row is added. This runs at start-up and again whenever missing storage returns, together with
-the repair of open segments.
+file with no row is classified as section 6.8 describes and added. This runs at start-up and again whenever missing storage returns, together with
+the repair of open and unfinalised segments.
 
 The files on disc are the source of truth for recordings. `wardreel reindex` rebuilds the `segments` table from
 them. If the database is unusable, `wardreel reindex --new-database --storage <folder>` sets it aside and
@@ -213,6 +216,14 @@ Each run applies its rules in this order, oldest first within each:
    paused while the recorder is running at its floor.
 
 - The segment currently being written is never deleted.
+- In the rules above an unfinalised or damaged segment (section 6.8) is treated as a closed one. A segment
+  that is waiting to be finalised or being finalised is skipped and retried on the next run, except in
+  steps 4 and 5. There a fallback segment that is waiting is taken out of the queue and deleted; for one
+  whose try is running, a rewrite is abandoned and its temporary file deleted, a try in place is allowed
+  to end, and the segment is then deleted before the step goes on; and the fallback segment that step 5
+  closes is deleted without being finalised. No fallback footage is left behind for step 6 to pass over.
+- Space taken by the temporary file of a running rewrite (section 6.8) is counted as free by the checks
+  above: it comes back when the rewrite ends, whichever way it ends.
 - A file that cannot be deleted because it is in use is skipped and retried on the next run. On Windows,
   segment files are opened for reading with delete sharing so playback does not block retention. Space held
   by a deleted file that is still being played is counted as freed only once it is actually released.
@@ -224,7 +235,13 @@ Each run applies its rules in this order, oldest first within each:
 The API returns segments and events for a camera and time range and serves segment files with HTTP range
 requests. Files are addressed by segment identifier, never by path. The browser plays the files directly, one
 after another; a brief pause between consecutive files is accepted in this release. The segment currently
-being written is not offered for playback until it closes.
+being written is not offered for playback until it closes. Unfinalised and damaged segments (section 6.8) are listed with their state. A damaged segment is not served
+(status 409). An unfinalised segment is served if no try at finalising it is running (otherwise status 503
+with `Retry-After`) and the beginning of its file, read at that moment, is still the open layout (otherwise
+status 409); it may then not seek in every browser. Every response for a segment file carries a validator
+that changes when the file is finalised or rewritten (not the modification time alone, which may not move
+within one second), and `If-Range` is honoured, so that a browser part-way
+through a file that changes underneath it starts again and does not mix the two.
 
 ### 6.6 Fallback recording while motion detection is unavailable
 
@@ -257,10 +274,158 @@ starting values.
 
 ### 6.7 Seeking
 
-Seeking inside a segment must work in current Chrome, Firefox and Safari. Whether browsers seek correctly in
-the fragmented files as written is unverified (section 12). If they do not, closed segments are finalised
-with the index data browsers need, or the UI plays them through Media Source Extensions; the choice is made
-by experiment at the start of implementation.
+Seeking inside a segment must work in current Chrome, Firefox and Safari. Fragmented files as first written
+did not meet this: they seek in Chrome and Edge and not in Firefox (`docs/decisions/0001-segment-seeking.md`).
+A closed segment is therefore an ordinary MP4, made as section 6.8 describes. That layout has been measured
+in Chrome, Edge and Firefox. Safari has not been tested (section 12).
+
+### 6.8 Segment file format
+
+A segment is fragmented while it is being written, so that a crash loses at most the fragment in progress,
+and is turned into an ordinary MP4 when it closes, without rewriting its video. Below, `F` is the size of
+`ftyp`, `S` the size of the slot box and `M` the size of the final `moov`.
+
+**While open.** The file is `ftyp | free (S, the slot) | free (16 bytes) | moov with mvex | (moof mdat)*`,
+one fragment per keyframe group. The `ftyp` has major brand `mp42` and compatible brands `mp41`, `mp42`,
+`isom`, `hlsf`. The slot's payload is written as real zero bytes when the file is created. `S` is the larger
+of 64 KiB and 2 KiB for each second of the configured segment length (60 seconds by default, section 6.2),
+rounded up to 4 KiB, plus 0 to 12 bytes so that `F + S` is a multiple of 16. The size before those last
+bytes is a configurable default, accepted only from 64 KiB to 16 MiB, and has not been measured against real
+cameras (section 12). A segment that runs longer than the configured length, or needs a larger index for any
+other reason, is covered by the rewrite below.
+
+**The final index.** When the segment closes, the recorder builds an ordinary `moov` from its own record of
+what it wrote, never by reading the file back.
+
+- One chunk for each track in each fragment that holds samples of that track. `stco`, or `co64` if any
+  offset is above 0xFFFFFFFF.
+- `stss` from the recorder's own keyframe flags. For a video track it is always written, even when every
+  picture is a keyframe, and is never empty. The recorder sets a keyframe flag by the same test on the
+  picture itself that recovery uses below.
+- `ctts` version 0 with offsets that are not negative. If any were negative, all are shifted up by the same
+  amount. An `elst` is written whenever the earliest display time of any picture is not media time 0, and
+  starts at that time.
+- Every sample keeps the decode time it has in the fragments. A track that starts later than the segment
+  does is placed by its edit list, and a gap inside a track is carried by the duration of the sample before
+  it.
+- Creation and modification times in the `moov` are 0, so that the same segment always gives the same index.
+
+**Finalising** is three writes, each followed by a sync. It requires `M == S` or `M <= S - 8`.
+
+1. At `F + 8`: `moov[8:M]`, then, if `M < S`, the 8-byte header `[S - M, 'free']`. The slot's own header is
+   untouched, so the file is still in the open layout.
+2. At `F + S`: `[1, 'mdat', uint64(EOF - (F + S))]` over the 16-byte box.
+3. At 0, as one write of `F + 8` bytes: an `ftyp` of the same length, then `[M, 'moov']`. The `ftyp` has
+   major brand `isom` and compatible brands taken in order from `isom`, `iso2`, `mp41`, `mp42`, repeated
+   from the start of that list if there is room for more than four.
+
+The result is `ftyp | moov (M) | free (S - M, absent when M == S) | mdat (64-bit size)`. Its `mdat` holds,
+byte for byte as written, the first `moov` and every `moof` and `mdat`.
+
+Because the same segment always gives the same index, the three writes can be repeated on a file where some
+of them have already been done: each puts back the bytes that are there or completes them.
+
+**When the index does not fit the slot**, the segment is rewritten into a new file with the same layout as
+a file finalised in place and no unused box: `ftyp | moov (M) | mdat (64-bit size)`, where the `mdat` holds
+everything from the first `moov` to the end of the old file, copied byte for byte. The index is built by
+the same rules as above, with its offsets moved to suit. The rewrite does not use the `pmp4` writer of
+`mediacommon`: at v2.10.0 that writer has no 64-bit offsets or sizes, writes `ctts` version 1, and leaves
+out `stss` when every picture is a keyframe. The new file is a temporary file in the same folder, named as
+the segment with `.tmp` added, written and synced; the original is closed before the rename; the folder is
+synced where the system allows it; the temporary file is deleted on any error. A rewrite is not started
+unless free space is at least the size the new file will have. A rewrite put off for that reason, or one that
+runs out of space because cameras went on writing meanwhile, is treated as a try that failed.
+
+**Every segment whose state is `closed` is an ordinary MP4** of that one layout, with or without the unused
+box: a `moov` with no `mvex` near the start and no `moof` at the top level.
+
+**How finalising is run.**
+
+- It is done off the recording path: the next segment starts, and ingest continues, without waiting. One
+  segment is handled at a time, newly closed segments before retries. If more segments are waiting than
+  twice the number of cameras, further ones become `unfinalised` at once and are left to the retries.
+- From the moment a segment stops being written until it is finalised, its row stays `open`. Duration and
+  size are recorded when writing stops and again whenever the state or the file changes. Such a segment is
+  not offered for playback. The row becomes `closed` only after the third write has been synced, or after
+  the rename of a rewrite.
+- The first try uses the recorder's own record. Every later try, in the same run or after a restart, works
+  from the file, by the classification below.
+- Before every try the storage marker is checked (section 6.3). If the storage is missing, nothing is
+  attempted and no state changes.
+- A try at finalising a segment never overlaps with serving that segment or with deleting it, whether the
+  deletion comes from retention or from removing a camera with its recordings (section 6.3): a try does
+  not start while the file is being served or deleted, the file is not served once a try has started, and
+  the file is not deleted while a try is running, except as section 6.4 says for fallback segments. Removing a camera with its recordings does the same as
+  that exception: a waiting segment is taken out of the queue, a running rewrite is abandoned, and a try in
+  place is allowed to end, before the file is deleted.
+  Deleting a file that is being served stays as section 6.4 describes.
+- A normal shutdown finalises the segments it closes and those already waiting, for up to 10 seconds. What
+  is not finished by then is left as it is and is recovered at the next start-up.
+- A segment that had a write error (section 9) is not finalised. Its file is closed as it stands and its
+  state is `damaged`, which it keeps while wardreel runs. `reindex` classifies its file like any other, so a
+  file whose fragments are intact may come back as `closed`.
+
+**When finalising or rewriting cannot complete** (no space, I/O error), the file is kept as it is and the
+segment's state is `unfinalised`. Nothing recorded has been lost, which is what separates this state from
+`damaged`. Finalising is tried again at start-up, on `reindex`, when missing storage returns, and after each
+periodic retention run; a segment whose try has failed waits twice as many runs before each further try, up
+to one try an hour. A file is never made `damaged` for failing to finalise, only for what it contains. The
+numbers of unfinalised and damaged segments are shown in the system status, and each change of state is
+logged with its reason.
+
+**Recovery and `reindex`** act only on files inside a storage folder whose marker matches (section 6.3) and
+whose path has exactly the form section 6.2 gives. `reindex` classifies every such file. Start-up, and the
+return of missing storage, classify only files whose row is `open` or `unfinalised` and files with no row.
+The list of those files is made before recording to that storage starts or resumes, so it can never
+contain a file of the present run; the files on it are then handled after recording has started, through
+the same one-at-a-time queue, without delaying ingest, live view or retention. Temporary files of that form with `.tmp` added, left by an interrupted rewrite, are
+deleted first, when no rewrite is running. Whenever a file is deleted, its row is deleted with it. A file
+that should be finalised and cannot be, for lack of space or an I/O error, is recorded as `unfinalised` and
+the work goes on with the next file. In the rules below "finalised" means in place, or by the rewrite when
+the rebuilt index does not fit the slot.
+
+Each file is classified by what it contains. The first rule that fits applies.
+
+1. Finished, `closed`: an `ftyp` whose major brand is `isom` and whose compatible brands are all among
+   `isom`, `iso2`, `mp41`, `mp42`; then a `moov` with no `mvex` and no unused box inside it, with at least
+   one video track holding at least one picture, in which every video track has a keyframe table
+   that is not empty, and every chunk of every track lies wholly inside the payload of the `mdat`; then an optional `free`; then an `mdat` whose stated size ends it
+   exactly at the end of the file (a size field of 0, meaning "to the end", is not accepted).
+2. Left by a crash during creation: an empty file, or one that ends before the first `moov` is complete,
+   whose bytes up to there are the beginning of the open layout with every slot byte present being zero,
+   and that is no longer than `F + S + 16` plus 64 KiB. Deleted. A longer file, or one with other bytes in
+   the slot, has a damaged size field and not a missing end; it falls to the rules below.
+3. The open layout, complete up to and including the first `moov`. What follows must be complete fragments
+   and then nothing, or one fragment cut short by the end of the file, which is removed. A fragment is
+   complete when the size of its `mdat` is the one its `moof` calls for (the sum of its sample sizes). What
+   follows the first `moov` or the last complete fragment counts as a fragment cut short only if it is one
+   of these: fewer than 8
+   bytes; a `moof` whose stated end is beyond the end of the file, with less than 1 MiB of it present; a
+   complete `moof` followed by fewer than 8 bytes; or a complete `moof` followed by an `mdat` that has the
+   size the `moof` calls for and whose stated end is beyond the end of the file. If no complete
+   fragment remains, the file is deleted. Otherwise the index is rebuilt and the file finalised. If anything
+   else follows the first `moov` or a complete fragment (a box of another type, or a box that ends before
+   the end of the file and is not a fragment), the file is `damaged` and is not modified: that is damage
+   inside the file, not a crash while writing.
+4. Finalising was interrupted. The file begins with an `ftyp` of the size the recorder writes, in which
+   every byte is the one that either the open file's `ftyp` or the finished file's `ftyp` has in that
+   place (an interrupted third write can leave a mixture of the two, and nothing else); it fits none of
+   the rules above; and the first `moov` can still be found. It is looked for first at `F + X + 16`, if the box at `F` is a
+   `free` of size `X`; if it is not there, directly after the 16 bytes `[1, 'mdat', EOF - offset]`, looked
+   for at every offset that is a multiple of 16 from 64 KiB to 16 MiB + 4 KiB. The place found must be
+   at least 64 KiB beyond `F`. That `moov` must have an `mvex`, and complete fragments must follow
+   it to exactly the end of the file. Then the index is rebuilt and the file finalised again, all
+   three writes being repeated, when the index fits, with `S` taken from where the `moov` was found. If the contents are not as expected, the file is `damaged` and
+   is not modified.
+5. Anything else: `damaged`. Kept, never deleted by recovery. This includes a plain fragmented file with no
+   slot, as the `record` command wrote before this format existed.
+
+Rebuilding an index reads the keyframe flags from the fragments with the recorder's own reader and checks
+them against the pictures themselves: an H.264 picture is a keyframe if it is an IDR picture, an H.265
+picture if it is an IDR, CRA or BLA picture. Where the two disagree the picture decides, and the
+disagreement is logged with the segment and the picture's number and counted in the system status. A file
+in which no picture is a keyframe is `damaged` and is not modified. Bytes found in the slot are never
+trusted. A rebuilt index must equal, byte for byte, the one a normal close would have written.
 
 ## 7. Motion detection
 
@@ -439,12 +604,13 @@ log.
 | Camera unreachable or drops | Segment closed cleanly. Reconnect with delay growing from 1 to 60 seconds. Gap visible on the timeline. |
 | Codec or resolution change | Segment closed, new one started. |
 | Free space at the floor | Retention runs at once. If it cannot free enough, recording pauses with a status error and resumes automatically when space returns. |
-| Segment write error | Segment closed and marked damaged; a new one is attempted. |
+| Segment write error | The file is closed as it stands, without being finalised, and the segment marked damaged; a new one is attempted. |
 | Storage folder missing or unwritable (unplugged drive, lost network share) | At start-up wardreel still starts, with recording paused and a system status error. Mid-run it is treated as repeated write errors: recording pauses and retries every 10 seconds. Live view continues. |
 | FFmpeg missing, child dies or hangs | Restart with increasing delay (a hung child is killed by the watchdog first). Motion reported unavailable; motion-mode cameras follow their fallback setting within its cap (section 6.6). |
 | Slow browser or decoder | That consumer drops its own data. |
 | System clock jump | Durations use the monotonic clock. The timeline tolerates overlapping or out-of-order wall-clock times. |
-| Crash or power loss | Open segments repaired at start-up from file contents. |
+| Segment cannot be finalised (no space, I/O error) | File kept as written and marked unfinalised; recording continues. Retried at start-up, on `reindex`, when missing storage returns, and after retention runs, less often after each failure (section 6.8). |
+| Crash or power loss | Open and partly finalised segments are classified and repaired at start-up from file contents (section 6.8). A file that cannot be understood is kept and marked damaged. |
 | Database damaged | wardreel refuses to start and says why. Nothing is deleted automatically. `wardreel reindex` rebuilds segments. |
 | Normal shutdown | Segments closed and FFmpeg children stopped before exit. |
 
@@ -471,6 +637,21 @@ lives; the table is what proves coverage.
   child that stops reading input, and one that stops writing output); a slow live viewer and a slow decoder
   not delaying ingest or recording; a system clock jump; wardreel killed mid-segment and restarted; a damaged
   database; normal shutdown leaving no child process.
+- **Segment format:** each rule of section 6.8. This includes: a file cut off at each stage of creation; a
+  crash before, during and after each of the three finalising writes, and during a rewrite; an index that
+  does not fit the slot; finalising that fails for lack of space and succeeds on a later try; every
+  classification rule, with a file that must be left unmodified, including one damaged in the middle that
+  must not be cut or deleted; a repaired file having the same index, byte for byte, as one closed normally;
+  a keyframe flag that disagrees with its picture; a rewritten file, also one in which every picture is a keyframe, classified
+  afterwards as closed; a fallback segment waiting to be finalised when the floor is reached; a
+  file finalised or rewritten between two range requests of one playback; storage that disappears while
+  segments wait to be finalised; a file with one size field changed in each of the first boxes and in a
+  fragment, which must end up neither deleted nor cut; an index built from pictures with negative display
+  offsets, from an audio track that starts late and has a gap, and from offsets above 4 GiB (given to the
+  index builder directly, with no file of that size); and B-frames carried from the camera through to the
+  finished file. Seeking in a finished file of the default length is tested in Chrome and Firefox, on a
+  file too large for the browser to hold whole, checking which picture is shown after each seek and how
+  long the seek took.
 - **Fallback:** each rule of section 6.6, using a stand-in for FFmpeg availability: both settings, the cap,
   deletion order at the floor, the resume margin, the 30-second return rule, and the flag surviving `reindex`.
 - **Motion lag:** a clip with a sudden change at a known time, checking the event start is within the motion
@@ -505,7 +686,15 @@ lives; the table is what proves coverage.
 - Motion detection CPU cost (section 7.5).
 - Which camera audio codecs can be stored in fMP4 unmodified by the chosen library; to be established against
   the library when implementation starts.
-- Whether browsers seek correctly inside the fragmented segment files as written (section 6.7).
+- Seeking in Safari, and seeking in H.265 files in any browser (section 6.7). Neither has been measured.
+- The segment format of section 6.8 has been measured only on files assembled by a throwaway program, with
+  H.264 video and no audio. Not yet established: the recorder doing it; a crash at each write; an index that
+  also describes an audio track; a file above 4 GiB; negative display offsets; the default slot size against
+  real cameras; network and copy-on-write file systems; the `ftyp` of section 6.8 on a file finalised in
+  place (it was measured on a file written by `mediacommon`'s `pmp4` writer; the files finalised in place
+  listed `avc1` among their brands); the rewrite of section 6.8, which is the measured layout without its
+  unused box but has not itself been built.
+  The full list is in decision 0001.
 - Live view on a server with several network interfaces, and H.265 live view per browser.
 - Name clearance beyond GitHub and web search (section 11).
 
@@ -546,8 +735,36 @@ Panel round 6 (2026-11-29): agy, run at the round cap by the owner's choice, sec
 to break three stated invariants. No findings; one below-floor observation, recorded under Stand-downs. The
 review closed clean.
 
+Segment format amendment (2026-11-30). Sections 6.2 to 6.5, 6.7, 9, 10 and 12 were changed and section 6.8
+added, from the "Chosen" section of decision 0001, and reviewed in a panel of its own: a solo pass, then four
+agy rounds. The solo pass folded 12 points. Round 1 (seven seats) raised 24 findings, round 2 (auditing the
+round 1 changes, files left in the storage folder, and tests that could pass without proving anything)
+raised 12, and round 3 (auditing the round 2 changes, and what the text assumed of `mediacommon`) raised 5.
+All were folded except those listed below. Round 4 audited the round 3 changes and traced the rewrite with
+concrete figures: no findings, and four remarks below the floor, which were folded as wording. The review
+closed clean. Two things changed from what decision 0001 records, and the owner accepted both on 2026-11-30: a
+failed finalise no longer makes a file `damaged`, however often it fails; and the rewrite no longer uses
+`mediacommon`'s `pmp4` writer, which at v2.10.0 has no 64-bit offsets, writes `ctts` version 1 and leaves out
+`stss` when every picture is a keyframe (`pkg/formats/pmp4/track.go`), and produces the layout of a file
+finalised in place.
+
+Not adopted from that panel:
+
+- REJECTED: "a torn third write can corrupt the size of `ftyp`". Bytes 0 to 7 are the same before and after
+  the third write: the measured open and finished files differ only from offset 8 on.
+- REJECTED: "the open layout needs `trun` version 1 for negative offsets, and may not have it".
+  `mediacommon` v2.10.0 always writes version 1 (`pkg/formats/fmp4/part_track.go`, lines 43 and 67).
+- REJECTED: "a synced step is needed before write 1 is repeated on a file whose third write was torn". The
+  index is the same every time it is built, so repeating a write puts back the bytes already there.
+- REJECTED: "the free-space check before a rewrite does not stop the rewrite running out of space". It is
+  not meant to. A rewrite that runs out of space deletes its temporary file and is tried again later.
+
 ### Decided by the owner
 
+- The segment file format of section 6.8, chosen on 2026-11-30 after the experiment section 6.7 called for
+  and two rounds of negotiation between the driver and agy. On three points where they differed (finding the
+  contents when the slot's header is torn, checking keyframe flags against the pictures, shifting negative
+  display offsets) the owner chose agy's wording. Record: `docs/decisions/0001-segment-seeking.md`.
 - Unbounded continuous recording during an FFmpeg outage could make retention delete older motion recordings.
   The driver and agy negotiated the bounded fallback in section 6.6 (per-camera setting, tagged segments,
   cap, fallback deleted first at the floor); the owner approved it on 2026-11-29.
