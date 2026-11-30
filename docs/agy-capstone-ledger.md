@@ -3,9 +3,9 @@
 One row per final review of a finished plan. A row is written after the owner
 confirms the review as green and before the plan is declared complete.
 
-| Date | Plan | Commit range | Rounds | Verdict | Evidence |
+| Date | Commit range | Plan | Rounds | Verdict | Evidence |
 |---|---|---|---|---|---|
-| 2026-11-30 | Plan 1 (media proof) | `5a44467..6116cb74eca0a2d98dcec63616356f53b5f51b23` | 4 (11, 9, 9 and 0 findings) | ALIGNED; green confirmed by the owner | Fold commits `7bfd31d`, `6a34a68`, `6116cb7`. Round briefs and replies: `.clavity/seams/wardreel-p1-capstone-r1..r4.md`, `.clavity/scratch/p1-capstone/r1..r4.md` (local, not committed). CI green on `6116cb7`. |
+| 2026-11-30 | `5a44467..6116cb74eca0a2d98dcec63616356f53b5f51b23` | Plan 1 (media proof) | 4 (11, 9, 9 and 0 findings) | ALIGNED; green confirmed by the owner | Fold commits `7bfd31d`, `6a34a68`, `6116cb7`. Round briefs and replies: `.clavity/seams/wardreel-p1-capstone-r1..r4.md`, `.clavity/scratch/p1-capstone/r1..r4.md` (local, not committed). CI green on `6116cb7`. |
 
 ## Notes on the row of 2026-11-30
 
