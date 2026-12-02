@@ -1,0 +1,1160 @@
+package framesource
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"image/jpeg"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ckir/wardreel/internal/media"
+	"github.com/ckir/wardreel/internal/ringbuf"
+	"github.com/ckir/wardreel/internal/testclip"
+)
+
+func ffmpegHelperEnv(mode string, extra ...string) []string {
+	base := os.Environ()
+	env := make([]string, 0, len(base)+len(extra)+1)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "WARDREEL_FFMPEG_HELPER=") ||
+			strings.HasPrefix(kv, "WARDREEL_HELPER_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "WARDREEL_FFMPEG_HELPER="+mode)
+	env = append(env, extra...)
+	return env
+}
+
+// TestFFmpegHelperProcess is invoked as a stand-in child process by the tests
+// in this file; it returns immediately when WARDREEL_FFMPEG_HELPER is unset.
+func TestFFmpegHelperProcess(t *testing.T) {
+	mode := os.Getenv("WARDREEL_FFMPEG_HELPER")
+	if mode == "" {
+		return
+	}
+
+	w, _ := strconv.Atoi(os.Getenv("WARDREEL_HELPER_W"))
+	if w <= 0 {
+		w = DefaultWidth
+	}
+	h, _ := strconv.Atoi(os.Getenv("WARDREEL_HELPER_H"))
+	if h <= 0 {
+		h = DefaultHeight
+	}
+
+	switch mode {
+	case "sleep":
+		// Never reads stdin and never writes stdout; simulates a hung reader/writer.
+		time.Sleep(60 * time.Second)
+	case "drain_hang":
+		// Drains stdin continuously so writes never block, but never emits Y4M frames.
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		time.Sleep(60 * time.Second)
+	case "crash_now":
+		os.Exit(2)
+	case "y4m_echo":
+		runY4MEchoHelper(w, h)
+	case "y4m_gated_trace":
+		runY4MGatedTraceHelper(w, h)
+	case "y4m_burst_then_crash":
+		runY4MBurstThenCrashHelper(w, h)
+	case "y4m_stream":
+		runY4MStreamHelper(w, h)
+	case "snapshot_ok":
+		runSnapshotOKHelper()
+	default:
+		os.Exit(3)
+	}
+	os.Exit(0)
+}
+
+func writeY4MHeader(w, h int) error {
+	_, err := fmt.Fprintf(os.Stdout, "YUV4MPEG2 W%d H%d F25:1 Ip C420\n", w, h)
+	return err
+}
+
+func writeY4MFrame(w, h int, luma byte) error {
+	if _, err := os.Stdout.WriteString("FRAME\n"); err != nil {
+		return err
+	}
+	ySize := w * h
+	cSize := 2 * ((w + 1) / 2) * ((h + 1) / 2)
+	buf := make([]byte, ySize+cSize)
+	for i := 0; i < ySize; i++ {
+		buf[i] = luma
+	}
+	_, err := os.Stdout.Write(buf)
+	return err
+}
+
+func runY4MEchoHelper(w, h int) {
+	if err := writeY4MHeader(w, h); err != nil {
+		os.Exit(4)
+	}
+	buf := make([]byte, 32*1024)
+	var count byte
+	for {
+		n, err := os.Stdin.Read(buf)
+		if n > 0 {
+			count++
+			if werr := writeY4MFrame(w, h, count); werr != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func runY4MGatedTraceHelper(w, h int) {
+	unblockPath := os.Getenv("WARDREEL_HELPER_UNBLOCK")
+	tracePath := os.Getenv("WARDREEL_HELPER_TRACE")
+
+	for unblockPath != "" {
+		if _, err := os.Stat(unblockPath); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	raw, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		os.Exit(5)
+	}
+	if tracePath != "" {
+		if werr := os.WriteFile(tracePath, raw, 0o600); werr != nil {
+			os.Exit(6)
+		}
+	}
+	if err := writeY4MHeader(w, h); err != nil {
+		os.Exit(7)
+	}
+	_ = writeY4MFrame(w, h, 42)
+}
+
+func runY4MBurstThenCrashHelper(w, h int) {
+	go func() { _, _ = io.Copy(io.Discard, os.Stdin) }()
+	if err := writeY4MHeader(w, h); err != nil {
+		os.Exit(4)
+	}
+	durMs, _ := strconv.Atoi(os.Getenv("WARDREEL_HELPER_DUR_MS"))
+	deadline := time.Now().Add(time.Duration(durMs) * time.Millisecond)
+	var i byte
+	for time.Now().Before(deadline) {
+		i++
+		if err := writeY4MFrame(w, h, i); err != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	os.Exit(1)
+}
+
+func runY4MStreamHelper(w, h int) {
+	eofCh := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		close(eofCh)
+	}()
+	if err := writeY4MHeader(w, h); err != nil {
+		os.Exit(4)
+	}
+	var i byte
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		i++
+		if err := writeY4MFrame(w, h, i); err != nil {
+			return
+		}
+		select {
+		case <-eofCh:
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func runSnapshotOKHelper() {
+	delayMs, _ := strconv.Atoi(os.Getenv("WARDREEL_HELPER_DELAY_MS"))
+	tag := os.Getenv("WARDREEL_HELPER_TAG")
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	if delayMs > 0 {
+		time.Sleep(time.Duration(delayMs) * time.Millisecond)
+	}
+	// Minimal JPEG-like header/trailer plus tag so callers verify content & isolation.
+	out := append([]byte{0xFF, 0xD8, 0xFF, 0xE0}, []byte(tag)...)
+	out = append(out, 0xFF, 0xD9)
+	_, _ = os.Stdout.Write(out)
+}
+
+func helperCmd(mode string, extra ...string) *exec.Cmd {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestFFmpegHelperProcess$")
+	cmd.Env = ffmpegHelperEnv(mode, extra...)
+	return cmd
+}
+
+func testH264Params(tag byte) media.Params {
+	return media.Params{
+		Codec: media.H264,
+		SPS:   []byte{0x67, 0x42, 0x00, tag},
+		PPS:   []byte{0x68, 0xCE, 0x3C, tag},
+	}
+}
+
+func testH265Params(tag byte) media.Params {
+	return media.Params{
+		Codec: media.H265,
+		VPS:   []byte{0x40, 0x01, 0x0C, tag},
+		SPS:   []byte{0x42, 0x01, 0x01, tag},
+		PPS:   []byte{0x44, 0x01, 0xC1, tag},
+	}
+}
+
+func makeTaggedUnit(arrival time.Duration, keyframe bool, seq uint32, size int) media.Unit {
+	if size < 8 {
+		size = 8
+	}
+	nalu := make([]byte, size)
+	if keyframe {
+		nalu[0] = 0x65 // H.264 IDR
+	} else {
+		nalu[0] = 0x41 // H.264 non-IDR
+	}
+	binary.BigEndian.PutUint32(nalu[1:5], seq)
+	return media.Unit{
+		Arrival:  arrival,
+		PTS:      int64(seq) * 9000,
+		DTS:      int64(seq) * 9000,
+		NALUs:    [][]byte{nalu},
+		Keyframe: keyframe,
+	}
+}
+
+func splitAnnexBNALUs(raw []byte) [][]byte {
+	var out [][]byte
+	start := -1
+	for i := 0; i+2 < len(raw); i++ {
+		if raw[i] != 0 || raw[i+1] != 0 || raw[i+2] != 1 {
+			continue
+		}
+		if start >= 0 {
+			end := i
+			for end > start && raw[end-1] == 0 {
+				end--
+			}
+			out = append(out, raw[start:end])
+		}
+		start = i + 3
+		i += 2
+	}
+	if start >= 0 && start < len(raw) {
+		out = append(out, raw[start:])
+	}
+	return out
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %v waiting for: %s", timeout, desc)
+}
+
+func TestFFmpegSourceBoundedQueueAndIsolation(t *testing.T) {
+	dir := t.TempDir()
+	unblockPath := filepath.Join(dir, "unblock")
+	tracePath := filepath.Join(dir, "stdin.bin")
+
+	buf := ringbuf.New(10*time.Second, 32<<20)
+	params := testH264Params(0x11)
+	buf.SetParams(params)
+
+	var childCount atomic.Int32
+	src, err := NewFFmpegSource(FFmpegOptions{
+		Buffer:         buf,
+		DataDir:        dir,
+		QueueSpan:      time.Second,
+		WatchdogPeriod: 5 * time.Second,
+		CommandBuilder: func(_ media.Codec, w, h int) *exec.Cmd {
+			if childCount.Add(1) == 1 {
+				return helperCmd("y4m_gated_trace",
+					"WARDREEL_HELPER_UNBLOCK="+unblockPath,
+					"WARDREEL_HELPER_TRACE="+tracePath,
+					fmt.Sprintf("WARDREEL_HELPER_W=%d", w),
+					fmt.Sprintf("WARDREEL_HELPER_H=%d", h),
+				)
+			}
+			return helperCmd("y4m_echo",
+				fmt.Sprintf("WARDREEL_HELPER_W=%d", w),
+				fmt.Sprintf("WARDREEL_HELPER_H=%d", h),
+			)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFFmpegSource: %v", err)
+	}
+	defer func() { _ = src.Close() }()
+
+	// Push large units quickly while the child is blocked before reading stdin.
+	// 128 KiB per unit quickly saturates the OS pipe buffer so stdinWriter blocks,
+	// forcing the 1s bounded queue to overflow without blocking ringbuf.Push.
+	const payloadSize = 128 * 1024
+	startPush := time.Now()
+	buf.Push(makeTaggedUnit(0, true, 0, payloadSize))
+	// Give supervisor a brief moment to start child 1 and block stdinWriter on pipe write.
+	waitForCondition(t, 2*time.Second, "child 1 started", func() bool { return childCount.Load() >= 1 })
+	time.Sleep(50 * time.Millisecond)
+
+	for seq := uint32(1); seq <= 11; seq++ {
+		buf.Push(makeTaggedUnit(time.Duration(seq)*100*time.Millisecond, false, seq, payloadSize))
+	}
+	// At 1200ms (span > 1s relative to queued units), overflow triggers and enters waitingForKeyframe.
+	buf.Push(makeTaggedUnit(1200*time.Millisecond, false, 12, payloadSize))
+	// Unit 13 is still non-keyframe and must also be dropped while waitingForKeyframe.
+	buf.Push(makeTaggedUnit(1300*time.Millisecond, false, 13, payloadSize))
+	// Unit 14 is the resumed keyframe: must clear waitingForKeyframe and trigger AnnexBWriter.Reset().
+	buf.Push(makeTaggedUnit(1400*time.Millisecond, true, 14, payloadSize))
+
+	if pushElapsed := time.Since(startPush); pushElapsed > time.Second {
+		t.Fatalf("ringbuf.Push took %v, expected non-blocking", pushElapsed)
+	}
+	if dropped := buf.Stats().UnitDropped; dropped != 0 {
+		t.Fatalf("ringbuf UnitDropped = %d, want 0 (slow child must never drop ringbuf units)", dropped)
+	}
+
+	waitForCondition(t, 2*time.Second, "FramesDropped > 0 from queue overflow", func() bool {
+		return src.Status().FramesDropped > 0
+	})
+
+	// Unblock child 1 so it drains stdin and receives queued keyframe 14.
+	if err := os.WriteFile(unblockPath, []byte("go"), 0o600); err != nil {
+		t.Fatalf("write unblock file: %v", err)
+	}
+	waitForCondition(t, 3*time.Second, "resumed keyframe fed to child 1", func() bool {
+		return src.Status().FramesFed >= 2
+	})
+	// Close src so child 1 receives EOF on stdin and writes tracePath.
+	if err := src.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	raw, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatalf("read tracePath: %v", err)
+	}
+	nalus := splitAnnexBNALUs(raw)
+
+	var seqs []uint32
+	var idr14Idx = -1
+	for i, n := range nalus {
+		if len(n) >= 5 && (n[0] == 0x65 || n[0] == 0x41) {
+			seq := binary.BigEndian.Uint32(n[1:5])
+			seqs = append(seqs, seq)
+			if seq == 14 {
+				idr14Idx = i
+			}
+		}
+	}
+	if idr14Idx < 2 {
+		t.Fatalf("expected keyframe seq 14 preceded by SPS/PPS in trace, got seqs=%v idr14Idx=%d", seqs, idr14Idx)
+	}
+	// Verify AnnexBWriter.Reset() emitted SPS and PPS immediately before keyframe seq 14.
+	if !bytes.Equal(nalus[idr14Idx-2], params.SPS) || !bytes.Equal(nalus[idr14Idx-1], params.PPS) {
+		t.Fatalf("resumed keyframe seq 14 not immediately preceded by SPS/PPS: got [%x, %x]",
+			nalus[idr14Idx-2], nalus[idr14Idx-1])
+	}
+	for _, s := range seqs {
+		if s == 12 || s == 13 {
+			t.Fatalf("dropped non-keyframe seq %d should not have reached child; seqs=%v", s, seqs)
+		}
+	}
+}
+
+func TestFFmpegSourceWatchdogHungReaderAndWriter(t *testing.T) {
+	t.Run("hung_reader", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 16<<20)
+		buf.SetParams(testH264Params(0x21))
+
+		var childNum atomic.Int32
+		var sawWatchdogReason atomic.Bool
+		src, err := NewFFmpegSource(FFmpegOptions{
+			Buffer:         buf,
+			DataDir:        t.TempDir(),
+			WatchdogPeriod: 200 * time.Millisecond,
+			RestartMin:     15 * time.Millisecond,
+			RestartMax:     40 * time.Millisecond,
+			ReturnHold:     100 * time.Millisecond,
+			OnStatus: func(st Status) {
+				if !st.Available && strings.Contains(st.Reason, "watchdog") {
+					sawWatchdogReason.Store(true)
+				}
+			},
+			CommandBuilder: func(_ media.Codec, w, h int) *exec.Cmd {
+				if childNum.Add(1) == 1 {
+					return helperCmd("sleep")
+				}
+				return helperCmd("y4m_echo",
+					fmt.Sprintf("WARDREEL_HELPER_W=%d", w),
+					fmt.Sprintf("WARDREEL_HELPER_H=%d", h),
+				)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFFmpegSource: %v", err)
+		}
+		defer func() { _ = src.Close() }()
+
+		// Push large units to block stdinWriter in pipe write on child 1.
+		for i := uint32(0); i < 6; i++ {
+			buf.Push(makeTaggedUnit(time.Duration(i)*20*time.Millisecond, i == 0, i, 128*1024))
+		}
+
+		waitForCondition(t, 3*time.Second, "watchdog kills hung reader and restarts", func() bool {
+			st := src.Status()
+			return st.Restarts >= 1 && childNum.Load() >= 2 && sawWatchdogReason.Load()
+		})
+
+		// Push another keyframe so healthy child 2 decodes and returns frames.
+		buf.Push(makeTaggedUnit(500*time.Millisecond, true, 10, 1024))
+		waitForCondition(t, 3*time.Second, "recovered child 2 returns frames", func() bool {
+			return src.Status().FramesReturned > 0
+		})
+	})
+
+	t.Run("hung_writer", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 16<<20)
+		buf.SetParams(testH264Params(0x22))
+
+		var childNum atomic.Int32
+		src, err := NewFFmpegSource(FFmpegOptions{
+			Buffer:         buf,
+			DataDir:        t.TempDir(),
+			WatchdogPeriod: 200 * time.Millisecond,
+			RestartMin:     15 * time.Millisecond,
+			RestartMax:     40 * time.Millisecond,
+			CommandBuilder: func(_ media.Codec, w, h int) *exec.Cmd {
+				if childNum.Add(1) == 1 {
+					return helperCmd("drain_hang")
+				}
+				return helperCmd("y4m_echo",
+					fmt.Sprintf("WARDREEL_HELPER_W=%d", w),
+					fmt.Sprintf("WARDREEL_HELPER_H=%d", h),
+				)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFFmpegSource: %v", err)
+		}
+		defer func() { _ = src.Close() }()
+
+		buf.Push(makeTaggedUnit(0, true, 0, 1024))
+
+		waitForCondition(t, 3*time.Second, "watchdog restarts hung stdout writer", func() bool {
+			st := src.Status()
+			return st.Restarts >= 1 && !st.Available && childNum.Load() >= 2
+		})
+
+		buf.Push(makeTaggedUnit(200*time.Millisecond, true, 1, 1024))
+		waitForCondition(t, 3*time.Second, "recovered child 2 returns frames", func() bool {
+			return src.Status().FramesReturned > 0
+		})
+	})
+
+	t.Run("disconnected_suppresses_watchdog", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 16<<20)
+		buf.SetParams(testH264Params(0x23))
+
+		var connected atomic.Bool
+		src, err := NewFFmpegSource(FFmpegOptions{
+			Buffer:         buf,
+			DataDir:        t.TempDir(),
+			WatchdogPeriod: 80 * time.Millisecond,
+			RestartMin:     15 * time.Millisecond,
+			RestartMax:     40 * time.Millisecond,
+			IsConnected:    func() bool { return connected.Load() },
+			CommandBuilder: func(_ media.Codec, _, _ int) *exec.Cmd {
+				return helperCmd("drain_hang")
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFFmpegSource: %v", err)
+		}
+		defer func() { _ = src.Close() }()
+
+		buf.Push(makeTaggedUnit(0, true, 0, 512))
+		time.Sleep(250 * time.Millisecond)
+
+		st := src.Status()
+		if st.Restarts != 0 || !st.Available {
+			t.Fatalf("watchdog tripped while disconnected: %+v", st)
+		}
+
+		connected.Store(true)
+		waitForCondition(t, 2*time.Second, "watchdog trips after reconnect", func() bool {
+			st := src.Status()
+			return st.Restarts >= 1 && !st.Available
+		})
+	})
+}
+
+func TestFFmpegSourceThirtySecondReturnRule(t *testing.T) {
+	t.Run("return_hold_and_reset_on_crash", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 16<<20)
+		buf.SetParams(testH264Params(0x31))
+
+		var childNum atomic.Int32
+		var mu sync.Mutex
+		var transitions []bool
+
+		src, err := NewFFmpegSource(FFmpegOptions{
+			Buffer:         buf,
+			DataDir:        t.TempDir(),
+			ReturnHold:     150 * time.Millisecond,
+			WatchdogPeriod: 2 * time.Second,
+			RestartMin:     10 * time.Millisecond,
+			RestartMax:     20 * time.Millisecond,
+			OnStatus: func(st Status) {
+				mu.Lock()
+				transitions = append(transitions, st.Available)
+				mu.Unlock()
+			},
+			CommandBuilder: func(_ media.Codec, w, h int) *exec.Cmd {
+				n := childNum.Add(1)
+				switch n {
+				case 1:
+					return helperCmd("crash_now")
+				case 2:
+					// Delivers frames for 70ms (< 150ms ReturnHold), then crashes.
+					return helperCmd("y4m_burst_then_crash",
+						"WARDREEL_HELPER_DUR_MS=70",
+						fmt.Sprintf("WARDREEL_HELPER_W=%d", w),
+						fmt.Sprintf("WARDREEL_HELPER_H=%d", h),
+					)
+				default:
+					return helperCmd("y4m_stream",
+						fmt.Sprintf("WARDREEL_HELPER_W=%d", w),
+						fmt.Sprintf("WARDREEL_HELPER_H=%d", h),
+					)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFFmpegSource: %v", err)
+		}
+		defer func() { _ = src.Close() }()
+
+		buf.Push(makeTaggedUnit(0, true, 0, 512))
+
+		// Wait until child 3 starts and delivers at least one frame, check Available is still false before 150ms.
+		waitForCondition(t, 2*time.Second, "child 3 starts after child 2 dies", func() bool {
+			return childNum.Load() >= 3 && src.Status().Restarts >= 2
+		})
+		if st := src.Status(); st.Available {
+			t.Fatalf("Available flipped true too early (before ReturnHold on child 3): %+v", st)
+		}
+
+		// After continuous delivery >= 150ms, Available must flip back to true.
+		waitForCondition(t, 2*time.Second, "Available flips back to true after ReturnHold", func() bool {
+			st := src.Status()
+			return st.Available && st.Reason == ""
+		})
+
+		mu.Lock()
+		gotTransitions := append([]bool(nil), transitions...)
+		mu.Unlock()
+		// Must have transitioned false (on child 1 crash) and then true (after child 3 >= ReturnHold),
+		// never flipping true during child 2.
+		if len(gotTransitions) < 2 || gotTransitions[0] != false || gotTransitions[len(gotTransitions)-1] != true {
+			t.Fatalf("unexpected availability transitions: %v", gotTransitions)
+		}
+		for i := 0; i < len(gotTransitions)-1; i++ {
+			if gotTransitions[i] {
+				t.Fatalf("unexpected intermediate Available=true transition in %v", gotTransitions)
+			}
+		}
+	})
+
+	t.Run("param_and_codec_change_clean_restart", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 16<<20)
+		p1 := testH264Params(0x41)
+		p2 := testH264Params(0x42)
+		p3 := testH265Params(0x43)
+		buf.SetParams(p1)
+
+		var mu sync.Mutex
+		var codecs []media.Codec
+		var wentUnavailable atomic.Bool
+
+		src, err := NewFFmpegSource(FFmpegOptions{
+			Buffer:         buf,
+			DataDir:        t.TempDir(),
+			WatchdogPeriod: 2 * time.Second,
+			OnStatus: func(st Status) {
+				if !st.Available {
+					wentUnavailable.Store(true)
+				}
+			},
+			CommandBuilder: func(codec media.Codec, w, h int) *exec.Cmd {
+				mu.Lock()
+				codecs = append(codecs, codec)
+				mu.Unlock()
+				return helperCmd("y4m_stream",
+					fmt.Sprintf("WARDREEL_HELPER_W=%d", w),
+					fmt.Sprintf("WARDREEL_HELPER_H=%d", h),
+				)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFFmpegSource: %v", err)
+		}
+		defer func() { _ = src.Close() }()
+
+		buf.Push(makeTaggedUnit(0, true, 0, 512))
+		waitForCondition(t, 2*time.Second, "first H264 child running", func() bool {
+			return src.Status().FramesReturned > 0
+		})
+
+		// Change H.264 SPS/PPS (e.g. resolution change).
+		buf.SetParams(p2)
+		buf.Push(makeTaggedUnit(100*time.Millisecond, true, 1, 512))
+		waitForCondition(t, 2*time.Second, "restarted for H264 param change", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(codecs) >= 2
+		})
+
+		// Change codec to H.265.
+		buf.SetParams(p3)
+		buf.Push(makeTaggedUnit(200*time.Millisecond, true, 2, 512))
+		waitForCondition(t, 2*time.Second, "restarted for H265 codec change", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(codecs) >= 3
+		})
+
+		mu.Lock()
+		gotCodecs := append([]media.Codec(nil), codecs...)
+		mu.Unlock()
+
+		want := []media.Codec{media.H264, media.H264, media.H265}
+		if len(gotCodecs) < len(want) || gotCodecs[0] != want[0] || gotCodecs[1] != want[1] || gotCodecs[2] != want[2] {
+			t.Fatalf("codecs = %v, want %v", gotCodecs, want)
+		}
+		if wentUnavailable.Load() || !src.Status().Available {
+			t.Fatalf("param/codec change must not mark source unavailable; status=%+v", src.Status())
+		}
+	})
+}
+
+func extractTestclipH264(t *testing.T) (media.Params, [][][]byte) {
+	t.Helper()
+	clipPath := testclip.Make(t, media.H264)
+	raw, err := os.ReadFile(clipPath)
+	if err != nil {
+		t.Fatalf("read testclip: %v", err)
+	}
+
+	// Split testclip into access units by H.264 AUD (NALU type 9), extracting SPS/PPS.
+	nalus := splitAnnexBNALUs(raw)
+	var aus [][][]byte
+	var cur [][]byte
+	for _, n := range nalus {
+		if len(n) == 0 {
+			continue
+		}
+		if media.NALUType(media.H264, n) == 9 {
+			if len(cur) > 0 {
+				aus = append(aus, cur)
+				cur = nil
+			}
+			continue
+		}
+		cur = append(cur, n)
+	}
+	if len(cur) > 0 {
+		aus = append(aus, cur)
+	}
+
+	var sps, pps []byte
+	for _, au := range aus {
+		for _, n := range au {
+			switch media.NALUType(media.H264, n) {
+			case 7:
+				if len(sps) == 0 {
+					sps = n
+				}
+			case 8:
+				if len(pps) == 0 {
+					pps = n
+				}
+			}
+		}
+	}
+	params := media.Params{Codec: media.H264, SPS: sps, PPS: pps}
+	if !params.Complete() {
+		t.Fatalf("incomplete params extracted from testclip")
+	}
+	return params, aus
+}
+
+func TestFFmpegSourceKeyframeOnlyAndRingbufDrop(t *testing.T) {
+	t.Run("keyframe_only_filters_and_scales_watchdog", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 16<<20)
+		params := testH264Params(0x61)
+		buf.SetParams(params)
+		// Establish KeyframeInterval = 120ms so 3*kf = 360ms > WatchdogPeriod (100ms).
+		buf.Push(makeTaggedUnit(0, true, 0, 64))
+		buf.Push(makeTaggedUnit(120*time.Millisecond, true, 1, 64))
+
+		dir := t.TempDir()
+		unblockPath := filepath.Join(dir, "unblock")
+		tracePath := filepath.Join(dir, "kf_stdin.bin")
+
+		src, err := NewFFmpegSource(FFmpegOptions{
+			Buffer:         buf,
+			DataDir:        dir,
+			KeyframeOnly:   true,
+			WatchdogPeriod: 100 * time.Millisecond,
+			RestartMin:     15 * time.Millisecond,
+			RestartMax:     30 * time.Millisecond,
+			CommandBuilder: func(_ media.Codec, w, h int) *exec.Cmd {
+				return helperCmd("y4m_gated_trace",
+					"WARDREEL_HELPER_UNBLOCK="+unblockPath,
+					"WARDREEL_HELPER_TRACE="+tracePath,
+					fmt.Sprintf("WARDREEL_HELPER_W=%d", w),
+					fmt.Sprintf("WARDREEL_HELPER_H=%d", h),
+				)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFFmpegSource: %v", err)
+		}
+		defer func() { _ = src.Close() }()
+
+		buf.Push(makeTaggedUnit(240*time.Millisecond, true, 2, 64))
+		buf.Push(makeTaggedUnit(280*time.Millisecond, false, 3, 64))
+		buf.Push(makeTaggedUnit(320*time.Millisecond, false, 4, 64))
+		buf.Push(makeTaggedUnit(360*time.Millisecond, true, 5, 64))
+
+		// At 200ms (> 100ms WatchdogPeriod, < 360ms 3*kf), watchdog must NOT have fired.
+		time.Sleep(200 * time.Millisecond)
+		if st := src.Status(); st.Restarts != 0 || !st.Available {
+			t.Fatalf("watchdog tripped before 3*KeyframeInterval: %+v", st)
+		}
+
+		if err := os.WriteFile(unblockPath, []byte("go"), 0o600); err != nil {
+			t.Fatalf("write unblock: %v", err)
+		}
+		waitForCondition(t, 2*time.Second, "keyframes fed in keyframe-only mode", func() bool {
+			return src.Status().FramesFed >= 2
+		})
+		if err := src.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		// Idempotent Close().
+		if err := src.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+		for range src.Frames() {
+		}
+
+		raw, err := os.ReadFile(tracePath)
+		if err != nil {
+			t.Fatalf("read trace: %v", err)
+		}
+		var seqs []uint32
+		for _, n := range splitAnnexBNALUs(raw) {
+			if len(n) >= 5 && (n[0] == 0x65 || n[0] == 0x41) {
+				seqs = append(seqs, binary.BigEndian.Uint32(n[1:5]))
+			}
+		}
+		for _, seq := range seqs {
+			if seq == 3 || seq == 4 {
+				t.Fatalf("non-keyframe seq %d reached child in KeyframeOnly mode: seqs=%v", seq, seqs)
+			}
+		}
+		if len(seqs) != 2 || seqs[0] != 2 || seqs[1] != 5 {
+			t.Fatalf("unexpected keyframes fed in KeyframeOnly mode: got %v, want [2 5]", seqs)
+		}
+	})
+
+	t.Run("ringbuf_drop_resets_annexb", func(t *testing.T) {
+		params := testH264Params(0x62)
+		var dropped atomic.Uint64
+		q := &unitQueue{
+			queueSpan:     time.Second,
+			framesDropped: &dropped,
+			notify:        make(chan struct{}, 1),
+		}
+
+		var out bytes.Buffer
+		annexB := NewAnnexBWriter(&out)
+
+		q.enqueue(ringbuf.UnitEvent{Params: params, Unit: makeTaggedUnit(0, true, 0, 32)})
+		ev0, reset0, ok := q.popFront()
+		if !ok || reset0 {
+			t.Fatalf("unexpected initial popFront: ok=%v reset=%v", ok, reset0)
+		}
+		if err := annexB.WriteUnit(ev0.Params, ev0.Unit); err != nil {
+			t.Fatalf("WriteUnit 0: %v", err)
+		}
+
+		// Queue one unit, then report a ringbuf drop delta of 3.
+		q.enqueue(ringbuf.UnitEvent{Params: params, Unit: makeTaggedUnit(50*time.Millisecond, false, 1, 32)})
+		q.onRingbufDrop(3)
+
+		// Non-keyframe after drop must be discarded; keyframe must resume with needReset=true.
+		q.enqueue(ringbuf.UnitEvent{Params: params, Unit: makeTaggedUnit(100*time.Millisecond, false, 2, 32)})
+		q.enqueue(ringbuf.UnitEvent{Params: params, Unit: makeTaggedUnit(150*time.Millisecond, true, 3, 32)})
+
+		ev3, reset3, ok := q.popFront()
+		if !ok || !reset3 {
+			t.Fatalf("expected resumed keyframe with needReset=true, got ok=%v reset=%v", ok, reset3)
+		}
+		if reset3 {
+			annexB.Reset()
+		}
+		if err := annexB.WriteUnit(ev3.Params, ev3.Unit); err != nil {
+			t.Fatalf("WriteUnit 3: %v", err)
+		}
+
+		if got := dropped.Load(); got != 5 {
+			t.Fatalf("FramesDropped = %d, want 5 (1 queued + 3 ringbuf delta + 1 post-drop non-keyframe)", got)
+		}
+
+		nalus := splitAnnexBNALUs(out.Bytes())
+		idr3Idx := -1
+		for i, n := range nalus {
+			if len(n) >= 5 && n[0] == 0x65 && binary.BigEndian.Uint32(n[1:5]) == 3 {
+				idr3Idx = i
+				break
+			}
+		}
+		if idr3Idx < 2 || !bytes.Equal(nalus[idr3Idx-2], params.SPS) || !bytes.Equal(nalus[idr3Idx-1], params.PPS) {
+			t.Fatalf("resumed keyframe 3 not preceded by SPS/PPS after ringbuf drop (idx=%d)", idr3Idx)
+		}
+	})
+
+	t.Run("missing_ffmpeg_marks_unavailable", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 16<<20)
+		src, err := NewFFmpegSource(FFmpegOptions{
+			Buffer:  buf,
+			DataDir: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("NewFFmpegSource: %v", err)
+		}
+		st := src.Status()
+		if st.Available || st.Reason == "" {
+			t.Fatalf("expected unavailable status when FFmpegPath empty, got %+v", st)
+		}
+		if err := src.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+}
+
+func TestFFmpegSourceRealFFmpegDecode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	info, err := ProbeFFmpeg(ctx, "")
+	if err != nil {
+		t.Fatalf("ProbeFFmpeg: %v", err)
+	}
+	if !info.HasH264 {
+		t.Fatalf("probed ffmpeg lacks H.264 decoder: %+v", info)
+	}
+
+	params, aus := extractTestclipH264(t)
+
+	buf := ringbuf.New(10*time.Second, 16<<20)
+	buf.SetParams(params)
+
+	src, err := NewFFmpegSource(FFmpegOptions{
+		FFmpegPath:  info.Path,
+		FFmpegInfo:  &info,
+		Buffer:      buf,
+		DataDir:     t.TempDir(),
+		Width:       DefaultWidth,
+		Height:      DefaultHeight,
+		AnalysisFPS: 5.0,
+	})
+	if err != nil {
+		t.Fatalf("NewFFmpegSource: %v", err)
+	}
+
+	// Feed 40 frames at 10fps (100ms apart) in background so 5fps Go-clock decimation emits frames.
+	doneFeed := make(chan struct{})
+	go func() {
+		defer close(doneFeed)
+		for i, au := range aus {
+			u := media.Unit{
+				Arrival:  time.Duration(i) * 100 * time.Millisecond,
+				PTS:      int64(i) * 9000,
+				DTS:      int64(i) * 9000,
+				NALUs:    au,
+				Keyframe: media.IsKeyframe(media.H264, au),
+			}
+			buf.Push(u)
+			time.Sleep(30 * time.Millisecond)
+		}
+	}()
+
+	var got []Frame
+	deadline := time.After(10 * time.Second)
+	for len(got) < 3 {
+		select {
+		case f, ok := <-src.Frames():
+			if !ok {
+				t.Fatalf("Frames() closed unexpectedly after %d frames", len(got))
+			}
+			if f.Width != DefaultWidth || f.Height != DefaultHeight {
+				t.Fatalf("frame dims = %dx%d, want %dx%d", f.Width, f.Height, DefaultWidth, DefaultHeight)
+			}
+			if len(f.Gray) != DefaultWidth*DefaultHeight {
+				t.Fatalf("len(Gray) = %d, want %d", len(f.Gray), DefaultWidth*DefaultHeight)
+			}
+			got = append(got, f)
+		case <-deadline:
+			t.Fatalf("timed out waiting for decoded frames (got %d, status=%+v)", len(got), src.Status())
+		}
+	}
+
+	<-doneFeed
+	if st := src.Status(); !st.Available || st.FramesReturned == 0 {
+		t.Fatalf("unexpected status after real decode: %+v", st)
+	}
+
+	if err := src.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// Frames() must be closed after Close().
+	for range src.Frames() {
+	}
+}
+
+func TestSnapshotSingleFlightAndCache(t *testing.T) {
+	t.Run("singleflight_and_cache_ttl", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 16<<20)
+		buf.SetParams(testH264Params(0x55))
+		buf.Push(makeTaggedUnit(0, true, 0, 512))
+
+		var nowMu sync.Mutex
+		now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+		var invocations atomic.Int32
+		snap := NewSnapshotter(SnapshotOptions{
+			CacheTTL: 5 * time.Second,
+			Timeout:  5 * time.Second,
+			Now: func() time.Time {
+				nowMu.Lock()
+				defer nowMu.Unlock()
+				return now
+			},
+			CommandBuilder: func(_ media.Codec) *exec.Cmd {
+				n := invocations.Add(1)
+				return helperCmd("snapshot_ok",
+					"WARDREEL_HELPER_DELAY_MS=120",
+					fmt.Sprintf("WARDREEL_HELPER_TAG=shot%d", n),
+				)
+			},
+		})
+		defer func() { _ = snap.Close() }()
+
+		const callers = 5
+		var wg sync.WaitGroup
+		results := make([][]byte, callers)
+		errs := make([]error, callers)
+
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				results[idx], errs[idx] = snap.Snapshot(context.Background(), "cam1", buf)
+			}(i)
+		}
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("caller %d Snapshot error: %v", i, err)
+			}
+			if !bytes.Contains(results[i], []byte("shot1")) {
+				t.Fatalf("caller %d got unexpected payload %x", i, results[i])
+			}
+		}
+		if got := invocations.Load(); got != 1 {
+			t.Fatalf("concurrent invocations = %d, want 1", got)
+		}
+
+		// Mutate caller 0's slice to verify defensive cloning.
+		results[0][0] = 0x00
+
+		// Advance clock by 2s (< 5s CacheTTL): must reuse cached JPEG without spawning FFmpeg.
+		nowMu.Lock()
+		now = now.Add(2 * time.Second)
+		nowMu.Unlock()
+
+		cached, err := snap.Snapshot(context.Background(), "cam1", buf)
+		if err != nil {
+			t.Fatalf("cached Snapshot error: %v", err)
+		}
+		if cached[0] != 0xFF || !bytes.Contains(cached, []byte("shot1")) {
+			t.Fatalf("cache was corrupted or unexpected: %x", cached)
+		}
+		if got := invocations.Load(); got != 1 {
+			t.Fatalf("invocations after cache hit = %d, want 1", got)
+		}
+
+		// Advance clock past CacheTTL: must invoke FFmpeg again.
+		nowMu.Lock()
+		now = now.Add(4 * time.Second)
+		nowMu.Unlock()
+
+		fresh, err := snap.Snapshot(context.Background(), "cam1", buf)
+		if err != nil {
+			t.Fatalf("fresh Snapshot error: %v", err)
+		}
+		if !bytes.Contains(fresh, []byte("shot2")) {
+			t.Fatalf("expected shot2 after TTL expiry, got %x", fresh)
+		}
+		if got := invocations.Load(); got != 2 {
+			t.Fatalf("invocations after TTL expiry = %d, want 2", got)
+		}
+	})
+
+	t.Run("timeout_and_close_wait", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 16<<20)
+		buf.SetParams(testH264Params(0x56))
+		buf.Push(makeTaggedUnit(0, true, 0, 512))
+
+		guard, err := NewChildGuard(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewChildGuard: %v", err)
+		}
+		defer func() { _ = guard.Close() }()
+
+		snap := NewSnapshotter(SnapshotOptions{
+			Guard:       guard,
+			Timeout:     100 * time.Millisecond,
+			StopTimeout: 150 * time.Millisecond,
+			CommandBuilder: func(_ media.Codec) *exec.Cmd {
+				return helperCmd("sleep")
+			},
+		})
+
+		start := time.Now()
+		_, err = snap.Snapshot(context.Background(), "cam_hung", buf)
+		elapsed := time.Since(start)
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Snapshot error = %v, want DeadlineExceeded", err)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("hung snapshot took %v, expected < 2s", elapsed)
+		}
+
+		// Start another hung snapshot with a long timeout, then call Close() and verify it cancels and waits cleanly.
+		snap2 := NewSnapshotter(SnapshotOptions{
+			Guard:       guard,
+			Timeout:     30 * time.Second,
+			StopTimeout: 150 * time.Millisecond,
+			CommandBuilder: func(_ media.Codec) *exec.Cmd {
+				return helperCmd("sleep")
+			},
+		})
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := snap2.Snapshot(context.Background(), "cam_close", buf)
+			done <- err
+		}()
+		time.Sleep(60 * time.Millisecond)
+
+		closeStart := time.Now()
+		if err := snap2.Close(); err != nil {
+			t.Fatalf("snap2.Close: %v", err)
+		}
+		if closeElapsed := time.Since(closeStart); closeElapsed >= 2*time.Second {
+			t.Fatalf("snap2.Close took %v, expected < 2s", closeElapsed)
+		}
+		if err := <-done; err == nil {
+			t.Fatalf("expected error from cancelled in-flight snapshot on Close()")
+		}
+		if _, err := snap2.Snapshot(context.Background(), "cam_after_close", buf); err == nil {
+			t.Fatalf("expected error calling Snapshot after Close()")
+		}
+	})
+
+	t.Run("real_ffmpeg_jpeg", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		info, err := ProbeFFmpeg(ctx, "")
+		if err != nil {
+			t.Fatalf("ProbeFFmpeg: %v", err)
+		}
+		if !info.HasH264 {
+			t.Fatalf("probed ffmpeg lacks H.264 decoder: %+v", info)
+		}
+
+		params, aus := extractTestclipH264(t)
+		if len(aus) == 0 {
+			t.Fatalf("empty testclip")
+		}
+		buf := ringbuf.New(10*time.Second, 16<<20)
+		buf.SetParams(params)
+		buf.Push(media.Unit{
+			Arrival:  0,
+			PTS:      0,
+			DTS:      0,
+			NALUs:    aus[0],
+			Keyframe: media.IsKeyframe(media.H264, aus[0]),
+		})
+
+		guard, err := NewChildGuard(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewChildGuard: %v", err)
+		}
+		defer func() { _ = guard.Close() }()
+
+		snap := NewSnapshotter(SnapshotOptions{
+			FFmpegPath: info.Path,
+			FFmpegInfo: &info,
+			Guard:      guard,
+		})
+		defer func() { _ = snap.Close() }()
+
+		data, err := snap.Snapshot(ctx, "cam_real", buf)
+		if err != nil {
+			t.Fatalf("Snapshot real ffmpeg: %v", err)
+		}
+		cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("jpeg.DecodeConfig: %v (len=%d)", err, len(data))
+		}
+		if cfg.Width != DefaultWidth || cfg.Height != DefaultHeight {
+			t.Fatalf("snapshot JPEG dims = %dx%d, want %dx%d", cfg.Width, cfg.Height, DefaultWidth, DefaultHeight)
+		}
+	})
+}
