@@ -498,3 +498,51 @@ func (s *Store) SegmentCounts() (unfinalised, damaged int, err error) {
 	}
 	return unfinalised, damaged, nil
 }
+
+func segmentFilterClause(cameraID string, fallbackOnly bool) (string, []any) {
+	var conds []string
+	var args []any
+	if cameraID != "" {
+		conds = append(conds, "camera_id = ?")
+		args = append(args, cameraID)
+	}
+	if fallbackOnly {
+		conds = append(conds, "fallback = 1")
+	}
+	if len(conds) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+// TotalSegmentBytes returns the sum of bytes across segments, optionally
+// filtered to a single camera (when cameraID != "") and/or fallback segments
+// only (when fallbackOnly is true).
+func (s *Store) TotalSegmentBytes(cameraID string, fallbackOnly bool) (int64, error) {
+	where, args := segmentFilterClause(cameraID, fallbackOnly)
+	var total int64
+	if err := s.db.QueryRow(
+		`SELECT COALESCE(SUM(bytes), 0) FROM segments`+where,
+		args...,
+	).Scan(&total); err != nil {
+		return 0, fmt.Errorf("store: total segment bytes: %w", err)
+	}
+	return total, nil
+}
+
+// ListOldestSegments returns segments ordered by start_utc ascending, then id
+// ascending, optionally filtered to a single camera (when cameraID != "")
+// and/or fallback segments only (when fallbackOnly is true). Open rows are
+// included so the retention engine can decide which segments are eligible.
+func (s *Store) ListOldestSegments(cameraID string, fallbackOnly bool) ([]Segment, error) {
+	where, args := segmentFilterClause(cameraID, fallbackOnly)
+	rows, err := s.db.Query(
+		`SELECT `+segmentSelectCols+` FROM segments`+where+` ORDER BY start_utc ASC, id ASC`,
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: list oldest segments: %w", err)
+	}
+	defer rows.Close()
+	return scanSegmentRows(rows)
+}

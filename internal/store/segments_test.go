@@ -470,3 +470,110 @@ func TestRetryBackoffDoublesUpToOneHour(t *testing.T) {
 		t.Fatalf("ListAllSegments() = (len %d, %v), want 3, nil", len(allSegs), err)
 	}
 }
+
+func TestSegmentRetentionQueries(t *testing.T) {
+	st := openTestStore(t)
+	mustCreateTestCamera(t, st, "front")
+	mustCreateTestCamera(t, st, "back")
+
+	// Empty table returns 0 bytes and empty lists.
+	if b, err := st.TotalSegmentBytes("", false); err != nil || b != 0 {
+		t.Fatalf("TotalSegmentBytes empty global = (%d, %v), want (0, nil)", b, err)
+	}
+	if b, err := st.TotalSegmentBytes("front", false); err != nil || b != 0 {
+		t.Fatalf("TotalSegmentBytes empty camera = (%d, %v), want (0, nil)", b, err)
+	}
+	if b, err := st.TotalSegmentBytes("", true); err != nil || b != 0 {
+		t.Fatalf("TotalSegmentBytes empty fallback = (%d, %v), want (0, nil)", b, err)
+	}
+	if segs, err := st.ListOldestSegments("", false); err != nil || len(segs) != 0 {
+		t.Fatalf("ListOldestSegments empty = (%+v, %v), want empty, nil", segs, err)
+	}
+
+	base := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+
+	// Insert out of chronological order, mixing cameras, states (including open), and fallback flag.
+	fixtures := []Segment{
+		{CameraID: "front", Path: "front/3.mp4", Start: base.Add(3 * time.Minute), Bytes: 300, State: segment.Open, Fallback: false},
+		{CameraID: "back", Path: "back/2.mp4", Start: base.Add(2 * time.Minute), Bytes: 200, State: segment.Closed, Fallback: true},
+		{CameraID: "front", Path: "front/1b.mp4", Start: base.Add(time.Minute), Bytes: 150, State: segment.Unfinalised, Fallback: true},
+		{CameraID: "front", Path: "front/1a.mp4", Start: base.Add(time.Minute), Bytes: 100, State: segment.Closed, Fallback: false},
+		{CameraID: "back", Path: "back/0.mp4", Start: base.Add(500 * time.Millisecond), Bytes: 50, State: segment.Damaged, Fallback: false},
+		{CameraID: "front", Path: "front/0.mp4", Start: base, Bytes: 25, State: segment.Closed, Fallback: true},
+	}
+	for _, seg := range fixtures {
+		if _, err := st.InsertSegment(seg); err != nil {
+			t.Fatalf("InsertSegment(%q): %v", seg.Path, err)
+		}
+	}
+
+	// Verify TotalSegmentBytes combinations:
+	// front total: 300 + 150 + 100 + 25 = 575; front fallback: 150 + 25 = 175
+	// back total: 200 + 50 = 250; back fallback: 200
+	// global total: 825; global fallback: 375
+	byteCases := []struct {
+		cameraID     string
+		fallbackOnly bool
+		want         int64
+	}{
+		{"front", false, 575},
+		{"front", true, 175},
+		{"back", false, 250},
+		{"back", true, 200},
+		{"", false, 825},
+		{"", true, 375},
+		{"unknown", false, 0},
+	}
+	for _, tc := range byteCases {
+		got, err := st.TotalSegmentBytes(tc.cameraID, tc.fallbackOnly)
+		if err != nil {
+			t.Fatalf("TotalSegmentBytes(%q, %v): %v", tc.cameraID, tc.fallbackOnly, err)
+		}
+		if got != tc.want {
+			t.Errorf("TotalSegmentBytes(%q, %v) = %d, want %d", tc.cameraID, tc.fallbackOnly, got, tc.want)
+		}
+	}
+
+	// Verify ListOldestSegments combinations (strict start_utc ASC, id ASC, including open segments).
+	listCases := []struct {
+		cameraID     string
+		fallbackOnly bool
+		wantPaths    []string
+	}{
+		{
+			cameraID:     "front",
+			fallbackOnly: false,
+			// front/1b.mp4 was inserted before front/1a.mp4 at the exact same timestamp, so id tie-break puts 1b before 1a.
+			wantPaths: []string{"front/0.mp4", "front/1b.mp4", "front/1a.mp4", "front/3.mp4"},
+		},
+		{
+			cameraID:     "front",
+			fallbackOnly: true,
+			wantPaths:    []string{"front/0.mp4", "front/1b.mp4"},
+		},
+		{
+			cameraID:     "",
+			fallbackOnly: false,
+			wantPaths:    []string{"front/0.mp4", "back/0.mp4", "front/1b.mp4", "front/1a.mp4", "back/2.mp4", "front/3.mp4"},
+		},
+		{
+			cameraID:     "",
+			fallbackOnly: true,
+			wantPaths:    []string{"front/0.mp4", "front/1b.mp4", "back/2.mp4"},
+		},
+	}
+	for _, tc := range listCases {
+		got, err := st.ListOldestSegments(tc.cameraID, tc.fallbackOnly)
+		if err != nil {
+			t.Fatalf("ListOldestSegments(%q, %v): %v", tc.cameraID, tc.fallbackOnly, err)
+		}
+		if len(got) != len(tc.wantPaths) {
+			t.Fatalf("ListOldestSegments(%q, %v) len = %d, want %d (%+v)", tc.cameraID, tc.fallbackOnly, len(got), len(tc.wantPaths), got)
+		}
+		for i, wp := range tc.wantPaths {
+			if got[i].Path != wp {
+				t.Errorf("ListOldestSegments(%q, %v)[%d].Path = %q, want %q", tc.cameraID, tc.fallbackOnly, i, got[i].Path, wp)
+			}
+		}
+	}
+}
