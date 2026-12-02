@@ -4,8 +4,10 @@ package rtsptest
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bluenviron/gortsplib/v5"
@@ -46,6 +48,21 @@ type Options struct {
 	// period per unit. It cannot be combined with SkipKeyframes, which removes
 	// units and would leave the times pointing at the wrong ones.
 	PTS []int64
+
+	// NoVideo serves a stream that offers no H.264 or H.265 video (an audio-only
+	// G.711 PCMA stream). Path and Codec are ignored.
+	NoVideo bool
+
+	// DelayParams strips parameter sets from the first DelayParams access units
+	// of the first pass, so keyframes arrive before parameter sets are complete.
+	DelayParams int
+
+	// CorruptDTSAt replaces the CorruptDTSAt-th access unit (1-based) of the
+	// first pass with a slice whose header cannot be parsed for decode time.
+	CorruptDTSAt int
+
+	// UDP enables UDP RTP/RTCP transport on free local ports alongside TCP.
+	UDP bool
 }
 
 // frame is one access unit to send. together marks a unit sent in the same
@@ -61,6 +78,7 @@ type Server struct {
 	srv    *gortsplib.Server
 	stream *gortsplib.ServerStream
 	mu     sync.RWMutex
+	played atomic.Bool
 	done   chan struct{}
 	wg     sync.WaitGroup
 }
@@ -82,6 +100,12 @@ func StartOn(addr, path string, codec media.Codec, fps int) (*Server, error) {
 
 // StartWith starts a server with every option available.
 func StartWith(o Options) (*Server, error) {
+	if o.Addr == "" {
+		o.Addr = "127.0.0.1:0"
+	}
+	if o.NoVideo {
+		return startNoVideo(o)
+	}
 	buf, err := os.ReadFile(o.Path)
 	if err != nil {
 		return nil, err
@@ -133,6 +157,15 @@ func StartWith(o Options) (*Server, error) {
 	s := &Server{done: make(chan struct{})}
 	s.mu.Lock()
 	s.srv = &gortsplib.Server{Handler: s, RTSPAddress: o.Addr}
+	if o.UDP {
+		rtpAddr, rtcpAddr, err := freeUDPPair()
+		if err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		s.srv.UDPRTPAddress = rtpAddr
+		s.srv.UDPRTCPAddress = rtcpAddr
+	}
 	if err = s.srv.Start(); err != nil {
 		s.mu.Unlock()
 		return nil, err
@@ -194,16 +227,65 @@ func StartWith(o Options) (*Server, error) {
 	}
 
 	s.wg.Add(1)
-	go s.play(enc, desc.Medias[0], frames, o.FPS, o.PTS != nil, clipTicks)
+	go s.play(enc, desc.Medias[0], frames, o.FPS, o.PTS != nil, clipTicks, o.Codec, o.DelayParams, o.CorruptDTSAt)
 	return s, nil
 }
 
-func (s *Server) play(enc encoder, medi *description.Media, frames []frame, fps int, stamped bool, clipTicks int64) {
+func startNoVideo(o Options) (*Server, error) {
+	s := &Server{done: make(chan struct{})}
+	s.mu.Lock()
+	s.srv = &gortsplib.Server{Handler: s, RTSPAddress: o.Addr}
+	if err := s.srv.Start(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	desc := &description.Session{Medias: []*description.Media{{
+		Type:    description.MediaTypeAudio,
+		Formats: []format.Format{&format.G711{PayloadTyp: 8, MULaw: false, SampleRate: 8000, ChannelCount: 1}},
+	}}}
+	s.stream = &gortsplib.ServerStream{Server: s.srv, Desc: desc}
+	if err := s.stream.Initialize(); err != nil {
+		s.mu.Unlock()
+		s.srv.Close()
+		return nil, err
+	}
+	s.mu.Unlock()
+	return s, nil
+}
+
+// freeUDPPair finds an even/odd pair of free local UDP ports for RTP and RTCP.
+func freeUDPPair() (rtpAddr, rtcpAddr string, err error) {
+	for range 32 {
+		c1, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			return "", "", err
+		}
+		p1 := c1.LocalAddr().(*net.UDPAddr).Port
+		p2 := p1 + 1
+		if p1%2 != 0 {
+			p2 = p1 - 1
+		}
+		c2, err := net.ListenPacket("udp4", fmt.Sprintf("127.0.0.1:%d", p2))
+		c1.Close()
+		if err != nil {
+			continue
+		}
+		c2.Close()
+		if p1%2 == 0 {
+			return fmt.Sprintf("127.0.0.1:%d", p1), fmt.Sprintf("127.0.0.1:%d", p2), nil
+		}
+		return fmt.Sprintf("127.0.0.1:%d", p2), fmt.Sprintf("127.0.0.1:%d", p1), nil
+	}
+	return "", "", fmt.Errorf("rtsptest: could not find a free UDP port pair")
+}
+
+func (s *Server) play(enc encoder, medi *description.Media, frames []frame, fps int, stamped bool, clipTicks int64, codec media.Codec, delayParams, corruptDTSAt int) {
 	defer s.wg.Done()
 	tick := time.NewTicker(time.Second / time.Duration(fps))
 	defer tick.Stop()
 	step := uint32(media.ClockRate / fps)
 	var ts uint32
+	sentAfterPlay := 0
 	for i := 0; ; i++ {
 		f := frames[i%len(frames)]
 		if !(i > 0 && frames[(i-1)%len(frames)].together) {
@@ -213,22 +295,50 @@ func (s *Server) play(enc encoder, medi *description.Media, frames []frame, fps 
 			case <-tick.C:
 			}
 		}
-		pkts, err := enc.Encode(f.au)
-		if err == nil {
-			for _, p := range pkts {
-				p.Timestamp = ts
-				if stamped {
-					// Each pass of the clip starts one clip length after the last,
-					// so the times keep rising across the loop as a camera's do.
-					p.Timestamp = uint32(int64(i/len(frames))*clipTicks + f.rel)
+		au := f.au
+		if s.played.Load() {
+			sentAfterPlay++
+		}
+		if delayParams > 0 && (!s.played.Load() || sentAfterPlay <= delayParams) {
+			au = stripParams(au, codec)
+		}
+		if corruptDTSAt > 0 && s.played.Load() && sentAfterPlay == corruptDTSAt {
+			// Include a truncated SPS alongside a non-IDR slice so DTSExtractor
+			// fails to parse it without altering the stream's saved parameters.
+			if codec == media.H265 {
+				au = [][]byte{{33 << 1, 1, 0xff}, {1 << 1, 1, 0x00}}
+			} else {
+				au = [][]byte{{0x67, 0xff}, {0x41, 0x00}}
+			}
+		}
+		if len(au) > 0 {
+			pkts, err := enc.Encode(au)
+			if err == nil {
+				for _, p := range pkts {
+					p.Timestamp = ts
+					if stamped {
+						// Each pass of the clip starts one clip length after the last,
+						// so the times keep rising across the loop as a camera's do.
+						p.Timestamp = uint32(int64(i/len(frames))*clipTicks + f.rel)
+					}
+					_ = s.stream.WritePacketRTP(medi, p)
 				}
-				_ = s.stream.WritePacketRTP(medi, p)
 			}
 		}
 		if !f.together {
 			ts += step
 		}
 	}
+}
+
+func stripParams(au [][]byte, codec media.Codec) [][]byte {
+	var kept [][]byte
+	for _, n := range au {
+		if !isParam(n, codec) {
+			kept = append(kept, n)
+		}
+	}
+	return kept
 }
 
 // Addr is the address the server listens on, as host:port.
@@ -388,5 +498,6 @@ func (s *Server) OnSetup(_ *gortsplib.ServerHandlerOnSetupCtx) (*base.Response, 
 
 // OnPlay implements gortsplib.ServerHandlerOnPlay.
 func (s *Server) OnPlay(_ *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
+	s.played.Store(true)
 	return &base.Response{StatusCode: base.StatusOK}, nil
 }

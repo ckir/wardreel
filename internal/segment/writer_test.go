@@ -488,7 +488,7 @@ func TestGroupIsKeptWhenClosingTheOldFileFails(t *testing.T) {
 
 // shortFile fails a write part-way, once, as a disc that fills up does.
 type shortFile struct {
-	file
+	File
 	left       int  // bytes still accepted before the failure; negative once it has happened
 	noTruncate bool // the file cannot be cut back either
 	noRewind   bool // nor can writing be moved back to an earlier place
@@ -498,14 +498,14 @@ func (s *shortFile) Seek(offset int64, whence int) (int64, error) {
 	if s.noRewind && s.left < 0 && whence == io.SeekStart {
 		return 0, errors.New("cannot seek")
 	}
-	return s.file.Seek(offset, whence)
+	return s.File.Seek(offset, whence)
 }
 
 func (s *shortFile) Truncate(size int64) error {
 	if s.noTruncate {
 		return errors.New("cannot truncate")
 	}
-	return s.file.Truncate(size)
+	return s.File.Truncate(size)
 }
 
 func (s *shortFile) Write(b []byte) (int, error) {
@@ -513,9 +513,9 @@ func (s *shortFile) Write(b []byte) (int, error) {
 		if s.left >= 0 {
 			s.left -= len(b)
 		}
-		return s.file.Write(b)
+		return s.File.Write(b)
 	}
-	n, _ := s.file.Write(b[:s.left])
+	n, _ := s.File.Write(b[:s.left])
 	s.left = -1
 	return n, errors.New("no space left")
 }
@@ -530,7 +530,7 @@ func TestPartlyWrittenFragmentIsRemoved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.f = &shortFile{file: w.f, left: 20}
+	w.f = &shortFile{File: w.f, left: 20}
 	if err = w.WriteGOP(p, gop(media.ClockRate, 10), 0, false); err == nil {
 		t.Fatal("no error for a write that failed part-way")
 	}
@@ -561,7 +561,7 @@ func TestDamageIsReportedWhenAFragmentCannotBeRemoved(t *testing.T) {
 	w, infos := newWriter(t, time.Minute)
 	p := testParams(t)
 	put(t, w, p, gop(0, 10))
-	w.f = &shortFile{file: w.f, left: 20, noTruncate: true}
+	w.f = &shortFile{File: w.f, left: 20, noTruncate: true}
 	if err := w.WriteGOP(p, gop(media.ClockRate, 10), 0, false); err == nil {
 		t.Fatal("no error for a write that failed part-way")
 	}
@@ -651,7 +651,7 @@ func TestDamageIsReportedWhenWritingCannotBeMovedBack(t *testing.T) {
 	w, infos := newWriter(t, time.Minute)
 	p := testParams(t)
 	put(t, w, p, gop(0, 10))
-	w.f = &shortFile{file: w.f, left: 20, noRewind: true}
+	w.f = &shortFile{File: w.f, left: 20, noRewind: true}
 	if err := w.WriteGOP(p, gop(media.ClockRate, 10), 0, false); err == nil {
 		t.Fatal("no error for a write that failed part-way")
 	}

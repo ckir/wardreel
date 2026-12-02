@@ -45,6 +45,9 @@ var writeGroup = func(w *segment.Writer, g ringbuf.GOP) error {
 	return w.WriteGOP(g.Params, g.Units, g.NextDTS, g.HasNext)
 }
 
+// openSegmentFile is set by tests to wrap segment files opened by Run.
+var openSegmentFile func(path string) (segment.File, error)
+
 // stableAfter is how long video must have been arriving for the reconnect
 // delay to start again from RetryMin.
 const stableAfter = 10 * time.Second
@@ -147,7 +150,7 @@ func Run(ctx context.Context, o Options) error {
 	// One camera: at most twice that many segments wait to be finalised.
 	fin := newFinaliser(2, o.OnSegment, log)
 	w := &segment.Writer{Dir: o.Dir, Camera: o.Camera, MaxLen: o.SegmentLen, OnClose: fin.add,
-		Wall: wallClock(time.Now, clock)}
+		Wall: wallClock(time.Now, clock), OpenFile: openSegmentFile}
 
 	// failure is the most recent write or close that failed, kept until a
 	// later group is written. What is left of it when the recorder stops is

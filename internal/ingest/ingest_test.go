@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -439,5 +440,145 @@ func TestPictureKindFollowsTheSharedRule(t *testing.T) {
 		if p, k := pictureKind(c.au, c.codec); p != c.picture || k != c.key {
 			t.Errorf("%s: picture %v, key %v; want %v, %v", c.name, p, k, c.picture, c.key)
 		}
+	}
+}
+
+// A stream that offers neither H.264 nor H.265 video fails at once with ErrNoVideo.
+func TestNoVideoReturnsErrNoVideo(t *testing.T) {
+	srv, err := rtsptest.StartWith(rtsptest.Options{NoVideo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	c := &collector{}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = RunOnce(ctx, Config{URL: srv.URL(), Clock: func() time.Duration { return 0 }}, c)
+	if !errors.Is(err, ErrNoVideo) {
+		t.Fatalf("RunOnce = %v, want ErrNoVideo", err)
+	}
+	if len(c.units) != 0 {
+		t.Fatalf("pushed %d units for a stream with no video", len(c.units))
+	}
+}
+
+// A decode-time error in mid-stream reports the drop through OnDrop, discards
+// pictures until the next keyframe, and then resumes cleanly.
+func TestDecodeTimeErrorMidStreamDropsAndRecovers(t *testing.T) {
+	clip := testclip.Make(t, media.H264)
+	// Clip is 10 fps with a keyframe every 10 frames. Corrupt frame 15 so at
+	// least one clean group arrives before the error and another after it.
+	srv, err := rtsptest.StartWith(rtsptest.Options{
+		Path:         clip,
+		Codec:        media.H264,
+		FPS:          10,
+		CorruptDTSAt: 15,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	c := &collector{}
+	var mu sync.Mutex
+	var drops []string
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	start := time.Now()
+	err = RunOnce(ctx, Config{
+		URL:   srv.URL(),
+		Clock: func() time.Duration { return time.Since(start) },
+		OnDrop: func(reason string) {
+			mu.Lock()
+			drops = append(drops, reason)
+			mu.Unlock()
+		},
+	}, c)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RunOnce = %v, want deadline", err)
+	}
+	mu.Lock()
+	gotDrops := append([]string(nil), drops...)
+	mu.Unlock()
+	if len(gotDrops) == 0 || !strings.HasPrefix(gotDrops[0], "decode time:") {
+		t.Fatalf("drops = %v, want at least one 'decode time:' drop", gotDrops)
+	}
+	// After the drop, playback must resume on a keyframe and keep delivering units.
+	keyframes := 0
+	for _, u := range c.units {
+		if u.Keyframe {
+			keyframes++
+		}
+	}
+	if keyframes < 2 || len(c.units) < 15 {
+		t.Fatalf("got %d units and %d keyframes; want recovery after drop", len(c.units), keyframes)
+	}
+}
+
+// Keyframes that arrive before the parameter sets are complete are skipped;
+// delivery begins only once both parameter sets and a keyframe have arrived.
+func TestKeyframeBeforeParamsCompleteIsSkipped(t *testing.T) {
+	clip := testclip.Make(t, media.H264)
+	// Strip parameter sets from the first 12 frames (covering the first keyframe).
+	srv, err := rtsptest.StartWith(rtsptest.Options{
+		Path:        clip,
+		Codec:       media.H264,
+		FPS:         10,
+		DelayParams: 12,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	c := &collector{}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	start := time.Now()
+	err = RunOnce(ctx, Config{URL: srv.URL(), Clock: func() time.Duration { return time.Since(start) }}, c)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RunOnce = %v, want deadline", err)
+	}
+	if len(c.params) == 0 || !c.params[0].Complete() {
+		t.Fatalf("params = %+v, want complete params", c.params)
+	}
+	if len(c.units) == 0 || !c.units[0].Keyframe {
+		t.Fatalf("units = %d, first keyframe = %v", len(c.units), len(c.units) > 0 && c.units[0].Keyframe)
+	}
+	// First delivered picture must arrive after the delayed-params window (~1.2 s).
+	if c.units[0].Arrival < 900*time.Millisecond {
+		t.Fatalf("first unit arrived at %v, before parameter sets were sent", c.units[0].Arrival)
+	}
+}
+
+// A session over UDP delivers pictures cleanly.
+func TestSessionOverUDPDeliversPictures(t *testing.T) {
+	clip := testclip.Make(t, media.H264)
+	srv, err := rtsptest.StartWith(rtsptest.Options{
+		Path:  clip,
+		Codec: media.H264,
+		FPS:   10,
+		UDP:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	c := &collector{}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	err = RunOnce(ctx, Config{
+		URL:   srv.URL(),
+		UDP:   true,
+		Clock: func() time.Duration { return time.Since(start) },
+	}, c)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RunOnce = %v, want deadline", err)
+	}
+	if len(c.units) < 10 || !c.units[0].Keyframe {
+		t.Fatalf("UDP delivered %d units (first keyframe %v), want at least 10", len(c.units), len(c.units) > 0 && c.units[0].Keyframe)
 	}
 }

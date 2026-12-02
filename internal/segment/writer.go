@@ -110,9 +110,9 @@ type Info struct {
 // remove deletes a file. Tests replace it to make a deletion fail.
 var remove = os.Remove
 
-// file is what the writer needs of the open segment file. It is an *os.File
-// except in tests that make a write fail.
-type file interface {
+// File is what the writer needs of the open segment file. It is an *os.File
+// except in tests that make a write or truncate fail.
+type File interface {
 	io.WriteSeeker
 	Truncate(size int64) error
 	Close() error
@@ -138,7 +138,11 @@ type Writer struct {
 	// MinSlot to MaxSlot. Zero means DefaultSlot(MaxLen).
 	Slot int64
 
-	f            file
+	// OpenFile opens a newly created segment file. Nil uses os.OpenFile;
+	// tests set it to inject write or truncate failures.
+	OpenFile func(path string) (File, error)
+
+	f            File
 	info         Info
 	params       media.Params
 	startArrival time.Duration
@@ -302,7 +306,13 @@ func (w *Writer) open(p media.Params, first media.Unit) error {
 		name += "-fb"
 	}
 	path := filepath.Join(dir, name+".mp4")
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+	var f File
+	var err error
+	if w.OpenFile != nil {
+		f, err = w.OpenFile(path)
+	} else {
+		f, err = os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+	}
 	if err != nil {
 		return fmt.Errorf("segment: %w", err)
 	}
