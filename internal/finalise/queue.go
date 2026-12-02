@@ -316,6 +316,7 @@ func (q *Queue) run() {
 			if len(q.fresh) == 0 {
 				q.fresh = nil
 			}
+			q.activePath = item.Path
 			q.mu.Unlock()
 			q.processFresh(item)
 			continue
@@ -332,6 +333,7 @@ func (q *Queue) run() {
 				q.background = nil
 			}
 			delete(q.bgSet, filepath.Clean(path))
+			q.activePath = path
 			q.mu.Unlock()
 			q.processBackground(path)
 			continue
@@ -362,22 +364,25 @@ func (q *Queue) newTryContext() (ctx context.Context, cancel context.CancelFunc,
 	return ctx, cancel, cleanup
 }
 
+func (q *Queue) clearActivePath() {
+	q.mu.Lock()
+	q.activePath = ""
+	q.mu.Unlock()
+}
+
 func (q *Queue) processFresh(info segment.Info) {
+	var clearOnce sync.Once
+	clearActive := func() {
+		clearOnce.Do(q.clearActivePath)
+	}
+	defer clearActive()
+
 	if q.opts.CheckStorage != nil {
 		if err := q.opts.CheckStorage(); err != nil {
 			q.opts.Log.Warn("storage missing; skipping finalise", "path", info.Path, "err", err)
 			return
 		}
 	}
-
-	q.mu.Lock()
-	q.activePath = info.Path
-	q.mu.Unlock()
-	defer func() {
-		q.mu.Lock()
-		q.activePath = ""
-		q.mu.Unlock()
-	}()
 
 	setMode, release, ok := q.leases.TryBeginFinalise(info.Path)
 	if !ok {
@@ -389,6 +394,7 @@ func (q *Queue) processFresh(info segment.Info) {
 		return
 	}
 	defer release()
+	defer clearActive()
 
 	tryCtx, cancelTry, cleanupTry := q.newTryContext()
 	defer cleanupTry()
@@ -427,6 +433,12 @@ func (q *Queue) processFresh(info segment.Info) {
 }
 
 func (q *Queue) processBackground(path string) {
+	var clearOnce sync.Once
+	clearActive := func() {
+		clearOnce.Do(q.clearActivePath)
+	}
+	defer clearActive()
+
 	if q.opts.CheckStorage != nil {
 		if err := q.opts.CheckStorage(); err != nil {
 			q.opts.Log.Warn("storage missing; skipping recovery", "path", path, "err", err)
@@ -434,21 +446,13 @@ func (q *Queue) processBackground(path string) {
 		}
 	}
 
-	q.mu.Lock()
-	q.activePath = path
-	q.mu.Unlock()
-	defer func() {
-		q.mu.Lock()
-		q.activePath = ""
-		q.mu.Unlock()
-	}()
-
 	setMode, release, ok := q.leases.TryBeginFinalise(path)
 	if !ok {
 		q.opts.Log.Debug("segment busy; skipping recovery", "path", path)
 		return
 	}
 	defer release()
+	defer clearActive()
 
 	if q.shutdownCancelled.Load() {
 		return

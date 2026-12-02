@@ -39,6 +39,14 @@ const (
 
 // CameraController provides the retention engine with live open-segment status
 // and continuous-fallback pause/resume controls.
+//
+// Lock-ordering contract: callers holding Machine.writeMu (such as
+// segment.Writer.BeforeCreate invoking Runner.CheckFloor) must ensure
+// fallback && IsFallbackPausedAtFloor() aborts both before CheckFloor (enforced
+// by recorder.NewMachine) and after CheckFloor (before inserting a DB row or
+// creating a -fb.mp4 file when Step 5 paused fallback and Step 6 freed normal
+// space), because PauseAllContinuousFallback may acquire Machine.writeMu when
+// discarding an open fallback segment.
 type CameraController interface {
 	IsOpenSegment(path string) bool
 	PauseAllContinuousFallback() (closedPaths []string, pausedCount int)
@@ -159,15 +167,27 @@ func (r *Runner) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-retTicker.C:
-			if err := r.RunOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			if err := r.RunOnce(ctx); err != nil && ctx.Err() == nil {
 				r.log.Warn("retention: periodic run failed", "err", err)
 			}
 		case <-floorTicker.C:
-			if err := r.CheckFloor(ctx); err != nil && !errors.Is(err, ErrFloorReached) && !errors.Is(err, context.Canceled) {
+			if err := r.CheckFloor(ctx); err != nil && !errors.Is(err, ErrFloorReached) && ctx.Err() == nil {
 				r.log.Warn("retention: floor check failed", "err", err)
 			}
 		}
 	}
+}
+
+const maxAgeDurationSec = math.MaxInt64 / int64(time.Second)
+
+func ageDuration(sec int64) time.Duration {
+	if sec <= 0 {
+		return 0
+	}
+	if sec > maxAgeDurationSec {
+		sec = maxAgeDurationSec
+	}
+	return time.Duration(sec) * time.Second
 }
 
 func (r *Runner) effectiveFree(storageDir string) (uint64, error) {
@@ -225,9 +245,6 @@ func (r *Runner) deleteSegment(ctx context.Context, seg store.Segment, forceFall
 			defer release()
 		}
 	} else {
-		if r.queue != nil {
-			r.queue.RemovePending(seg.Path)
-		}
 		if r.leases != nil {
 			release, err := r.leases.BeginDelete(ctx, seg.Path)
 			if err != nil {
@@ -238,6 +255,9 @@ func (r *Runner) deleteSegment(ctx context.Context, seg store.Segment, forceFall
 			}
 			defer release()
 		}
+		if r.queue != nil {
+			r.queue.RemovePending(seg.Path)
+		}
 	}
 
 	return r.removeAndDeleteRow(seg.Path), nil
@@ -246,9 +266,6 @@ func (r *Runner) deleteSegment(ctx context.Context, seg store.Segment, forceFall
 func (r *Runner) deleteClosedFallbackPath(ctx context.Context, path string) error {
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if r.queue != nil {
-		r.queue.RemovePending(path)
 	}
 	if r.leases != nil {
 		release, err := r.leases.BeginDelete(ctx, path)
@@ -260,6 +277,9 @@ func (r *Runner) deleteClosedFallbackPath(ctx context.Context, path string) erro
 			return nil
 		}
 		defer release()
+	}
+	if r.queue != nil {
+		r.queue.RemovePending(path)
 	}
 	r.removeAndDeleteRow(path)
 	return nil
@@ -298,7 +318,7 @@ func (r *Runner) runOnceLocked(ctx context.Context) error {
 	for _, cam := range cams {
 		fbAge := DefaultFallbackMaxAge
 		if cam.FallbackMaxAgeSec > 0 {
-			fbAge = time.Duration(cam.FallbackMaxAgeSec) * time.Second
+			fbAge = ageDuration(cam.FallbackMaxAgeSec)
 		}
 		cutoff := now.Add(-fbAge)
 		fbSegs, err := r.store.ListOldestSegments(cam.ID, true)
@@ -331,7 +351,7 @@ func (r *Runner) runOnceLocked(ctx context.Context) error {
 		if cam.RetentionMaxAgeSec <= 0 {
 			continue
 		}
-		cutoff := now.Add(-time.Duration(cam.RetentionMaxAgeSec) * time.Second)
+		cutoff := now.Add(-ageDuration(cam.RetentionMaxAgeSec))
 		segs, err := r.store.ListOldestSegments(cam.ID, false)
 		if err != nil {
 			return err
@@ -385,9 +405,13 @@ func (r *Runner) runOnceLocked(ctx context.Context) error {
 		if r.cameras != nil && r.cameras.HasPausedFallback() {
 			eff, err := r.effectiveFree(settings.StorageDir)
 			if err == nil && eff >= floor && eff-floor >= r.resumeMargin {
+				r.log.Info("retention: resuming paused continuous fallback", "effective_free", eff, "floor", floor, "resume_margin", r.resumeMargin)
 				r.cameras.ResumePausedFallback()
 			}
 		}
+	} else if r.cameras != nil && r.cameras.HasPausedFallback() {
+		r.log.Info("retention: resuming paused continuous fallback (no floor configured)")
+		r.cameras.ResumePausedFallback()
 	}
 
 	// Event pruning per camera.
@@ -395,7 +419,7 @@ func (r *Runner) runOnceLocked(ctx context.Context) error {
 		if cam.RetentionMaxAgeSec <= 0 {
 			continue
 		}
-		cutoff := now.Add(-time.Duration(cam.RetentionMaxAgeSec) * time.Second)
+		cutoff := now.Add(-ageDuration(cam.RetentionMaxAgeSec))
 		if _, err := r.store.DeleteEventsBefore(cam.ID, cutoff); err != nil {
 			return err
 		}
@@ -459,8 +483,12 @@ func (r *Runner) enforceFloorLocked(ctx context.Context, storageDir string, floo
 		return err
 	}
 	if r.cameras != nil {
-		closedPaths, _ := r.cameras.PauseAllContinuousFallback()
+		closedPaths, pausedCount := r.cameras.PauseAllContinuousFallback()
+		r.log.Warn("retention: paused continuous fallback at storage floor", "paused_cameras", pausedCount, "closed_open_segments", len(closedPaths))
 		for _, p := range closedPaths {
+			if p == "" {
+				continue
+			}
 			if err := r.deleteClosedFallbackPath(ctx, p); err != nil {
 				return err
 			}
@@ -504,8 +532,14 @@ func (r *Runner) enforceFloorLocked(ctx context.Context, storageDir string, floo
 // CheckFloor performs a fast free-space floor check (used every 10s and before
 // creating a new segment). If effective free space is at or below the floor, it
 // runs full retention and returns ErrFloorReached if space remains at/below
-// floor. If paused fallback cameras can safely resume (free >= floor + margin),
-// it resumes them.
+// floor. If paused fallback cameras can safely resume (free >= floor + margin,
+// or when MinFreeBytes <= 0), it resumes them.
+//
+// Callers holding Machine.writeMu (such as segment.Writer.BeforeCreate) must
+// ensure fallback && IsFallbackPausedAtFloor() aborts both before CheckFloor
+// (enforced by recorder.NewMachine) and after CheckFloor (before inserting a DB
+// row or creating a -fb.mp4 file when Step 5 paused fallback and Step 6 freed
+// normal space).
 func (r *Runner) CheckFloor(ctx context.Context) error {
 	r.runMu.Lock()
 	defer r.runMu.Unlock()
@@ -524,6 +558,10 @@ func (r *Runner) CheckFloor(ctx context.Context) error {
 		return err
 	}
 	if settings.MinFreeBytes <= 0 {
+		if r.cameras != nil && r.cameras.HasPausedFallback() {
+			r.log.Info("retention: resuming paused continuous fallback (no floor configured)")
+			r.cameras.ResumePausedFallback()
+		}
 		return nil
 	}
 
@@ -545,6 +583,7 @@ func (r *Runner) CheckFloor(ctx context.Context) error {
 			return ErrFloorReached
 		}
 	} else if r.cameras != nil && r.cameras.HasPausedFallback() && eff-floor >= r.resumeMargin {
+		r.log.Info("retention: resuming paused continuous fallback", "effective_free", eff, "floor", floor, "resume_margin", r.resumeMargin)
 		r.cameras.ResumePausedFallback()
 	}
 

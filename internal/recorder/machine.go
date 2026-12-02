@@ -15,6 +15,12 @@ import (
 	"github.com/ckir/wardreel/internal/segment"
 )
 
+// ErrFallbackPausedAtFloor is returned by the wrapped Writer.BeforeCreate hook
+// when continuous fallback is paused at the storage floor, aborting segment
+// creation before invoking the caller's floor check (preventing writeMu<->runMu
+// deadlocks).
+var ErrFallbackPausedAtFloor = errors.New("recorder: fallback paused at free-space floor")
+
 // Recording and fallback modes.
 const (
 	ModeContinuous     = "continuous"
@@ -43,8 +49,9 @@ type Config struct {
 	PreTrigger   time.Duration
 	PostTrigger  time.Duration
 	LagBound     time.Duration
-	// Writer is required. Writer.OnClose must be configured before calling
-	// NewMachine because NewMachine wraps it to track open-segment state.
+	// Writer is required. Both Writer.OnClose and Writer.BeforeCreate must be
+	// configured before calling NewMachine because NewMachine wraps them to
+	// track open-segment state and enforce floor-pause guards.
 	Writer *segment.Writer
 	Now    func() time.Time
 }
@@ -99,7 +106,8 @@ type Machine struct {
 }
 
 // NewMachine constructs and validates a per-camera recording Machine.
-// cfg.Writer.OnClose must already be set before calling NewMachine.
+// Both cfg.Writer.OnClose and cfg.Writer.BeforeCreate must already be set
+// before calling NewMachine.
 func NewMachine(cfg Config) (*Machine, error) {
 	if cfg.Writer == nil {
 		return nil, fmt.Errorf("recorder: Writer is required")
@@ -160,6 +168,19 @@ func NewMachine(cfg Config) (*Machine, error) {
 		if origOnClose != nil {
 			origOnClose(info)
 		}
+	}
+
+	// Abort fallback segment creation immediately when already paused at the
+	// floor before invoking origBeforeCreate (which may call Runner.CheckFloor).
+	origBeforeCreate := cfg.Writer.BeforeCreate
+	cfg.Writer.BeforeCreate = func(path string, start time.Time, fallback bool) error {
+		if fallback && m.IsFallbackPausedAtFloor() {
+			return ErrFallbackPausedAtFloor
+		}
+		if origBeforeCreate != nil {
+			return origBeforeCreate(path, start, fallback)
+		}
+		return nil
 	}
 
 	return m, nil

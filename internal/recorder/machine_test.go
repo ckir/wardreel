@@ -630,15 +630,7 @@ func TestRecorderBeforeCreateReentrancy(t *testing.T) {
 	w, infos := newTestWriter(t)
 	w.MaxLen = 2 * time.Second
 
-	m, err := NewMachine(Config{
-		Mode:         ModeMotion,
-		FallbackMode: FallbackContinuous,
-		Writer:       w,
-	})
-	if err != nil {
-		t.Fatalf("NewMachine failed: %v", err)
-	}
-
+	var m *Machine
 	var beforeCalls int
 	var pauseOnSecond bool
 	w.BeforeCreate = func(path string, start time.Time, fallback bool) error {
@@ -661,6 +653,16 @@ func TestRecorderBeforeCreateReentrancy(t *testing.T) {
 			return errors.New("at storage floor")
 		}
 		return nil
+	}
+
+	var err error
+	m, err = NewMachine(Config{
+		Mode:         ModeMotion,
+		FallbackMode: FallbackContinuous,
+		Writer:       w,
+	})
+	if err != nil {
+		t.Fatalf("NewMachine failed: %v", err)
 	}
 
 	if err := m.SetMotionAvailable(false, "ffmpeg missing"); err != nil {
@@ -688,6 +690,15 @@ func TestRecorderBeforeCreateReentrancy(t *testing.T) {
 	}
 	if _, open := w.OpenPath(); open {
 		t.Fatal("expected no open segment after BeforeCreate rejected rotation")
+	}
+
+	// Directly invoking w.BeforeCreate while floor-paused must return
+	// ErrFallbackPausedAtFloor without invoking origBeforeCreate.
+	if err := w.BeforeCreate(filepath.Join(w.Dir, "skip-fb.mp4"), testEpoch, true); !errors.Is(err, ErrFallbackPausedAtFloor) {
+		t.Fatalf("BeforeCreate while floor-paused = %v, want ErrFallbackPausedAtFloor", err)
+	}
+	if beforeCalls != 2 {
+		t.Fatalf("origBeforeCreate should not run when floor-paused; calls = %d", beforeCalls)
 	}
 }
 

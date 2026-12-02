@@ -2,9 +2,11 @@ package retention
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,6 +16,9 @@ import (
 	"time"
 
 	"github.com/ckir/wardreel/internal/finalise"
+	"github.com/ckir/wardreel/internal/media"
+	"github.com/ckir/wardreel/internal/recorder"
+	"github.com/ckir/wardreel/internal/ringbuf"
 	"github.com/ckir/wardreel/internal/segment"
 	"github.com/ckir/wardreel/internal/store"
 )
@@ -862,4 +867,527 @@ func (c *openCheckHookCameras) IsOpenSegment(path string) bool {
 		c.onIsOpen(path)
 	}
 	return c.mockCameras.IsOpenSegment(path)
+}
+
+type machineController struct {
+	m *recorder.Machine
+}
+
+func (c *machineController) IsOpenSegment(path string) bool {
+	return c.m.IsOpenSegment(path)
+}
+
+func (c *machineController) PauseAllContinuousFallback() ([]string, int) {
+	closedPath, paused, err := c.m.PauseFallbackAtFloor()
+	if err != nil {
+		return nil, 0
+	}
+	var paths []string
+	if closedPath != "" {
+		paths = append(paths, closedPath)
+	}
+	if paused {
+		return paths, 1
+	}
+	return paths, 0
+}
+
+func (c *machineController) ResumePausedFallback() {
+	c.m.ResumeFallbackFromFloor()
+}
+
+func (c *machineController) HasPausedFallback() bool {
+	return c.m.IsFallbackPausedAtFloor()
+}
+
+func (c *machineController) AnyRecordingNormally() bool {
+	return c.m.IsRecordingNormally()
+}
+
+func testH264Params(t *testing.T) media.Params {
+	t.Helper()
+	sps, err := hex.DecodeString("6764000bacb202833f3e022000000300200000030281e28549")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pps, err := hex.DecodeString("68ebc3cb22c0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return media.Params{Codec: media.H264, SPS: sps, PPS: pps}
+}
+
+func makeTestGOP(p media.Params, startSec int) ringbuf.GOP {
+	const frames = 10
+	const stepTicks = media.ClockRate / 5
+	const stepDur = 200 * time.Millisecond
+
+	startArrival := time.Duration(startSec) * time.Second
+	startDTS := int64(startSec) * media.ClockRate
+	units := make([]media.Unit, frames)
+	for i := range frames {
+		nalu := []byte{0x41, 0x9a, 0x00}
+		if i == 0 {
+			nalu = []byte{0x65, 0x88, 0x80}
+		}
+		units[i] = media.Unit{
+			Arrival:  startArrival + time.Duration(i)*stepDur,
+			PTS:      startDTS + int64(i)*stepTicks,
+			DTS:      startDTS + int64(i)*stepTicks,
+			NALUs:    [][]byte{nalu},
+			Keyframe: i == 0,
+		}
+	}
+	return ringbuf.GOP{
+		Params:  p,
+		Units:   units,
+		NextDTS: int64(startSec+2) * media.ClockRate,
+		HasNext: true,
+	}
+}
+
+func TestRetentionMachineRotateConcurrentStep5NoDeadlock(t *testing.T) {
+	storageDir := t.TempDir()
+	epoch := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	st := openTestStore(t, storageDir, 1000)
+
+	if err := st.CreateCamera(store.Camera{ID: "cam1", Name: "Cam 1", Enabled: true}, nil); err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	p := testH264Params(t)
+	var m *recorder.Machine
+	var runner *Runner
+	var diskFree atomic.Uint64
+	diskFree.Store(200) // at floor (<= 1000)
+
+	w := &segment.Writer{
+		Dir:    storageDir,
+		Camera: "cam1",
+		MaxLen: 2 * time.Second,
+		Wall:   func(arrival time.Duration) time.Time { return epoch.Add(arrival) },
+		BeforeCreate: func(path string, segStart time.Time, fallback bool) error {
+			err := runner.CheckFloor(context.Background())
+			if err != nil && !errors.Is(err, ErrFloorReached) {
+				return err
+			}
+			if fallback && m.IsFallbackPausedAtFloor() {
+				return recorder.ErrFallbackPausedAtFloor
+			}
+			_, insErr := st.InsertSegment(store.Segment{
+				CameraID: "cam1",
+				Path:     path,
+				Start:    segStart,
+				State:    segment.Open,
+				Fallback: fallback,
+			})
+			return insErr
+		},
+		OnClose: func(info segment.Info) {
+			_ = st.UpdateSegment(info.Path, segment.Closed, info.Duration, true, info.Bytes, false)
+		},
+	}
+
+	var err error
+	m, err = recorder.NewMachine(recorder.Config{
+		Mode:         recorder.ModeMotion,
+		FallbackMode: recorder.FallbackContinuous,
+		Writer:       w,
+		Now:          func() time.Time { return epoch },
+	})
+	if err != nil {
+		t.Fatalf("NewMachine: %v", err)
+	}
+	defer func() { _ = m.Close() }()
+
+	runner, err = NewRunner(Options{
+		Store:   st,
+		Leases:  finalise.NewLeaseManager(),
+		Cameras: &machineController{m: m},
+		FreeSpace: func(string) (uint64, error) {
+			return diskFree.Load(), nil
+		},
+		Now: func() time.Time { return epoch },
+		Log: discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	if err := m.SetMotionAvailable(false, "motion lost"); err != nil {
+		t.Fatalf("SetMotionAvailable: %v", err)
+	}
+
+	// Deterministic interleaving: hold Machine.writeMu inside OnGOP rotation while
+	// RunOnce Step 5 concurrently invokes PauseFallbackAtFloor() (blocking on writeMu),
+	// then proceed to BeforeCreate -> CheckFloor (which must abort via ErrFallbackPausedAtFloor
+	// without touching Runner.runMu).
+	const rounds = 20
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := range rounds {
+				m.ResumeFallbackFromFloor()
+				_ = m.OnGOP(makeTestGOP(p, i*2))
+				_ = m.OnGOP(makeTestGOP(p, i*2+2))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range rounds {
+				_ = runner.RunOnce(context.Background())
+			}
+		}()
+		wg.Wait()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("deadlock detected between Machine.writeMu and Runner.runMu")
+	}
+
+	// Final Step 5 pause must succeed and leave no open fallback segment behind.
+	if err := runner.RunOnce(context.Background()); err != nil {
+		t.Fatalf("final RunOnce: %v", err)
+	}
+	if !m.IsFallbackPausedAtFloor() {
+		t.Fatalf("expected machine to be paused at floor after final RunOnce")
+	}
+	if openPath, open := w.OpenPath(); open {
+		t.Fatalf("expected no open fallback segment after floor pause, got %s", openPath)
+	}
+}
+
+func TestRetentionSkipsPendingFinalisingRecoveryAndDeleteLease(t *testing.T) {
+	storageDir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	st := openTestStore(t, storageDir, 0)
+
+	if err := st.CreateCamera(store.Camera{
+		ID:                 "cam1",
+		Name:               "Cam 1",
+		Enabled:            true,
+		RetentionMaxAgeSec: 3600,
+	}, nil); err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	expired := now.Add(-2 * time.Hour)
+	segBgPending := createSegFile(t, st, storageDir, "cam1", "bg_pending.mp4", expired, 100, segment.Unfinalised, false)
+	segFinalising := createSegFile(t, st, storageDir, "cam1", "finalising.mp4", expired.Add(time.Minute), 100, segment.Unfinalised, false)
+	segRecovery := createSegFile(t, st, storageDir, "cam1", "recovery.mp4", expired.Add(2*time.Minute), 100, segment.Unfinalised, false)
+	segDeleting := createSegFile(t, st, storageDir, "cam1", "deleting.mp4", expired.Add(3*time.Minute), 100, segment.Unfinalised, false)
+	segIdleUnfin := createSegFile(t, st, storageDir, "cam1", "idle_unfin.mp4", expired.Add(4*time.Minute), 100, segment.Unfinalised, false)
+	segDamaged := createSegFile(t, st, storageDir, "cam1", "damaged.mp4", expired.Add(5*time.Minute), 100, segment.Damaged, false)
+
+	leases := finalise.NewLeaseManager()
+	blockQueue := make(chan struct{})
+	queueBlocked := make(chan struct{})
+	q := finalise.New(finalise.Options{
+		Store:  st,
+		Leases: leases,
+		Limit:  10,
+		FinaliseFresh: func(ctx context.Context, path string, r *segment.Record, free segment.FreeSpace) error {
+			close(queueBlocked)
+			<-blockQueue
+			return nil
+		},
+		Now: func() time.Time { return now },
+		Log: discardLogger(),
+	})
+	defer func() {
+		close(blockQueue)
+		q.Stop(2 * time.Second)
+	}()
+
+	// Block the single queue worker with a dummy fresh segment so segBgPending stays in q.background.
+	blocker := createSegFile(t, st, storageDir, "cam1", "blocker.mp4", now.Add(-time.Minute), 100, segment.Open, false)
+	q.AddFresh(segment.Info{Path: blocker.Path, Bytes: 100, Duration: time.Second, State: segment.Open, Record: &segment.Record{}})
+	<-queueBlocked
+	q.EnqueueRecovery([]string{segBgPending.Path})
+
+	_, relFin, ok := leases.TryBeginFinalise(segFinalising.Path)
+	if !ok {
+		t.Fatalf("TryBeginFinalise failed")
+	}
+	defer relFin()
+
+	leases.MarkRecovery(segRecovery.Path)
+	defer leases.ClearRecovery(segRecovery.Path)
+
+	relDel, err := leases.BeginDelete(context.Background(), segDeleting.Path)
+	if err != nil {
+		t.Fatalf("BeginDelete failed: %v", err)
+	}
+	defer relDel()
+
+	runner, err := NewRunner(Options{
+		Store:  st,
+		Leases: leases,
+		Queue:  q,
+		Now:    func() time.Time { return now },
+		Log:    discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	if err := runner.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+
+	// Protected segments must remain in DB and on disk.
+	for _, kept := range []store.Segment{segBgPending, segFinalising, segRecovery, segDeleting} {
+		if _, err := st.GetSegmentByPath(kept.Path); err != nil {
+			t.Fatalf("expected protected segment %s in DB: %v", kept.Path, err)
+		}
+		if _, err := os.Stat(kept.Path); err != nil {
+			t.Fatalf("expected protected segment %s on disk: %v", kept.Path, err)
+		}
+	}
+
+	// Idle unfinalised and damaged segments must be deleted.
+	for _, gone := range []store.Segment{segIdleUnfin, segDamaged} {
+		if _, err := st.GetSegmentByPath(gone.Path); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected %s deleted from DB, got %v", gone.Path, err)
+		}
+		if _, err := os.Stat(gone.Path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s deleted from disk, got %v", gone.Path, err)
+		}
+	}
+}
+
+func TestRetentionRunnerRunPeriodicAndFloorTicks(t *testing.T) {
+	storageDir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	st := openTestStore(t, storageDir, 1000)
+
+	if err := st.CreateCamera(store.Camera{
+		ID:                 "cam1",
+		Name:               "Cam 1",
+		Enabled:            true,
+		RetentionMaxAgeSec: 3600,
+	}, nil); err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	expiredSeg := createSegFile(t, st, storageDir, "cam1", "expired.mp4", now.Add(-2*time.Hour), 100, segment.Closed, false)
+	var freeChecks atomic.Int32
+
+	runner, err := NewRunner(Options{
+		Store:              st,
+		Leases:             finalise.NewLeaseManager(),
+		RetentionInterval:  15 * time.Millisecond,
+		FloorCheckInterval: 10 * time.Millisecond,
+		FreeSpace: func(string) (uint64, error) {
+			freeChecks.Add(1)
+			return 5000, nil
+		},
+		Now: func() time.Time { return now },
+		Log: discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		runner.Run(ctx)
+	}()
+
+	waitFor(t, time.Second, "periodic retention deletes expired segment and floor check ticks", func() bool {
+		_, err := st.GetSegmentByPath(expiredSeg.Path)
+		return errors.Is(err, store.ErrNotFound) && freeChecks.Load() >= 2
+	})
+
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(time.Second):
+		t.Fatal("Runner.Run did not exit promptly after context cancellation")
+	}
+}
+
+func TestRetentionCheckStorageErrorsAbort(t *testing.T) {
+	storageDir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	st := openTestStore(t, storageDir, 1000)
+
+	if err := st.CreateCamera(store.Camera{
+		ID:                 "cam1",
+		Name:               "Cam 1",
+		Enabled:            true,
+		RetentionMaxAgeSec: 3600,
+	}, nil); err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+	expiredSeg := createSegFile(t, st, storageDir, "cam1", "expired.mp4", now.Add(-2*time.Hour), 100, segment.Closed, false)
+
+	errStorage := errors.New("storage marker missing")
+	runner, err := NewRunner(Options{
+		Store:        st,
+		CheckStorage: func() error { return errStorage },
+		FreeSpace:    func(string) (uint64, error) { return 100, nil },
+		Now:          func() time.Time { return now },
+		Log:          discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	if err := runner.RunOnce(context.Background()); !errors.Is(err, errStorage) {
+		t.Fatalf("RunOnce = %v, want %v", err, errStorage)
+	}
+	if err := runner.CheckFloor(context.Background()); !errors.Is(err, errStorage) {
+		t.Fatalf("CheckFloor = %v, want %v", err, errStorage)
+	}
+	if _, err := st.GetSegmentByPath(expiredSeg.Path); err != nil {
+		t.Fatalf("expected zero deletions when CheckStorage fails: %v", err)
+	}
+}
+
+func TestRetentionEdgeCases(t *testing.T) {
+	t.Run("custom FallbackMaxAgeSec, preserved events when RetentionMaxAgeSec<=0, unpurged removed cam, MinFreeBytes<=0 resume", func(t *testing.T) {
+		storageDir := t.TempDir()
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		st := openTestStore(t, storageDir, 0) // MinFreeBytes <= 0
+
+		// cam_custom_fb: custom FallbackMaxAgeSec = 60s, RetentionMaxAgeSec = 0.
+		if err := st.CreateCamera(store.Camera{
+			ID:                "cam_custom_fb",
+			Name:              "Cam Custom FB",
+			Enabled:           true,
+			FallbackMaxAgeSec: 60,
+		}, nil); err != nil {
+			t.Fatalf("CreateCamera cam_custom_fb: %v", err)
+		}
+		// cam_rem_keep: soft-removed with a non-expired segment -> must NOT be purged yet.
+		if err := st.CreateCamera(store.Camera{
+			ID:                 "cam_rem_keep",
+			Name:               "Cam Rem Keep",
+			Enabled:            true,
+			RetentionMaxAgeSec: 3600,
+		}, nil); err != nil {
+			t.Fatalf("CreateCamera cam_rem_keep: %v", err)
+		}
+		if err := st.MarkCameraRemoved("cam_rem_keep"); err != nil {
+			t.Fatalf("MarkCameraRemoved: %v", err)
+		}
+
+		fbOld := createSegFile(t, st, storageDir, "cam_custom_fb", "fb_old.mp4", now.Add(-2*time.Minute), 100, segment.Closed, true)
+		fbFresh := createSegFile(t, st, storageDir, "cam_custom_fb", "fb_fresh.mp4", now.Add(-30*time.Second), 100, segment.Closed, true)
+		remFresh := createSegFile(t, st, storageDir, "cam_rem_keep", "rem_fresh.mp4", now.Add(-10*time.Minute), 100, segment.Closed, false)
+
+		evID, err := st.InsertEvent(store.Event{
+			CameraID:  "cam_custom_fb",
+			ZoneName:  "yard",
+			Start:     now.Add(-48 * time.Hour),
+			End:       now.Add(-47 * time.Hour),
+			HasEnd:    true,
+			PeakScore: 0.9,
+		})
+		if err != nil {
+			t.Fatalf("InsertEvent: %v", err)
+		}
+
+		cams := &mockCameras{paused: true}
+		runner, err := NewRunner(Options{
+			Store:   st,
+			Leases:  finalise.NewLeaseManager(),
+			Cameras: cams,
+			Now:     func() time.Time { return now },
+			Log:     discardLogger(),
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		// CheckFloor with MinFreeBytes <= 0 must resume paused fallback.
+		if err := runner.CheckFloor(context.Background()); err != nil {
+			t.Fatalf("CheckFloor: %v", err)
+		}
+		if cams.HasPausedFallback() {
+			t.Fatalf("expected CheckFloor with MinFreeBytes<=0 to resume paused fallback")
+		}
+
+		// Also verify RunOnce with MinFreeBytes <= 0 resumes paused fallback.
+		cams.mu.Lock()
+		cams.paused = true
+		cams.mu.Unlock()
+		if err := runner.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce: %v", err)
+		}
+		if cams.HasPausedFallback() {
+			t.Fatalf("expected RunOnce with MinFreeBytes<=0 to resume paused fallback")
+		}
+
+		if _, err := st.GetSegmentByPath(fbOld.Path); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected fbOld deleted by custom 60s FallbackMaxAgeSec, got %v", err)
+		}
+		if _, err := st.GetSegmentByPath(fbFresh.Path); err != nil {
+			t.Fatalf("expected fbFresh preserved, got %v", err)
+		}
+		if _, err := st.GetSegmentByPath(remFresh.Path); err != nil {
+			t.Fatalf("expected remFresh preserved, got %v", err)
+		}
+		if _, _, err := st.GetCamera("cam_rem_keep"); err != nil {
+			t.Fatalf("soft-removed camera with remaining segments must not be purged: %v", err)
+		}
+		evs, err := st.ListEventsForRange("cam_custom_fb", now.Add(-72*time.Hour), now)
+		if err != nil {
+			t.Fatalf("ListEventsForRange: %v", err)
+		}
+		if len(evs) != 1 || evs[0].ID != evID {
+			t.Fatalf("expected event preserved when RetentionMaxAgeSec<=0, got %+v", evs)
+		}
+	})
+
+	t.Run("huge age seconds do not overflow time.Duration and tmp credit protects RunOnce", func(t *testing.T) {
+		storageDir := t.TempDir()
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		st := openTestStore(t, storageDir, 1000)
+
+		if err := st.CreateCamera(store.Camera{
+			ID:                 "cam_huge",
+			Name:               "Cam Huge",
+			Enabled:            true,
+			FallbackMaxAgeSec:  math.MaxInt64,
+			RetentionMaxAgeSec: math.MaxInt64,
+		}, nil); err != nil {
+			t.Fatalf("CreateCamera: %v", err)
+		}
+
+		fbSeg := createSegFile(t, st, storageDir, "cam_huge", "fb.mp4", now.Add(-1*time.Hour), 200, segment.Closed, true)
+		normSeg := createSegFile(t, st, storageDir, "cam_huge", "norm.mp4", now.Add(-1*time.Hour), 200, segment.Closed, false)
+
+		runner, err := NewRunner(Options{
+			Store:  st,
+			Leases: finalise.NewLeaseManager(),
+			FreeSpace: func(string) (uint64, error) {
+				return 500, nil // 500 + 600 active temp = 1100 > 1000 floor
+			},
+			ActiveTempBytes: func() uint64 { return 600 },
+			Now:             func() time.Time { return now },
+			Log:             discardLogger(),
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		if err := runner.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce: %v", err)
+		}
+		for _, seg := range []store.Segment{fbSeg, normSeg} {
+			if _, err := st.GetSegmentByPath(seg.Path); err != nil {
+				t.Fatalf("expected segment %s preserved (no duration overflow & tmp credit > floor): %v", seg.Path, err)
+			}
+		}
+	})
 }

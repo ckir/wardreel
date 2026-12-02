@@ -1028,3 +1028,139 @@ func TestQueueLeaseIntegrationBusyFreshAndDeleteCancel(t *testing.T) {
 		}
 	})
 }
+
+func TestLeaseIsFinalisingAndTryBeginDelete(t *testing.T) {
+	lm := NewLeaseManager()
+	dir := t.TempDir()
+	p := filepath.Join(dir, "seg.mp4")
+
+	if lm.IsFinalising(p) {
+		t.Fatalf("IsFinalising = true on idle path")
+	}
+
+	// Active reader must NOT block TryBeginDelete, while TryBeginDelete blocks
+	// concurrent AcquireServe, TryBeginFinalise, BeginDelete, and another TryBeginDelete.
+	relServe, err := lm.AcquireServe(p)
+	if err != nil {
+		t.Fatalf("AcquireServe: %v", err)
+	}
+	relDel, ok := lm.TryBeginDelete(p)
+	if !ok {
+		t.Fatalf("TryBeginDelete failed with active reader; want ok=true")
+	}
+	if _, err := lm.AcquireServe(p); !errors.Is(err, ErrBusy) {
+		t.Fatalf("AcquireServe during TryBeginDelete = %v, want ErrBusy", err)
+	}
+	if _, _, ok := lm.TryBeginFinalise(p); ok {
+		t.Fatalf("TryBeginFinalise succeeded during TryBeginDelete")
+	}
+	if _, err := lm.BeginDelete(context.Background(), p); !errors.Is(err, ErrBusy) {
+		t.Fatalf("BeginDelete during TryBeginDelete = %v, want ErrBusy", err)
+	}
+	if _, ok := lm.TryBeginDelete(p); ok {
+		t.Fatalf("second TryBeginDelete succeeded while already deleting")
+	}
+	// Release must be idempotent and clean up.
+	relDel()
+	relDel()
+	relServe()
+
+	// Recovery list rejects TryBeginDelete.
+	lm.MarkRecovery(p)
+	if _, ok := lm.TryBeginDelete(p); ok {
+		t.Fatalf("TryBeginDelete succeeded while on recovery list")
+	}
+	lm.ClearRecovery(p)
+
+	// Finalising rejects TryBeginDelete and reports IsFinalising=true.
+	_, relFin, ok := lm.TryBeginFinalise(p)
+	if !ok {
+		t.Fatalf("TryBeginFinalise failed")
+	}
+	if !lm.IsFinalising(p) {
+		t.Fatalf("IsFinalising = false while finalising")
+	}
+	if _, ok := lm.TryBeginDelete(p); ok {
+		t.Fatalf("TryBeginDelete succeeded while finalising")
+	}
+	relFin()
+	if lm.IsFinalising(p) {
+		t.Fatalf("IsFinalising = true after release")
+	}
+}
+
+func TestQueueIsPendingAndActiveFinalisePath(t *testing.T) {
+	st := openTestStore(t)
+	dir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	pFresh1 := writeDummyFile(t, dir, "fresh1.mp4", 100)
+	pFresh2 := writeDummyFile(t, dir, "fresh2.mp4", 100)
+	pBg := writeDummyFile(t, dir, "bg.mp4", 100)
+	insertOpenSegment(t, st, pFresh1, now, 100)
+	insertOpenSegment(t, st, pFresh2, now.Add(time.Second), 100)
+	insertOpenSegment(t, st, pBg, now.Add(2*time.Second), 100)
+
+	freshStarted := make(chan struct{})
+	releaseFresh := make(chan struct{})
+	bgStarted := make(chan struct{})
+	releaseBg := make(chan struct{})
+
+	q := New(Options{
+		Store: st,
+		Limit: 10,
+		Now:   func() time.Time { return now },
+		Log:   discardLogger(),
+		FinaliseFresh: func(ctx context.Context, path string, r *segment.Record, free segment.FreeSpace) error {
+			if path == pFresh1 {
+				close(freshStarted)
+				<-releaseFresh
+			}
+			return nil
+		},
+		Classify: func(path string) (segment.Classification, error) {
+			return segment.Classification{Class: segment.ClassClosed, Duration: 5 * time.Second, DurationKnown: true}, nil
+		},
+		Repair: func(ctx context.Context, path string, c segment.Classification, free segment.FreeSpace) (segment.Outcome, error) {
+			if path == pBg {
+				close(bgStarted)
+				<-releaseBg
+			}
+			return segment.Untouched, nil
+		},
+	})
+	defer q.Stop(2 * time.Second)
+
+	if ap, ok := q.ActiveFinalisePath(); ok || ap != "" {
+		t.Fatalf("initial ActiveFinalisePath = (%q, %v), want (\"\", false)", ap, ok)
+	}
+
+	q.AddFresh(segment.Info{Path: pFresh1, Duration: 5 * time.Second, Bytes: 100, Record: &segment.Record{}, State: segment.Open})
+	<-freshStarted
+
+	q.AddFresh(segment.Info{Path: pFresh2, Duration: 5 * time.Second, Bytes: 100, Record: &segment.Record{}, State: segment.Open})
+	q.EnqueueRecovery([]string{pBg})
+
+	if ap, ok := q.ActiveFinalisePath(); !ok || ap != pFresh1 {
+		t.Fatalf("ActiveFinalisePath during fresh = (%q, %v), want (%q, true)", ap, ok, pFresh1)
+	}
+	if !q.IsPending(pFresh1) || !q.IsPending(pFresh2) || !q.IsPending(pBg) {
+		t.Fatalf("IsPending = (%v, %v, %v), want all true", q.IsPending(pFresh1), q.IsPending(pFresh2), q.IsPending(pBg))
+	}
+
+	close(releaseFresh)
+	<-bgStarted
+
+	if ap, ok := q.ActiveFinalisePath(); !ok || ap != pBg {
+		t.Fatalf("ActiveFinalisePath during background = (%q, %v), want (%q, true)", ap, ok, pBg)
+	}
+	if !q.IsPending(pBg) {
+		t.Fatalf("IsPending(pBg) = false while active")
+	}
+
+	close(releaseBg)
+	waitForCondition(t, time.Second, "queue idle after background finishes", func() bool {
+		_, ok := q.ActiveFinalisePath()
+		return !ok && !q.IsPending(pBg) && !q.Leases().IsFinalising(pBg)
+	})
+}
