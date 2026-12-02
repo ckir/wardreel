@@ -36,6 +36,16 @@ type Options struct {
 	// SkipKeyframes never sends a keyframe, imitating a camera whose stream
 	// cannot be decoded.
 	SkipKeyframes bool
+
+	// PTS gives each access unit's presentation time in 90 kHz ticks, one per
+	// access unit of the clip in file (decode) order, as ffprobe lists them
+	// for an MP4 of the same clip. Units are still sent in file order, but each
+	// carries its own presentation time as its RTP timestamp, so a clip with
+	// B-frames reaches the client the way a camera's does: timestamps that do
+	// not rise with every packet. When nil, timestamps rise by one frame
+	// period per unit. It cannot be combined with SkipKeyframes, which removes
+	// units and would leave the times pointing at the wrong ones.
+	PTS []int64
 }
 
 // frame is one access unit to send. together marks a unit sent in the same
@@ -43,6 +53,7 @@ type Options struct {
 type frame struct {
 	au       [][]byte
 	together bool
+	rel      int64 // RTP timestamp within one pass of the clip; used only with Options.PTS
 }
 
 // Server serves one stream at URL().
@@ -80,6 +91,15 @@ func StartWith(o Options) (*Server, error) {
 		return nil, fmt.Errorf("rtsptest: no access units in %s", o.Path)
 	}
 
+	if o.PTS != nil {
+		if o.SkipKeyframes {
+			return nil, fmt.Errorf("rtsptest: PTS cannot be combined with SkipKeyframes")
+		}
+		if len(o.PTS) != len(aus) {
+			return nil, fmt.Errorf("rtsptest: %d presentation times for %d access units in %s", len(o.PTS), len(aus), o.Path)
+		}
+	}
+
 	var forma format.Format
 	switch o.Codec {
 	case media.H264:
@@ -99,6 +119,9 @@ func StartWith(o Options) (*Server, error) {
 	}
 	if o.ParamsInSDPOnly {
 		aus = withoutParams(aus, o.Codec)
+		if o.PTS != nil && len(o.PTS) != len(aus) {
+			return nil, fmt.Errorf("rtsptest: removing parameter sets left %d access units, but %d presentation times were given", len(aus), len(o.PTS))
+		}
 	}
 	if o.SkipKeyframes {
 		aus = withoutKeyframes(aus, o.Codec)
@@ -138,8 +161,21 @@ func StartWith(o Options) (*Server, error) {
 		return nil, err
 	}
 
+	var minPTS int64
+	var clipTicks int64
+	if o.PTS != nil {
+		minPTS = o.PTS[0]
+		for _, p := range o.PTS {
+			minPTS = min(minPTS, p)
+		}
+		clipTicks = int64(len(aus)) * int64(media.ClockRate/o.FPS)
+	}
 	frames := make([]frame, 0, len(aus))
-	for _, au := range aus {
+	for n, au := range aus {
+		var rel int64
+		if o.PTS != nil {
+			rel = o.PTS[n] - minPTS
+		}
 		if o.ParamsInOwnUnit {
 			var params, rest [][]byte
 			for _, n := range au {
@@ -150,19 +186,19 @@ func StartWith(o Options) (*Server, error) {
 				}
 			}
 			if len(params) > 0 && len(rest) > 0 {
-				frames = append(frames, frame{au: params, together: true}, frame{au: rest})
+				frames = append(frames, frame{au: params, together: true, rel: rel}, frame{au: rest, rel: rel})
 				continue
 			}
 		}
-		frames = append(frames, frame{au: au})
+		frames = append(frames, frame{au: au, rel: rel})
 	}
 
 	s.wg.Add(1)
-	go s.play(enc, desc.Medias[0], frames, o.FPS)
+	go s.play(enc, desc.Medias[0], frames, o.FPS, o.PTS != nil, clipTicks)
 	return s, nil
 }
 
-func (s *Server) play(enc encoder, medi *description.Media, frames []frame, fps int) {
+func (s *Server) play(enc encoder, medi *description.Media, frames []frame, fps int, stamped bool, clipTicks int64) {
 	defer s.wg.Done()
 	tick := time.NewTicker(time.Second / time.Duration(fps))
 	defer tick.Stop()
@@ -181,6 +217,11 @@ func (s *Server) play(enc encoder, medi *description.Media, frames []frame, fps 
 		if err == nil {
 			for _, p := range pkts {
 				p.Timestamp = ts
+				if stamped {
+					// Each pass of the clip starts one clip length after the last,
+					// so the times keep rising across the loop as a camera's do.
+					p.Timestamp = uint32(int64(i/len(frames))*clipTicks + f.rel)
+				}
 				_ = s.stream.WritePacketRTP(medi, p)
 			}
 		}
@@ -225,13 +266,10 @@ func isParam(n []byte, codec media.Codec) bool {
 	return t == 7 || t == 8
 }
 
-// isKeyframeNALU reports whether a NAL unit is a slice of a keyframe.
+// isKeyframeNALU reports whether a NAL unit is a slice of a keyframe, by the
+// rule the recorder applies.
 func isKeyframeNALU(n []byte, codec media.Codec) bool {
-	t := naluType(n, codec)
-	if codec == media.H265 {
-		return t >= 16 && t <= 21
-	}
-	return t == 5
+	return media.IsKeyframe(codec, [][]byte{n})
 }
 
 func firstOfType(aus [][][]byte, codec media.Codec, typ byte) []byte {
