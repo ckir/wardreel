@@ -27,7 +27,7 @@
 
 ```bash
 go version      # go1.26 or newer
-ffmpeg -version # any recent build with libx264 and libx265
+ffmpeg -hide_banner -encoders | grep -cE '^ \S+ libx26[45] '   # 2: libx264 and libx265 are both built in
 ffprobe -version
 git log -1 --format=%h   # 549aeb4
 git status --short       # nothing
@@ -8385,7 +8385,7 @@ func main() {
 	}
 }
 EOF
-printf 'module runfor\n\ngo 1.27\n' > "$W/runfor/go.mod"
+printf 'module runfor\n\ngo 1.26\n' > "$W/runfor/go.mod"
 (cd "$W/runfor" && go build -o "$W/runfor.exe" .)
 ```
 
