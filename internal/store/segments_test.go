@@ -19,6 +19,15 @@ func TestSegmentRowLifecycleAndVersionBump(t *testing.T) {
 	st := openTestStore(t)
 	mustCreateTestCamera(t, st, "front")
 
+	// Empty table returns zero counts without error.
+	unfin, dmg, err := st.SegmentCounts()
+	if err != nil {
+		t.Fatalf("SegmentCounts on empty table: %v", err)
+	}
+	if unfin != 0 || dmg != 0 {
+		t.Errorf("SegmentCounts on empty table = (%d, %d), want (0, 0)", unfin, dmg)
+	}
+
 	start := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
 	path := "front/2026/05/01/10/20260501T100000Z-a1b2c3d4.mp4"
 
@@ -97,14 +106,20 @@ func TestSegmentRowLifecycleAndVersionBump(t *testing.T) {
 	if err := st.UpdateSegmentBytes(path, 130000); err != nil {
 		t.Fatalf("UpdateSegmentBytes (unchanged): %v", err)
 	}
-	got, _ = st.GetSegmentByPath(path)
+	got, err = st.GetSegmentByPath(path)
+	if err != nil {
+		t.Fatalf("GetSegmentByPath after unchanged UpdateSegmentBytes: %v", err)
+	}
 	if got.Version != 3 {
 		t.Errorf("Version after unchanged UpdateSegmentBytes = %d, want 3", got.Version)
 	}
 	if err := st.UpdateSegmentBytes(path, 131072); err != nil {
 		t.Fatalf("UpdateSegmentBytes (changed): %v", err)
 	}
-	got, _ = st.GetSegmentByPath(path)
+	got, err = st.GetSegmentByPath(path)
+	if err != nil {
+		t.Fatalf("GetSegmentByPath after changed UpdateSegmentBytes: %v", err)
+	}
 	if got.Version != 4 || got.Bytes != 131072 {
 		t.Errorf("after changed UpdateSegmentBytes: version=%d bytes=%d, want 4, 131072", got.Version, got.Bytes)
 	}
@@ -135,7 +150,7 @@ func TestSegmentRowLifecycleAndVersionBump(t *testing.T) {
 		t.Fatalf("InsertSegment dmg1: %v", err)
 	}
 
-	unfin, dmg, err := st.SegmentCounts()
+	unfin, dmg, err = st.SegmentCounts()
 	if err != nil {
 		t.Fatalf("SegmentCounts: %v", err)
 	}
@@ -223,6 +238,31 @@ func TestListSegmentsForRangeIncludesUnknownDuration(t *testing.T) {
 		t.Fatalf("InsertSegment other: %v", err)
 	}
 
+	// Segment ending exactly at from (10:00:20) must be excluded from [10:00:20, 10:01:00).
+	if _, err := st.InsertSegment(Segment{
+		CameraID:      "front",
+		Path:          "front/ends_at_from.mp4",
+		Start:         base.Add(-40 * time.Second),
+		Duration:      60 * time.Second,
+		DurationKnown: true,
+		Bytes:         1000,
+		State:         segment.Closed,
+	}); err != nil {
+		t.Fatalf("InsertSegment ends_at_from: %v", err)
+	}
+	// Historical segment well before range must be filtered out by SQL.
+	if _, err := st.InsertSegment(Segment{
+		CameraID:      "front",
+		Path:          "front/old.mp4",
+		Start:         base.Add(-2 * time.Hour),
+		Duration:      60 * time.Second,
+		DurationKnown: true,
+		Bytes:         1000,
+		State:         segment.Closed,
+	}); err != nil {
+		t.Fatalf("InsertSegment old: %v", err)
+	}
+
 	got, err := st.ListSegmentsForRange("front", base.Add(20*time.Second), base.Add(60*time.Second))
 	if err != nil {
 		t.Fatalf("ListSegmentsForRange: %v", err)
@@ -232,6 +272,17 @@ func TestListSegmentsForRangeIncludesUnknownDuration(t *testing.T) {
 	}
 	if got[0].Path != "front/A.mp4" || got[1].Path != "front/B.mp4" {
 		t.Errorf("paths = [%q, %q], want [front/A.mp4, front/B.mp4]", got[0].Path, got[1].Path)
+	}
+
+	// Empty or inverted ranges (from >= to) return empty without error.
+	for _, r := range [][2]time.Time{
+		{base, base},
+		{base.Add(time.Minute), base},
+	} {
+		empty, err := st.ListSegmentsForRange("front", r[0], r[1])
+		if err != nil || len(empty) != 0 {
+			t.Errorf("ListSegmentsForRange(%v, %v) = (len %d, %v), want empty, nil", r[0], r[1], len(empty), err)
+		}
 	}
 
 	// Sub-second timestamp ordering and filtering: .000Z must sort before .500Z.

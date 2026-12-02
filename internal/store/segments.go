@@ -88,7 +88,7 @@ func parseSegmentState(raw string) (segment.State, error) {
 	}
 }
 
-func scanSegment(sc interface{ Scan(...any) error }) (Segment, error) {
+func scanSegment(sc rowScanner) (Segment, error) {
 	var (
 		seg           Segment
 		startRaw      string
@@ -417,27 +417,20 @@ func (s *Store) ListSegmentsByStates(states ...segment.State) ([]Segment, error)
 // ListDueRetries returns all unfinalised segments whose next_retry_at is NULL
 // or at or before now, ordered by start_utc ascending, then id ascending.
 func (s *Store) ListDueRetries(now time.Time) ([]Segment, error) {
-	rows, err := s.db.Query(
-		`SELECT ` + segmentSelectCols + ` FROM segments WHERE state = 'unfinalised' ORDER BY start_utc ASC, id ASC`,
+	nowUTC := now.UTC()
+	rows, err := s.db.Query(`
+		SELECT `+segmentSelectCols+`
+		FROM segments
+		WHERE state = 'unfinalised'
+		  AND (next_retry_at IS NULL OR next_retry_at <= ?)
+		ORDER BY start_utc ASC, id ASC`,
+		formatSegmentTime(nowUTC),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("store: list due retries: %w", err)
 	}
 	defer rows.Close()
-
-	all, err := scanSegmentRows(rows)
-	if err != nil {
-		return nil, err
-	}
-
-	nowUTC := now.UTC()
-	var due []Segment
-	for _, seg := range all {
-		if !seg.HasNextRetry || !seg.NextRetryAt.After(nowUTC) {
-			due = append(due, seg)
-		}
-	}
-	return due, nil
+	return scanSegmentRows(rows)
 }
 
 // ListSegmentsForRange returns segments for cameraID overlapping [from, to),
@@ -450,22 +443,32 @@ func (s *Store) ListSegmentsForRange(cameraID string, from, to time.Time) ([]Seg
 		return nil, nil
 	}
 
-	rows, err := s.db.Query(
-		`SELECT `+segmentSelectCols+` FROM segments WHERE camera_id = ? AND start_utc < ? ORDER BY start_utc ASC, id ASC`,
-		cameraID, formatSegmentTime(toUTC),
+	rows, err := s.db.Query(`
+		SELECT `+segmentSelectCols+`
+		FROM segments
+		WHERE camera_id = ?
+		  AND start_utc < ?
+		  AND (
+		    start_utc >= ?
+		    OR (duration_ns IS NOT NULL AND duration_ns > 0 AND unixepoch(start_utc) + (duration_ns / 1000000000) + 2 >= ?)
+		  )
+		ORDER BY start_utc ASC, id ASC`,
+		cameraID,
+		formatSegmentTime(toUTC),
+		formatSegmentTime(fromUTC),
+		fromUTC.Unix(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("store: list segments for range %q: %w", cameraID, err)
 	}
 	defer rows.Close()
 
-	candidates, err := scanSegmentRows(rows)
-	if err != nil {
-		return nil, err
-	}
-
 	var matched []Segment
-	for _, seg := range candidates {
+	for rows.Next() {
+		seg, err := scanSegment(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: scan segment: %w", err)
+		}
 		if seg.DurationKnown && seg.Duration > 0 {
 			if seg.Start.Before(toUTC) && seg.Start.Add(seg.Duration).After(fromUTC) {
 				matched = append(matched, seg)
@@ -476,6 +479,9 @@ func (s *Store) ListSegmentsForRange(cameraID string, from, to time.Time) ([]Seg
 			}
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate segments: %w", err)
+	}
 	return matched, nil
 }
 
@@ -484,7 +490,8 @@ func (s *Store) SegmentCounts() (unfinalised, damaged int, err error) {
 	err = s.db.QueryRow(`
 		SELECT COALESCE(SUM(CASE WHEN state = 'unfinalised' THEN 1 ELSE 0 END), 0),
 		       COALESCE(SUM(CASE WHEN state = 'damaged' THEN 1 ELSE 0 END), 0)
-		FROM segments`,
+		FROM segments
+		WHERE state IN ('unfinalised', 'damaged')`,
 	).Scan(&unfinalised, &damaged)
 	if err != nil {
 		return 0, 0, fmt.Errorf("store: segment counts: %w", err)
