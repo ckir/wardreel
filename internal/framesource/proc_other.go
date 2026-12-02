@@ -26,6 +26,7 @@ type ChildGuard struct {
 	mu      sync.Mutex
 	pidFile string
 	pids    map[int]struct{}
+	closed  bool
 }
 
 // NewChildGuard creates a PID-file-backed ChildGuard. If dataDir is empty,
@@ -52,6 +53,10 @@ func (g *ChildGuard) Track(cmd *exec.Cmd) error {
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
+
+	if g.closed {
+		return errors.New("child guard is closed")
+	}
 
 	g.pids[cmd.Process.Pid] = struct{}{}
 	return g.saveLocked()
@@ -82,6 +87,7 @@ func (g *ChildGuard) Close() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	g.closed = true
 	g.pids = make(map[int]struct{})
 	if g.pidFile == "" {
 		return nil

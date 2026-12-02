@@ -19,6 +19,11 @@ func NewChildGuard(_ string) (*ChildGuard, error) {
 
 // Prepare sets Pdeathsig = SIGKILL on cmd.SysProcAttr before cmd.Start(),
 // preserving any existing SysProcAttr fields.
+//
+// Note: On Linux, PR_SET_PDEATHSIG delivers the signal when the parent OS thread
+// that created the child exits (not only when the entire process exits). Callers
+// spawning long-lived children from a goroutine that calls runtime.LockOSThread
+// and exits should keep that thread alive or spawn from an unlocked goroutine.
 func (g *ChildGuard) Prepare(cmd *exec.Cmd) {
 	if cmd == nil {
 		return

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"runtime"
 	"sync"
 	"unsafe"
 
@@ -36,6 +37,7 @@ func NewChildGuard(_ string) (*ChildGuard, error) {
 		uintptr(unsafe.Pointer(&info)),
 		uint32(unsafe.Sizeof(info)),
 	)
+	runtime.KeepAlive(&info)
 	if err != nil {
 		_ = windows.CloseHandle(job)
 		return nil, fmt.Errorf("configure job object: %w", err)
