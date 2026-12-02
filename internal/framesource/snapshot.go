@@ -24,8 +24,10 @@ const (
 
 // SnapshotOptions configures a Snapshotter.
 type SnapshotOptions struct {
-	FFmpegPath     string
-	FFmpegInfo     *FFmpegInfo
+	FFmpegPath string
+	FFmpegInfo *FFmpegInfo
+	// Guard must be passed by callers as the shared ChildGuard so snapshot
+	// processes are cleaned up on wardreel crash or abnormal exit.
 	Guard          *ChildGuard
 	Timeout        time.Duration
 	CacheTTL       time.Duration
@@ -85,10 +87,14 @@ func NewSnapshotter(opts SnapshotOptions) *Snapshotter {
 	if now == nil {
 		now = time.Now
 	}
+	ffmpegPath := opts.FFmpegPath
+	if ffmpegPath == "" && opts.FFmpegInfo != nil {
+		ffmpegPath = opts.FFmpegInfo.Path
+	}
 
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	return &Snapshotter{
-		ffmpegPath:     opts.FFmpegPath,
+		ffmpegPath:     ffmpegPath,
 		ffmpegInfo:     opts.FFmpegInfo,
 		guard:          opts.Guard,
 		timeout:        timeout,
@@ -122,10 +128,13 @@ func (s *Snapshotter) Snapshot(ctx context.Context, cameraID string, buf *ringbu
 		s.mu.Unlock()
 		return nil, errors.New("framesource: snapshotter is closed")
 	}
-	if entry, ok := s.cache[cameraID]; ok && s.now().Sub(entry.at) < s.cacheTTL {
-		data := bytes.Clone(entry.data)
-		s.mu.Unlock()
-		return data, nil
+	if entry, ok := s.cache[cameraID]; ok {
+		elapsed := s.now().Sub(entry.at)
+		if elapsed >= 0 && elapsed < s.cacheTTL {
+			data := bytes.Clone(entry.data)
+			s.mu.Unlock()
+			return data, nil
+		}
 	}
 
 	call, ok := s.inflight[cameraID]
@@ -272,7 +281,11 @@ func (s *Snapshotter) runSnapshot(buf *ringbuf.Buffer) ([]byte, error) {
 	case waitErr = <-waitCh:
 	case <-timer.C:
 		timedOut = true
-		waitErr = StopProcess(cmd, stdinCloser, waitCh, s.stopTimeout)
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = stdinCloser.Close()
+		waitErr = <-waitCh
 	case <-s.baseCtx.Done():
 		cancelled = true
 		waitErr = StopProcess(cmd, stdinCloser, waitCh, s.stopTimeout)
