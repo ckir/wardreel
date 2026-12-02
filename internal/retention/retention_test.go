@@ -748,3 +748,118 @@ func TestRetentionSkipsInUseFile(t *testing.T) {
 		t.Fatalf("expected seg1 file deleted on retry, got %v", err)
 	}
 }
+
+func TestRetentionCancelledWhileWaitingInPlaceDoesNotEscalate(t *testing.T) {
+	storageDir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	st := openTestStore(t, storageDir, 1000)
+
+	if err := st.CreateCamera(store.Camera{ID: "cam1", Name: "Cam 1", Enabled: true}, nil); err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	fbInPlace := createSegFile(t, st, storageDir, "cam1", "fb_inplace.mp4", now.Add(-30*time.Minute), 200, segment.Unfinalised, true)
+	fbOther := createSegFile(t, st, storageDir, "cam1", "fb_other.mp4", now.Add(-20*time.Minute), 200, segment.Closed, true)
+	fbOpen := createSegFile(t, st, storageDir, "cam1", "fb_open.mp4", now.Add(-5*time.Minute), 200, segment.Open, true)
+	normSeg := createSegFile(t, st, storageDir, "cam1", "norm_1.mp4", now.Add(-10*time.Minute), 200, segment.Closed, false)
+
+	leases := finalise.NewLeaseManager()
+	setMode, relFin, ok := leases.TryBeginFinalise(fbInPlace.Path)
+	if !ok {
+		t.Fatalf("TryBeginFinalise failed")
+	}
+	defer relFin()
+	setMode(true, nil) // in-place finalise: BeginDelete waits for relFin or ctx cancellation
+
+	var (
+		mu             sync.Mutex
+		events         []string
+		checkingInPlac = make(chan struct{})
+		once           sync.Once
+	)
+	cams := &mockCameras{
+		openPaths:       map[string]bool{filepath.Clean(fbOpen.Path): true},
+		closedPaths:     []string{fbOpen.Path},
+		pausedCount:     1,
+		recordingNormal: true,
+		events:          &events,
+	}
+
+	// Wrap mockCameras so we observe the exact moment Step 4 inspects fbInPlace.Path.
+	wrappedCams := &openCheckHookCameras{
+		mockCameras: cams,
+		onIsOpen: func(path string) {
+			if filepath.Clean(path) == filepath.Clean(fbInPlace.Path) {
+				once.Do(func() { close(checkingInPlac) })
+			}
+		},
+	}
+
+	runner, err := NewRunner(Options{
+		Store:   st,
+		Leases:  leases,
+		Cameras: wrappedCams,
+		FreeSpace: func(string) (uint64, error) {
+			return 200, nil // below floor (1000)
+		},
+		RemoveFile: func(path string) error {
+			err := os.Remove(path)
+			if err == nil {
+				mu.Lock()
+				events = append(events, "del:"+filepath.Base(path))
+				mu.Unlock()
+			}
+			return err
+		},
+		Now: func() time.Time { return now },
+		Log: discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		<-checkingInPlac
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+
+	err = runner.RunOnce(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunOnce(ctx) = %v, want context.Canceled", err)
+	}
+
+	if cams.HasPausedFallback() {
+		t.Fatalf("Step 5 PauseAllContinuousFallback must not run after context cancellation")
+	}
+	mu.Lock()
+	gotEvents := append([]string(nil), events...)
+	mu.Unlock()
+	if len(gotEvents) != 0 {
+		t.Fatalf("expected no deletions or Step 5 pause after cancellation, got %v", gotEvents)
+	}
+
+	for _, seg := range []store.Segment{fbInPlace, fbOther, fbOpen, normSeg} {
+		if _, err := st.GetSegmentByPath(seg.Path); err != nil {
+			t.Fatalf("expected segment %s preserved in DB after cancellation: %v", seg.Path, err)
+		}
+		if _, err := os.Stat(seg.Path); err != nil {
+			t.Fatalf("expected segment %s preserved on disk after cancellation: %v", seg.Path, err)
+		}
+	}
+}
+
+type openCheckHookCameras struct {
+	*mockCameras
+	onIsOpen func(path string)
+}
+
+func (c *openCheckHookCameras) IsOpenSegment(path string) bool {
+	if c.onIsOpen != nil {
+		c.onIsOpen(path)
+	}
+	return c.mockCameras.IsOpenSegment(path)
+}

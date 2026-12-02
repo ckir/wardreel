@@ -199,25 +199,28 @@ func (r *Runner) removeAndDeleteRow(path string) bool {
 	return true
 }
 
-func (r *Runner) deleteSegment(ctx context.Context, seg store.Segment, forceFallback bool) bool {
+func (r *Runner) deleteSegment(ctx context.Context, seg store.Segment, forceFallback bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if r.cameras != nil && r.cameras.IsOpenSegment(seg.Path) {
-		return false
+		return false, nil
 	}
 
 	if !forceFallback {
 		if seg.State == segment.Open {
-			return false
+			return false, nil
 		}
 		if r.queue != nil && r.queue.IsPending(seg.Path) {
-			return false
+			return false, nil
 		}
 		if r.leases != nil && (r.leases.IsOnRecoveryList(seg.Path) || r.leases.IsFinalising(seg.Path)) {
-			return false
+			return false, nil
 		}
 		if r.leases != nil {
 			release, ok := r.leases.TryBeginDelete(seg.Path)
 			if !ok {
-				return false
+				return false, nil
 			}
 			defer release()
 		}
@@ -228,28 +231,38 @@ func (r *Runner) deleteSegment(ctx context.Context, seg store.Segment, forceFall
 		if r.leases != nil {
 			release, err := r.leases.BeginDelete(ctx, seg.Path)
 			if err != nil {
-				return false
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return false, err
+				}
+				return false, nil
 			}
 			defer release()
 		}
 	}
 
-	return r.removeAndDeleteRow(seg.Path)
+	return r.removeAndDeleteRow(seg.Path), nil
 }
 
-func (r *Runner) deleteClosedFallbackPath(ctx context.Context, path string) {
+func (r *Runner) deleteClosedFallbackPath(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if r.queue != nil {
 		r.queue.RemovePending(path)
 	}
 	if r.leases != nil {
 		release, err := r.leases.BeginDelete(ctx, path)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
 			r.log.Warn("retention: failed to acquire delete lease for closed fallback", "path", path, "err", err)
-			return
+			return nil
 		}
 		defer release()
 	}
 	r.removeAndDeleteRow(path)
+	return nil
 }
 
 // RunOnce runs a full retention pass (steps 1–6, resume margin check, event
@@ -261,6 +274,9 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 }
 
 func (r *Runner) runOnceLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if r.checkStorage != nil {
 		if err := r.checkStorage(); err != nil {
 			return err
@@ -300,7 +316,11 @@ func (r *Runner) runOnceLocked(ctx context.Context) error {
 			if !s.Start.Before(cutoff) && (!hasSizeCap || totalFB <= fbCap) {
 				break
 			}
-			if r.deleteSegment(ctx, s, false) {
+			deleted, err := r.deleteSegment(ctx, s, false)
+			if err != nil {
+				return err
+			}
+			if deleted {
 				totalFB -= s.Bytes
 			}
 		}
@@ -320,7 +340,9 @@ func (r *Runner) runOnceLocked(ctx context.Context) error {
 			if !s.Start.Before(cutoff) {
 				break
 			}
-			r.deleteSegment(ctx, s, false)
+			if _, err := r.deleteSegment(ctx, s, false); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -344,7 +366,11 @@ func (r *Runner) runOnceLocked(ctx context.Context) error {
 			if total <= cam.RetentionMaxBytes {
 				break
 			}
-			if r.deleteSegment(ctx, s, false) {
+			deleted, err := r.deleteSegment(ctx, s, false)
+			if err != nil {
+				return err
+			}
+			if deleted {
 				total -= s.Bytes
 			}
 		}
@@ -406,7 +432,11 @@ func (r *Runner) runStep4Locked(ctx context.Context, storageDir string, floor ui
 		return err
 	}
 	for _, s := range fbSegs {
-		if r.deleteSegment(ctx, s, true) {
+		deleted, err := r.deleteSegment(ctx, s, true)
+		if err != nil {
+			return err
+		}
+		if deleted {
 			at, _, err := r.atFloor(storageDir, floor)
 			if err != nil || !at {
 				return err
@@ -431,7 +461,9 @@ func (r *Runner) enforceFloorLocked(ctx context.Context, storageDir string, floo
 	if r.cameras != nil {
 		closedPaths, _ := r.cameras.PauseAllContinuousFallback()
 		for _, p := range closedPaths {
-			r.deleteClosedFallbackPath(ctx, p)
+			if err := r.deleteClosedFallbackPath(ctx, p); err != nil {
+				return err
+			}
 		}
 		if err := r.runStep4Locked(ctx, storageDir, floor); err != nil {
 			return err
@@ -455,7 +487,11 @@ func (r *Runner) enforceFloorLocked(ctx context.Context, storageDir string, floo
 		if s.Fallback {
 			continue
 		}
-		if r.deleteSegment(ctx, s, false) {
+		deleted, err := r.deleteSegment(ctx, s, false)
+		if err != nil {
+			return err
+		}
+		if deleted {
 			at, _, err := r.atFloor(storageDir, floor)
 			if err != nil || !at {
 				return err
@@ -474,6 +510,9 @@ func (r *Runner) CheckFloor(ctx context.Context) error {
 	r.runMu.Lock()
 	defer r.runMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if r.checkStorage != nil {
 		if err := r.checkStorage(); err != nil {
 			return err
