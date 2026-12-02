@@ -62,8 +62,14 @@ type Status struct {
 
 // Machine is the per-camera recording state machine. It is safe for concurrent
 // use from the writer loop, motion loop, retention loop, and status reads.
+//
+// Lock hierarchy: writeMu serializes all m.writer operations; mu is a strict
+// leaf lock protecting state fields and cached open-segment metadata, and is
+// never held across any m.writer call (which may invoke BeforeCreate/OnClose
+// callbacks that re-enter Machine read/floor-pause methods).
 type Machine struct {
-	mu sync.Mutex
+	writeMu sync.Mutex
+	mu      sync.Mutex
 
 	mode         string
 	fallbackMode string
@@ -78,6 +84,7 @@ type Machine struct {
 	fallbackStartedAt time.Time
 	floorPaused       bool
 	storagePaused     bool
+	openPath          string
 	openFallback      bool
 
 	activeZones        map[string]bool
@@ -123,7 +130,7 @@ func NewMachine(cfg Config) (*Machine, error) {
 		now = time.Now
 	}
 
-	return &Machine{
+	m := &Machine{
 		mode:         mode,
 		fallbackMode: fallbackMode,
 		preTrigger:   preTrigger,
@@ -133,36 +140,79 @@ func NewMachine(cfg Config) (*Machine, error) {
 		now:          now,
 		motionAvail:  true,
 		activeZones:  make(map[string]bool),
-	}, nil
+	}
+
+	// Keep cached openPath/openFallback accurate when Writer auto-rotates
+	// inside WriteGOPWithAudio (closing the prior segment before BeforeCreate).
+	origOnClose := cfg.Writer.OnClose
+	cfg.Writer.OnClose = func(info segment.Info) {
+		m.mu.Lock()
+		m.openPath = ""
+		m.openFallback = false
+		m.mu.Unlock()
+		if origOnClose != nil {
+			origOnClose(info)
+		}
+	}
+
+	return m, nil
 }
 
 // OnMotionStart activates zone at eventStart and writes keyframe-aligned
 // reach-back GOPs from buf that have not already been written.
 func (m *Machine) OnMotionStart(zone string, eventStart time.Duration, buf *ringbuf.Buffer) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 
+	m.mu.Lock()
 	if m.mode != ModeMotion || !m.motionAvail {
+		m.mu.Unlock()
 		return nil
 	}
+	wasPostDeadline := m.hasPostDeadline
+	oldDeadline := m.postDeadline
 	m.activeZones[zone] = true
 	m.hasPostDeadline = false
 	if m.storagePaused || buf == nil {
+		m.mu.Unlock()
 		return nil
 	}
-	if m.openFallback {
-		_ = m.writer.Close()
-		m.openFallback = false
-	}
+	needCloseFallback := m.openFallback
 	target := eventStart - m.preTrigger - m.lagBound
+	hasLast := m.hasLastWritten
+	lastArrival := m.lastWrittenArrival
+	m.mu.Unlock()
+
+	var closeErr error
+	if needCloseFallback {
+		closeErr = errors.Join(closeErr, m.writer.Close())
+		m.syncOpenState(false)
+	}
+
 	gops := buf.Since(target)
 	m.writer.Fallback = false
 	for _, g := range gops {
-		if err := m.writeGOPLocked(g); err != nil {
-			return err
+		if len(g.Units) > 0 && hasLast && g.Start() <= lastArrival {
+			continue
+		}
+		if wasPostDeadline {
+			// If OnMotionStart races ahead of OnGOP after post-trigger expired,
+			// close the stale segment before starting the new motion event.
+			if len(g.Units) > 0 && g.Start() >= oldDeadline {
+				closeErr = errors.Join(closeErr, m.writer.Close())
+				m.syncOpenState(false)
+			}
+			wasPostDeadline = false
+		}
+		if err := m.writeGOP(g, false); err != nil {
+			return errors.Join(closeErr, err)
+		}
+		if len(g.Units) > 0 {
+			lastArrival = g.Start()
+			hasLast = true
 		}
 	}
-	return nil
+	return closeErr
 }
 
 // OnMotionStop deactivates zone and arms the post-trigger deadline when no
@@ -171,6 +221,9 @@ func (m *Machine) OnMotionStop(zone string, eventEnd time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if _, active := m.activeZones[zone]; !active {
+		return
+	}
 	delete(m.activeZones, zone)
 	if len(m.activeZones) == 0 && m.mode == ModeMotion && m.motionAvail {
 		deadline := eventEnd + m.postTrigger
@@ -184,104 +237,148 @@ func (m *Machine) OnMotionStop(zone string, eventEnd time.Duration) {
 // OnGOP processes the next closed keyframe group according to the current mode,
 // motion state, fallback setting, and storage pause state.
 func (m *Machine) OnGOP(g ringbuf.GOP) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 
+	m.mu.Lock()
 	if len(g.Units) > 0 && m.hasLastWritten && g.Start() <= m.lastWrittenArrival {
+		m.mu.Unlock()
 		return nil
 	}
-	if m.storagePaused {
-		m.openFallback = false
-		return m.writer.Close()
+	storagePaused := m.storagePaused
+	mode := m.mode
+	motionAvail := m.motionAvail
+	fallbackMode := m.fallbackMode
+	floorPaused := m.floorPaused
+	openFallback := m.openFallback
+	active := len(m.activeZones) > 0
+	hasPost := m.hasPostDeadline
+	postDeadline := m.postDeadline
+	m.mu.Unlock()
+
+	if storagePaused {
+		err := m.writer.Close()
+		m.syncOpenState(false)
+		return err
 	}
-	if m.mode == ModeContinuous {
-		if m.openFallback {
-			_ = m.writer.Close()
-			m.openFallback = false
+	if mode == ModeContinuous {
+		var closeErr error
+		if openFallback {
+			closeErr = m.writer.Close()
+			m.syncOpenState(false)
 		}
 		m.writer.Fallback = false
-		return m.writeGOPLocked(g)
+		return errors.Join(closeErr, m.writeGOP(g, false))
 	}
 
 	// ModeMotion.
-	if !m.motionAvail {
-		if m.fallbackMode == FallbackPause || m.floorPaused {
-			m.openFallback = false
-			return m.writer.Close()
-		}
-		// Never mix normal and fallback footage in the same segment file.
-		if _, open := m.writer.OpenPath(); open && !m.openFallback {
-			_ = m.writer.Close()
-		}
-		m.writer.Fallback = true
-		m.openFallback = true
-		if err := m.writeGOPLocked(g); err != nil {
+	if !motionAvail {
+		if fallbackMode == FallbackPause || floorPaused {
+			err := m.writer.Close()
+			m.syncOpenState(false)
 			return err
 		}
-		_, m.openFallback = m.writer.OpenPath()
-		return nil
+		// Never mix normal and fallback footage in the same segment file.
+		var closeErr error
+		if _, open := m.writer.OpenPath(); open && !openFallback {
+			closeErr = m.writer.Close()
+			m.syncOpenState(false)
+		}
+		m.writer.Fallback = true
+		werr := m.writeGOP(g, true)
+		// If BeforeCreate triggered PauseFallbackAtFloor() while opening, do
+		// not leave an open fallback segment behind.
+		m.mu.Lock()
+		nowFloorPaused := m.floorPaused && m.openPath != ""
+		m.mu.Unlock()
+		if nowFloorPaused {
+			closeErr = errors.Join(closeErr, m.writer.Close())
+			m.syncOpenState(false)
+		}
+		return errors.Join(closeErr, werr)
 	}
 
 	var closeErr error
-	if m.openFallback {
+	if openFallback {
 		// Spec section 6.6: close an open fallback segment at the next
 		// keyframe before returning to motion mode.
 		closeErr = m.writer.Close()
-		m.openFallback = false
 		m.writer.Fallback = false
+		m.syncOpenState(false)
 	}
-	shouldRecord := len(m.activeZones) > 0 || (m.hasPostDeadline && len(g.Units) > 0 && g.Start() < m.postDeadline)
+	shouldRecord := active || (hasPost && len(g.Units) > 0 && g.Start() < postDeadline)
 	if shouldRecord {
 		m.writer.Fallback = false
-		return errors.Join(closeErr, m.writeGOPLocked(g))
+		return errors.Join(closeErr, m.writeGOP(g, false))
 	}
-	if m.hasPostDeadline && len(g.Units) > 0 && g.Start() >= m.postDeadline {
+	if hasPost && len(g.Units) > 0 && g.Start() >= postDeadline {
+		m.mu.Lock()
 		m.hasPostDeadline = false
+		m.mu.Unlock()
 	}
-	return errors.Join(closeErr, m.writer.Close())
+	cerr := m.writer.Close()
+	m.syncOpenState(false)
+	return errors.Join(closeErr, cerr)
 }
 
-func (m *Machine) writeGOPLocked(g ringbuf.GOP) error {
-	if len(g.Units) > 0 && m.hasLastWritten && g.Start() <= m.lastWrittenArrival {
-		return nil
-	}
+func (m *Machine) writeGOP(g ringbuf.GOP, fallback bool) error {
 	if err := m.writer.WriteGOPWithAudio(g.Params, g.AudioParams, g.Units, g.Audio, g.NextDTS, g.HasNext); err != nil {
-		_ = m.writer.Close()
-		m.openFallback = false
-		return err
+		closeErr := m.writer.Close()
+		m.syncOpenState(false)
+		return errors.Join(err, closeErr)
 	}
+	openPath, open := m.writer.OpenPath()
+	m.mu.Lock()
 	if len(g.Units) > 0 {
 		m.lastWrittenArrival = g.Start()
 		m.hasLastWritten = true
 	}
+	m.openPath = openPath
+	m.openFallback = open && fallback
+	m.mu.Unlock()
 	return nil
+}
+
+func (m *Machine) syncOpenState(fallback bool) {
+	openPath, open := m.writer.OpenPath()
+	m.mu.Lock()
+	m.openPath = openPath
+	m.openFallback = open && fallback
+	m.mu.Unlock()
 }
 
 // SetMotionAvailable transitions motion detection availability and applies any
 // immediate fallback transition rules.
 func (m *Machine) SetMotionAvailable(avail bool, reason string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 
 	if !avail {
+		m.mu.Lock()
 		clear(m.activeZones)
 		m.hasPostDeadline = false
-		if m.motionAvail {
+		if m.motionAvail && m.mode == ModeMotion && m.fallbackMode == FallbackContinuous {
 			m.fallbackStartedAt = m.now().UTC()
 		}
 		m.motionAvail = false
 		m.motionReason = reason
-		if m.mode == ModeMotion && m.fallbackMode == FallbackPause {
-			m.openFallback = false
-			return m.writer.Close()
+		needClose := m.mode == ModeMotion && m.fallbackMode == FallbackPause
+		m.mu.Unlock()
+
+		if needClose {
+			err := m.writer.Close()
+			m.syncOpenState(false)
+			return err
 		}
 		return nil
 	}
 
+	m.mu.Lock()
 	m.motionAvail = true
 	m.motionReason = ""
 	m.floorPaused = false
 	m.fallbackStartedAt = time.Time{}
+	m.mu.Unlock()
 	return nil
 }
 
@@ -296,13 +393,17 @@ func (m *Machine) SetLagBound(d time.Duration) {
 
 // SetStoragePaused pauses or resumes recording for storage unavailability.
 func (m *Machine) SetStoragePaused(paused bool) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 
+	m.mu.Lock()
 	m.storagePaused = paused
+	m.mu.Unlock()
+
 	if paused {
-		m.openFallback = false
-		return m.writer.Close()
+		err := m.writer.Close()
+		m.syncOpenState(false)
+		return err
 	}
 	return nil
 }
@@ -312,21 +413,35 @@ func (m *Machine) SetStoragePaused(paused bool) error {
 // finalising and returning its path for deletion.
 func (m *Machine) PauseFallbackAtFloor() (closedPath string, paused bool, err error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	if m.mode != ModeMotion || m.motionAvail || m.fallbackMode != FallbackContinuous {
+		m.mu.Unlock()
 		return "", false, nil
 	}
 	m.floorPaused = true
-	paused = true
-	if m.openFallback {
-		if _, open := m.writer.OpenPath(); open {
-			closedPath, err = m.writer.CloseDiscard()
-		}
-		m.openFallback = false
-		m.writer.Fallback = false
+	needDiscard := m.openFallback && m.openPath != ""
+	m.mu.Unlock()
+
+	if !needDiscard {
+		return "", true, nil
 	}
-	return closedPath, paused, err
+
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
+	m.mu.Lock()
+	stillOpenFallback := m.openFallback && !m.motionAvail && m.floorPaused
+	stillPaused := m.floorPaused
+	m.mu.Unlock()
+
+	if !stillOpenFallback {
+		return "", stillPaused, nil
+	}
+	if _, open := m.writer.OpenPath(); open {
+		closedPath, err = m.writer.CloseDiscard()
+	}
+	m.writer.Fallback = false
+	m.syncOpenState(false)
+	return closedPath, stillPaused, err
 }
 
 // ResumeFallbackFromFloor clears the floor-paused flag if set.
@@ -366,8 +481,7 @@ func (m *Machine) IsRecordingNormally() bool {
 func (m *Machine) IsOpenSegment(path string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	openPath, open := m.writer.OpenPath()
-	return open && filepath.Clean(openPath) == filepath.Clean(path)
+	return m.openPath != "" && filepath.Clean(m.openPath) == filepath.Clean(path)
 }
 
 // Status returns a snapshot of the camera's recording state and metadata.
@@ -421,8 +535,9 @@ func (m *Machine) recordingStateLocked() State {
 
 // Close closes any currently open segment file.
 func (m *Machine) Close() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.openFallback = false
-	return m.writer.Close()
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	err := m.writer.Close()
+	m.syncOpenState(false)
+	return err
 }

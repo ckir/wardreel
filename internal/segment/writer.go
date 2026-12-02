@@ -603,6 +603,8 @@ func (w *Writer) CloseDiscard() (string, error) {
 	path := w.info.Path
 	w.f = nil
 	w.rec = nil
+	w.info = Info{}
+	w.seq = 0
 	w.damaged = false
 	w.failure = nil
 	if err := f.Close(); err != nil {

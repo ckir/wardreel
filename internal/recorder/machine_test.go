@@ -2,6 +2,7 @@ package recorder
 
 import (
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -30,8 +31,8 @@ func testParams(t *testing.T) media.Params {
 	return media.Params{Codec: media.H264, SPS: sps, PPS: pps}
 }
 
-// pushGOP pushes a 2-second GOP (10 frames at 5 fps) starting at startSec into buf.
-// It returns the previous GOP that closed when this GOP's keyframe was pushed, if any.
+// pushGOPUnits pushes a 2-second GOP (10 frames at 5 fps) starting at startSec
+// into buf and returns the pushed units.
 func pushGOPUnits(buf *ringbuf.Buffer, p media.Params, startSec int) []media.Unit {
 	const frames = 10
 	const stepTicks = media.ClockRate / 5
@@ -521,8 +522,13 @@ func TestRecorderFallbackPauseAndReturn(t *testing.T) {
 	if len(*infos) != 1 || (*infos)[0].Fallback || (*infos)[0].Path != normPath {
 		t.Fatalf("expected active normal segment %q to close, got %+v", normPath, *infos)
 	}
-	if st := m.Status(); st.RecordingState != StateFallbackPausedSetting || st.MotionAvailable || len(st.ActiveZones) != 0 {
+	if st := m.Status(); st.RecordingState != StateFallbackPausedSetting || st.MotionAvailable || len(st.ActiveZones) != 0 || !st.FallbackStartedAt.IsZero() {
 		t.Fatalf("status in FallbackPause = %+v", st)
+	}
+	// Stale/duplicate OnMotionStop after motion became unavailable must not arm postDeadline.
+	m.OnMotionStop("zoneA", 3*time.Second)
+	if st := m.Status(); st.RecordingState != StateFallbackPausedSetting {
+		t.Fatalf("stale OnMotionStop changed state: %+v", st)
 	}
 	if m.IsInContinuousFallback() || m.IsFallbackPausedAtFloor() || m.IsRecordingNormally() {
 		t.Fatal("unexpected helper flags in FallbackPause")
@@ -617,4 +623,287 @@ func TestRecorderConcurrentAccess(t *testing.T) {
 	}()
 	wg.Wait()
 	_ = m.Close()
+}
+
+func TestRecorderBeforeCreateReentrancy(t *testing.T) {
+	p := testParams(t)
+	w, infos := newTestWriter(t)
+	w.MaxLen = 2 * time.Second
+
+	m, err := NewMachine(Config{
+		Mode:         ModeMotion,
+		FallbackMode: FallbackContinuous,
+		Writer:       w,
+	})
+	if err != nil {
+		t.Fatalf("NewMachine failed: %v", err)
+	}
+
+	var beforeCalls int
+	var pauseOnSecond bool
+	w.BeforeCreate = func(path string, start time.Time, fallback bool) error {
+		beforeCalls++
+		st := m.Status()
+		if st.RecordingState != StateFallbackContinuous {
+			t.Errorf("BeforeCreate call %d state = %q, want %q", beforeCalls, st.RecordingState, StateFallbackContinuous)
+		}
+		if m.IsOpenSegment(path) {
+			t.Errorf("IsOpenSegment(%q) = true inside BeforeCreate", path)
+		}
+		if m.IsRecordingNormally() {
+			t.Error("IsRecordingNormally() = true inside fallback BeforeCreate")
+		}
+		if pauseOnSecond {
+			closedPath, paused, perr := m.PauseFallbackAtFloor()
+			if perr != nil || !paused || closedPath != "" {
+				t.Errorf("PauseFallbackAtFloor inside BeforeCreate = (%q, %v, %v), want (\"\", true, nil)", closedPath, paused, perr)
+			}
+			return errors.New("at storage floor")
+		}
+		return nil
+	}
+
+	if err := m.SetMotionAvailable(false, "ffmpeg missing"); err != nil {
+		t.Fatalf("SetMotionAvailable(false): %v", err)
+	}
+	// First GOP opens fallback segment (BeforeCreate runs without deadlocking).
+	if err := m.OnGOP(makeGOP(p, 0)); err != nil {
+		t.Fatalf("OnGOP(0): %v", err)
+	}
+	// Second GOP rotates at MaxLen (2s), closing first segment via OnClose and
+	// re-entering BeforeCreate where PauseFallbackAtFloor() runs without deadlocking.
+	pauseOnSecond = true
+	err = m.OnGOP(makeGOP(p, 2))
+	if err == nil {
+		t.Fatal("expected error from BeforeCreate floor block on rotation")
+	}
+	if beforeCalls != 2 {
+		t.Fatalf("BeforeCreate calls = %d, want 2", beforeCalls)
+	}
+	if len(*infos) != 1 || !(*infos)[0].Fallback {
+		t.Fatalf("expected 1 closed fallback segment before floor block, got %+v", *infos)
+	}
+	if !m.IsFallbackPausedAtFloor() {
+		t.Fatal("expected IsFallbackPausedAtFloor=true after BeforeCreate floor pause")
+	}
+	if _, open := w.OpenPath(); open {
+		t.Fatal("expected no open segment after BeforeCreate rejected rotation")
+	}
+}
+
+func TestRecorderFallbackContinuousWhileNormalOpen(t *testing.T) {
+	p := testParams(t)
+	w, infos := newTestWriter(t)
+	m, err := NewMachine(Config{
+		Mode:         ModeMotion,
+		FallbackMode: FallbackContinuous,
+		Writer:       w,
+	})
+	if err != nil {
+		t.Fatalf("NewMachine failed: %v", err)
+	}
+
+	buf := ringbuf.New(20*time.Second, 10<<20)
+	buf.SetParams(p)
+	if err := m.OnMotionStart("zoneA", 2*time.Second, buf); err != nil {
+		t.Fatalf("OnMotionStart: %v", err)
+	}
+	if err := m.OnGOP(makeGOP(p, 2)); err != nil {
+		t.Fatalf("OnGOP(2): %v", err)
+	}
+	normPath, open := w.OpenPath()
+	if !open || strings.HasSuffix(normPath, "-fb.mp4") || !m.IsOpenSegment(normPath) {
+		t.Fatalf("expected open normal segment, got (%q, %v)", normPath, open)
+	}
+
+	// Losing motion while normal segment is open: PauseFallbackAtFloor before
+	// the next OnGOP must NOT CloseDiscard the normal segment.
+	if err := m.SetMotionAvailable(false, "ffmpeg missing"); err != nil {
+		t.Fatalf("SetMotionAvailable(false): %v", err)
+	}
+	closedPath, paused, err := m.PauseFallbackAtFloor()
+	if err != nil || !paused || closedPath != "" {
+		t.Fatalf("PauseFallbackAtFloor with open normal segment = (%q, %v, %v), want (\"\", true, nil)", closedPath, paused, err)
+	}
+	if stillPath, stillOpen := w.OpenPath(); !stillOpen || stillPath != normPath {
+		t.Fatalf("normal segment should still be open until next OnGOP, got (%q, %v)", stillPath, stillOpen)
+	}
+
+	// Resuming from floor and feeding next OnGOP must close the normal segment
+	// cleanly (Fallback=false) before opening -fb.mp4.
+	m.ResumeFallbackFromFloor()
+	if err := m.OnGOP(makeGOP(p, 4)); err != nil {
+		t.Fatalf("OnGOP(4): %v", err)
+	}
+	if len(*infos) != 1 || (*infos)[0].Fallback || (*infos)[0].Path != normPath {
+		t.Fatalf("expected normal segment %q closed with Fallback=false, got %+v", normPath, *infos)
+	}
+	fbPath, open := w.OpenPath()
+	if !open || !strings.HasSuffix(fbPath, "-fb.mp4") || !m.IsOpenSegment(fbPath) {
+		t.Fatalf("expected open fallback segment -fb.mp4, got (%q, %v)", fbPath, open)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestRecorderReturnFromFloorPausedAndImmediateMotionStart(t *testing.T) {
+	p := testParams(t)
+	w, infos := newTestWriter(t)
+	m, err := NewMachine(Config{
+		Mode:         ModeMotion,
+		FallbackMode: FallbackContinuous,
+		Writer:       w,
+	})
+	if err != nil {
+		t.Fatalf("NewMachine failed: %v", err)
+	}
+
+	// 1. SetMotionAvailable(true, "") directly from StateFallbackPausedFloor returns immediately to StateIdle.
+	if err := m.SetMotionAvailable(false, "ffmpeg missing"); err != nil {
+		t.Fatalf("SetMotionAvailable(false): %v", err)
+	}
+	if _, paused, err := m.PauseFallbackAtFloor(); err != nil || !paused {
+		t.Fatalf("PauseFallbackAtFloor: paused=%v err=%v", paused, err)
+	}
+	if st := m.Status(); st.RecordingState != StateFallbackPausedFloor {
+		t.Fatalf("status = %+v, want floor paused", st)
+	}
+	if err := m.SetMotionAvailable(true, ""); err != nil {
+		t.Fatalf("SetMotionAvailable(true): %v", err)
+	}
+	if st := m.Status(); st.RecordingState != StateIdle || st.FloorPaused || !st.MotionAvailable {
+		t.Fatalf("status after return from floor pause = %+v, want idle", st)
+	}
+
+	// 2. SetMotionAvailable(true, "") while -fb.mp4 is open, followed immediately by
+	// OnMotionStart before next OnGOP, closes -fb.mp4 cleanly and starts normal recording.
+	if err := m.SetMotionAvailable(false, "ffmpeg missing"); err != nil {
+		t.Fatalf("SetMotionAvailable(false): %v", err)
+	}
+	if err := m.OnGOP(makeGOP(p, 2)); err != nil {
+		t.Fatalf("OnGOP(2): %v", err)
+	}
+	fbPath, open := w.OpenPath()
+	if !open || !strings.HasSuffix(fbPath, "-fb.mp4") {
+		t.Fatalf("expected open -fb.mp4, got (%q, %v)", fbPath, open)
+	}
+	if err := m.SetMotionAvailable(true, ""); err != nil {
+		t.Fatalf("SetMotionAvailable(true): %v", err)
+	}
+
+	buf := ringbuf.New(30*time.Second, 10<<20)
+	buf.SetParams(p)
+	pushGOPUnits(buf, p, 4)
+	pushGOPUnits(buf, p, 6)
+	if err := m.OnMotionStart("zoneA", 6*time.Second, buf); err != nil {
+		t.Fatalf("OnMotionStart: %v", err)
+	}
+	if len(*infos) != 1 || !(*infos)[0].Fallback || (*infos)[0].Path != fbPath {
+		t.Fatalf("expected -fb.mp4 %q closed cleanly on OnMotionStart, got %+v", fbPath, *infos)
+	}
+	normPath, open := w.OpenPath()
+	if !open || strings.HasSuffix(normPath, "-fb.mp4") {
+		t.Fatalf("expected open normal segment after OnMotionStart, got (%q, %v)", normPath, open)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(*infos) != 2 || (*infos)[1].Fallback {
+		t.Fatalf("expected second normal segment, got %+v", *infos)
+	}
+}
+
+func TestRecorderOnMotionStartRacesAheadOfOnGOP(t *testing.T) {
+	p := testParams(t)
+	buf := ringbuf.New(60*time.Second, 10<<20)
+	buf.SetParams(p)
+	for sec := 0; sec <= 8; sec += 2 {
+		pushGOPUnits(buf, p, sec)
+	}
+	w, infos := newTestWriter(t)
+	m, err := NewMachine(Config{
+		Mode:        ModeMotion,
+		PreTrigger:  2 * time.Second,
+		PostTrigger: 5 * time.Second,
+		LagBound:    1 * time.Second,
+		Writer:      w,
+	})
+	if err != nil {
+		t.Fatalf("NewMachine failed: %v", err)
+	}
+	if err := m.OnMotionStart("zoneA", 4*time.Second, buf); err != nil {
+		t.Fatalf("OnMotionStart(event1): %v", err)
+	}
+	m.OnMotionStop("zoneA", 5*time.Second) // postDeadline = 10s; lastWrittenArrival = 6s.
+
+	// Advance buf past the expired postDeadline (10s) without feeding OnGOP first.
+	for sec := 10; sec <= 16; sec += 2 {
+		pushGOPUnits(buf, p, sec)
+	}
+	// Event 2 starts at 15s (target = 15s - 2s - 1s = 12s -> unwritten GOPs 12s, 14s >= 10s).
+	// OnMotionStart must close event 1's stale segment before writing event 2!
+	if err := m.OnMotionStart("zoneA", 15*time.Second, buf); err != nil {
+		t.Fatalf("OnMotionStart(event2): %v", err)
+	}
+	if len(*infos) != 1 {
+		t.Fatalf("expected event 1 segment closed before event 2, got %d closed segments", len(*infos))
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(*infos) != 2 {
+		t.Fatalf("expected 2 separate segments, got %d", len(*infos))
+	}
+	if got := closedSegmentGOPStarts(t, (*infos)[0]); !slices.Equal(got, []time.Duration{0, 2 * time.Second, 4 * time.Second, 6 * time.Second}) {
+		t.Fatalf("event 1 GOPs = %v", got)
+	}
+	if got := closedSegmentGOPStarts(t, (*infos)[1]); !slices.Equal(got, []time.Duration{12 * time.Second, 14 * time.Second}) {
+		t.Fatalf("event 2 GOPs = %v", got)
+	}
+}
+
+func TestRecorderSetLagBoundAndWriteErrorRecovery(t *testing.T) {
+	p := testParams(t)
+	w, infos := newTestWriter(t)
+	m, err := NewMachine(Config{
+		Mode:        ModeMotion,
+		PreTrigger:  2 * time.Second,
+		PostTrigger: 5 * time.Second,
+		LagBound:    1 * time.Second,
+		Writer:      w,
+	})
+	if err != nil {
+		t.Fatalf("NewMachine failed: %v", err)
+	}
+
+	// Non-positive lagBound is ignored; positive lagBound widens reach-back.
+	m.SetLagBound(0)
+	m.SetLagBound(-time.Second)
+	m.SetLagBound(5 * time.Second)
+
+	buf := ringbuf.New(30*time.Second, 10<<20)
+	buf.SetParams(p)
+	for sec := 0; sec <= 10; sec += 2 {
+		pushGOPUnits(buf, p, sec)
+	}
+	// target = 10s - 2s - 5s = 3s -> starts at keyframe 2s.
+	if err := m.OnMotionStart("zoneA", 10*time.Second, buf); err != nil {
+		t.Fatalf("OnMotionStart: %v", err)
+	}
+
+	// Inject a write error via incomplete params on the next GOP.
+	badGOP := makeGOP(media.Params{}, 10)
+	if err := m.OnGOP(badGOP); err == nil {
+		t.Fatal("expected error from WriteGOPWithAudio with incomplete params")
+	}
+	if _, open := w.OpenPath(); open {
+		t.Fatal("expected writer to close cleanly on write error")
+	}
+	if len(*infos) != 1 {
+		t.Fatalf("expected open segment to close on write error, got %d infos", len(*infos))
+	}
+	if got := closedSegmentGOPStarts(t, (*infos)[0]); !slices.Equal(got, []time.Duration{2 * time.Second, 4 * time.Second, 6 * time.Second, 8 * time.Second}) {
+		t.Fatalf("written GOPs before error = %v", got)
+	}
 }
