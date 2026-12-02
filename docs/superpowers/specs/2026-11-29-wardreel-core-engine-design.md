@@ -368,7 +368,9 @@ box: a `moov` with no `mvex` near the start and no `moof` at the top level.
   Deleting a file that is being served stays as section 6.4 describes.
 - A normal shutdown finalises the segments it closes and those already waiting, for up to 10 seconds. What
   is not finished by then is left as it is and is recovered at the next start-up.
-- A segment that had a write error (section 9) is not finalised. Its file is closed as it stands and its
+- After a write error (section 9) the recorder takes out the fragment it was writing. When that succeeds the
+  file still ends on a whole fragment: it is closed and finalised like any other segment (finalising in place
+  needs no new space). When it does not, the segment is not finalised. Its file is closed as it stands and its
   state is `damaged`, which it keeps while wardreel runs; its row keeps the duration and size the recorder
   had written when it closed the file. `reindex` classifies its file like any other, so a
   file whose fragments are intact may come back as `closed`.
@@ -661,7 +663,7 @@ log.
 | Camera unreachable or drops | Segment closed cleanly. Reconnect with delay growing from 1 to 60 seconds. Gap visible on the timeline. |
 | Codec or resolution change | Segment closed, new one started. |
 | Free space at the floor | Retention runs at once. If it cannot free enough, recording pauses with a status error and resumes automatically when space returns. |
-| Segment write error | The file is closed as it stands, without being finalised, and the segment marked damaged; a new one is attempted. |
+| Segment write error | The fragment being written is taken out and the file is closed and finalised as usual. If it cannot be taken out, the file is closed as it stands, without being finalised, and the segment marked damaged. Either way a new one is attempted. |
 | Storage folder missing or unwritable (unplugged drive, lost network share) | At start-up wardreel still starts, with recording paused and a system status error. Mid-run it is treated as repeated write errors: recording pauses and retries every 10 seconds. Live view continues. |
 | FFmpeg missing, child dies or hangs | Restart with increasing delay (a hung child is killed by the watchdog first). Motion reported unavailable; motion-mode cameras follow their fallback setting within its cap (section 6.6). |
 | Slow browser or decoder | That consumer drops its own data. |
@@ -857,3 +859,7 @@ Not adopted from that panel:
 - Unbounded continuous recording during an FFmpeg outage could make retention delete older motion recordings.
   The driver and agy negotiated the bounded fallback in section 6.6 (per-camera setting, tagged segments,
   cap, fallback deleted first at the floor); the owner approved it on 2026-11-29.
+- A segment write error once made the segment `damaged` even when the fragment being written had been taken
+  out, leaving a whole file. The plan 2a review (agy) found the code finalising such files; agy recommended
+  following the text, the driver recommended changing it so the footage stays playable. The owner chose to
+  change it on 2026-12-02: only a file whose partial fragment could not be taken out is `damaged`.
