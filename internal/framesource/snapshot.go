@@ -208,50 +208,22 @@ func (s *Snapshotter) runSnapshot(buf *ringbuf.Buffer) ([]byte, error) {
 	}
 
 	cmd := s.buildCommand(params.Codec)
-	stdin, err := cmd.StdinPipe()
+	pipes, err := startGuardedCommand(cmd, s.guard)
 	if err != nil {
-		return nil, fmt.Errorf("snapshot stdin pipe: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return nil, fmt.Errorf("snapshot stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		return nil, fmt.Errorf("snapshot stderr pipe: %w", err)
-	}
-
-	if s.guard != nil {
-		s.guard.Prepare(cmd)
-	}
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		_ = stderr.Close()
-		return nil, fmt.Errorf("start snapshot ffmpeg: %w", err)
+		return nil, fmt.Errorf("snapshot ffmpeg: %w", err)
 	}
 	if s.guard != nil {
-		if err := s.guard.Track(cmd); err != nil {
-			_ = cmd.Process.Kill()
-			_ = stdin.Close()
-			_ = stdout.Close()
-			_ = stderr.Close()
-			_ = cmd.Wait()
-			return nil, fmt.Errorf("track snapshot ffmpeg: %w", err)
-		}
 		pid := cmd.Process.Pid
 		defer s.guard.Untrack(pid)
 	}
+	defer pipes.closeParentReadEnds()
 
 	waitCh := make(chan error, 1)
 	go func() {
 		waitCh <- cmd.Wait()
 	}()
 
-	stdinCloser := newAsyncCloser(stdin)
+	stdinCloser := newAsyncCloser(pipes.stdin)
 
 	var (
 		ioWG      sync.WaitGroup
@@ -263,23 +235,23 @@ func (s *Snapshotter) runSnapshot(buf *ringbuf.Buffer) ([]byte, error) {
 	ioWG.Add(3)
 	go func() {
 		defer ioWG.Done()
-		aw := NewAnnexBWriter(stdin)
+		aw := NewAnnexBWriter(pipes.stdin)
 		_ = aw.WriteUnit(params, kf)
 		_ = stdinCloser.Close()
 	}()
 
 	go func() {
 		defer ioWG.Done()
-		b, _ := io.ReadAll(io.LimitReader(stderr, maxSnapshotStderrBytes))
-		_, _ = io.Copy(io.Discard, stderr)
+		b, _ := io.ReadAll(io.LimitReader(pipes.stderr, maxSnapshotStderrBytes))
+		_, _ = io.Copy(io.Discard, pipes.stderr)
 		stderrMsg = strings.TrimSpace(string(b))
 	}()
 
 	go func() {
 		defer ioWG.Done()
-		b, err := io.ReadAll(io.LimitReader(stdout, maxSnapshotBytes+1))
+		b, err := io.ReadAll(io.LimitReader(pipes.stdout, maxSnapshotBytes+1))
 		if len(b) > maxSnapshotBytes {
-			_, _ = io.Copy(io.Discard, stdout)
+			_, _ = io.Copy(io.Discard, pipes.stdout)
 			stdoutErr = fmt.Errorf("snapshot output exceeds %d bytes", maxSnapshotBytes)
 			return
 		}
@@ -306,9 +278,11 @@ func (s *Snapshotter) runSnapshot(buf *ringbuf.Buffer) ([]byte, error) {
 		waitErr = StopProcess(cmd, stdinCloser, waitCh, s.stopTimeout)
 	}
 
-	// Child has exited or been killed above; now wait for IO goroutines and stdin close.
+	// Child has exited or been killed above; now wait for IO goroutines and stdin close
+	// before closing stdout/stderr read ends.
 	stdinCloser.Wait()
 	ioWG.Wait()
+	pipes.closeParentReadEnds()
 
 	if cancelled {
 		return nil, s.baseCtx.Err()

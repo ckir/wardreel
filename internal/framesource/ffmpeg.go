@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -340,9 +341,25 @@ func (s *FFmpegSource) run() {
 				}
 				curDropped := s.buf.Stats().UnitDropped
 				if curDropped > lastUnitDropped {
-					delta := curDropped - lastUnitDropped
-					lastUnitDropped = curDropped
-					s.queue.onRingbufDrop(delta)
+					// Drain all pre-drop items still buffered in subCh so a pre-drop
+					// keyframe cannot prematurely satisfy waitingForKeyframe across the gap.
+					prevDropped := lastUnitDropped
+					discarded := uint64(1) // ev itself
+					for {
+						lastUnitDropped = curDropped
+						n, closed := drainSubCh(subCh)
+						discarded += n
+						if closed {
+							s.queue.onRingbufDrop((lastUnitDropped - prevDropped) + discarded)
+							return
+						}
+						curDropped = s.buf.Stats().UnitDropped
+						if curDropped == lastUnitDropped {
+							break
+						}
+					}
+					s.queue.onRingbufDrop((lastUnitDropped - prevDropped) + discarded)
+					continue
 				}
 				s.queue.enqueue(ev)
 			}
@@ -477,50 +494,17 @@ func (s *FFmpegSource) buildCommand(codec media.Codec) *exec.Cmd {
 
 func (s *FFmpegSource) runChild(activeParams media.Params) (childOutcome, bool) {
 	cmd := s.buildCommand(activeParams.Codec)
-	stdin, err := cmd.StdinPipe()
+	pipes, err := startGuardedCommand(cmd, s.guard)
 	if err != nil {
-		s.setUnavailable(fmt.Sprintf("ffmpeg stdin pipe: %v", err))
-		s.restarts.Add(1)
-		return runFailed, false
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		s.setUnavailable(fmt.Sprintf("ffmpeg stdout pipe: %v", err))
-		s.restarts.Add(1)
-		return runFailed, false
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		s.setUnavailable(fmt.Sprintf("ffmpeg stderr pipe: %v", err))
-		s.restarts.Add(1)
-		return runFailed, false
-	}
-
-	s.guard.Prepare(cmd)
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		_ = stderr.Close()
-		s.setUnavailable(fmt.Sprintf("start ffmpeg: %v", err))
-		s.restarts.Add(1)
-		return runFailed, false
-	}
-	if err := s.guard.Track(cmd); err != nil {
-		_ = cmd.Process.Kill()
-		_ = stdin.Close()
-		_ = stdout.Close()
-		_ = stderr.Close()
-		_ = cmd.Wait()
-		s.setUnavailable(fmt.Sprintf("track ffmpeg: %v", err))
+		s.setUnavailable(fmt.Sprintf("ffmpeg %v", err))
 		s.restarts.Add(1)
 		return runFailed, false
 	}
 
 	pid := cmd.Process.Pid
 	defer s.guard.Untrack(pid)
+	// Closed only after ioWG.Wait() completes on every return path below.
+	defer pipes.closeParentReadEnds()
 
 	waitCh := make(chan error, 1)
 	go func() {
@@ -534,7 +518,7 @@ func (s *FFmpegSource) runChild(activeParams media.Params) (childOutcome, bool) 
 	var firstFrameNano atomic.Int64
 	runStopCh := make(chan struct{})
 	paramChangeCh := make(chan struct{}, 1)
-	stdinCloser := newAsyncCloser(stdin)
+	stdinCloser := newAsyncCloser(pipes.stdin)
 
 	var ioWG sync.WaitGroup
 	ioWG.Add(3)
@@ -542,14 +526,14 @@ func (s *FFmpegSource) runChild(activeParams media.Params) (childOutcome, bool) 
 	// Stderr drainer.
 	go func() {
 		defer ioWG.Done()
-		drainStderr(stderr, s.log)
+		drainStderr(pipes.stderr, s.log)
 	}()
 
 	// Stdout Y4M reader.
 	go func() {
 		defer ioWG.Done()
 		var lastEmit time.Time
-		_ = ParseY4M(stdout, s.width, s.height, func(gray []byte) error {
+		_ = ParseY4M(pipes.stdout, s.width, s.height, func(gray []byte) error {
 			now := time.Now()
 			lastActivityMono.Store(int64(now.Sub(epoch)))
 			firstFrameNano.CompareAndSwap(0, now.Sub(epoch).Nanoseconds()+1)
@@ -576,7 +560,7 @@ func (s *FFmpegSource) runChild(activeParams media.Params) (childOutcome, bool) 
 	// Dedicated stdin writer.
 	go func() {
 		defer ioWG.Done()
-		tracker := &writeTracker{w: stdin}
+		tracker := &writeTracker{w: pipes.stdin}
 		annexB := NewAnnexBWriter(tracker)
 		for {
 			select {
@@ -944,4 +928,92 @@ func readBoundedStderrLine(br *bufio.Reader, maxLen int) (string, bool, error) {
 		s := strings.TrimRight(string(buf), "\r\n")
 		return s, truncated, err
 	}
+}
+
+func drainSubCh(ch <-chan ringbuf.UnitEvent) (uint64, bool) {
+	var drained uint64
+	for {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return drained, true
+			}
+			drained++
+		default:
+			return drained, false
+		}
+	}
+}
+
+type childPipes struct {
+	stdin  *os.File
+	stdout *os.File
+	stderr *os.File
+}
+
+func (p *childPipes) closeParentReadEnds() {
+	if p.stdout != nil {
+		_ = p.stdout.Close()
+		p.stdout = nil
+	}
+	if p.stderr != nil {
+		_ = p.stderr.Close()
+		p.stderr = nil
+	}
+}
+
+// startGuardedCommand attaches explicit os.Pipe handles to cmd so the parent
+// controls pipe lifetimes independently of cmd.Wait().
+func startGuardedCommand(cmd *exec.Cmd, guard *ChildGuard) (childPipes, error) {
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		return childPipes{}, fmt.Errorf("stdin pipe: %w", err)
+	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		return childPipes{}, fmt.Errorf("stdout pipe: %w", err)
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return childPipes{}, fmt.Errorf("stderr pipe: %w", err)
+	}
+
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+
+	if guard != nil {
+		guard.Prepare(cmd)
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
+		return childPipes{}, fmt.Errorf("start: %w", err)
+	}
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+
+	if guard != nil {
+		if err := guard.Track(cmd); err != nil {
+			_ = cmd.Process.Kill()
+			_ = stdinW.Close()
+			_ = stdoutR.Close()
+			_ = stderrR.Close()
+			_ = cmd.Wait()
+			return childPipes{}, fmt.Errorf("track: %w", err)
+		}
+	}
+
+	return childPipes{stdin: stdinW, stdout: stdoutR, stderr: stderrR}, nil
 }

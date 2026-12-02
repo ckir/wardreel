@@ -799,59 +799,96 @@ func TestFFmpegSourceKeyframeOnlyAndRingbufDrop(t *testing.T) {
 	})
 
 	t.Run("ringbuf_drop_resets_annexb", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 16<<20)
 		params := testH264Params(0x62)
-		var dropped atomic.Uint64
-		q := &unitQueue{
-			queueSpan:     time.Second,
-			framesDropped: &dropped,
-			notify:        make(chan struct{}, 1),
+		buf.SetParams(params)
+
+		dir := t.TempDir()
+		unblockPath := filepath.Join(dir, "unblock")
+		tracePath := filepath.Join(dir, "drop_stdin.bin")
+
+		src, err := NewFFmpegSource(FFmpegOptions{
+			Buffer:         buf,
+			DataDir:        dir,
+			QueueSpan:      10 * time.Second,
+			WatchdogPeriod: 5 * time.Second,
+			CommandBuilder: func(_ media.Codec, w, h int) *exec.Cmd {
+				return helperCmd("y4m_gated_trace",
+					"WARDREEL_HELPER_UNBLOCK="+unblockPath,
+					"WARDREEL_HELPER_TRACE="+tracePath,
+					fmt.Sprintf("WARDREEL_HELPER_W=%d", w),
+					fmt.Sprintf("WARDREEL_HELPER_H=%d", h),
+				)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFFmpegSource: %v", err)
+		}
+		defer func() { _ = src.Close() }()
+
+		// Push a small initial keyframe so child starts and receives seq 0 without blocking stdinWriter.
+		buf.Push(makeTaggedUnit(0, true, 0, 1024))
+		waitForCondition(t, 2*time.Second, "initial keyframe fed", func() bool {
+			return src.Status().FramesFed >= 1
+		})
+
+		// Hold queue mutex briefly so the subscriber goroutine stalls on enqueue,
+		// filling subCh (depth 64, including pre-drop keyframe seq 10) and triggering ringbuf.UnitDropped.
+		src.queue.mu.Lock()
+		for seq := uint32(1); seq <= 75; seq++ {
+			kf := seq == 10
+			buf.Push(makeTaggedUnit(time.Duration(seq)*10*time.Millisecond, kf, seq, 1024))
+		}
+		droppedInRingbuf := buf.Stats().UnitDropped
+		src.queue.mu.Unlock()
+		if droppedInRingbuf == 0 {
+			t.Fatalf("expected ringbuf UnitDropped > 0")
 		}
 
-		var out bytes.Buffer
-		annexB := NewAnnexBWriter(&out)
+		waitForCondition(t, 2*time.Second, "FFmpegSource observes ringbuf drop", func() bool {
+			return src.Status().FramesDropped > 0
+		})
 
-		q.enqueue(ringbuf.UnitEvent{Params: params, Unit: makeTaggedUnit(0, true, 0, 32)})
-		ev0, reset0, ok := q.popFront()
-		if !ok || reset0 {
-			t.Fatalf("unexpected initial popFront: ok=%v reset=%v", ok, reset0)
-		}
-		if err := annexB.WriteUnit(ev0.Params, ev0.Unit); err != nil {
-			t.Fatalf("WriteUnit 0: %v", err)
-		}
+		// Post-drop non-keyframe seq 76 must be discarded; post-drop keyframe seq 77 must resume with SPS/PPS.
+		buf.Push(makeTaggedUnit(800*time.Millisecond, false, 76, 1024))
+		buf.Push(makeTaggedUnit(850*time.Millisecond, true, 77, 1024))
 
-		// Queue one unit, then report a ringbuf drop delta of 3.
-		q.enqueue(ringbuf.UnitEvent{Params: params, Unit: makeTaggedUnit(50*time.Millisecond, false, 1, 32)})
-		q.onRingbufDrop(3)
-
-		// Non-keyframe after drop must be discarded; keyframe must resume with needReset=true.
-		q.enqueue(ringbuf.UnitEvent{Params: params, Unit: makeTaggedUnit(100*time.Millisecond, false, 2, 32)})
-		q.enqueue(ringbuf.UnitEvent{Params: params, Unit: makeTaggedUnit(150*time.Millisecond, true, 3, 32)})
-
-		ev3, reset3, ok := q.popFront()
-		if !ok || !reset3 {
-			t.Fatalf("expected resumed keyframe with needReset=true, got ok=%v reset=%v", ok, reset3)
+		if err := os.WriteFile(unblockPath, []byte("go"), 0o600); err != nil {
+			t.Fatalf("write unblock: %v", err)
 		}
-		if reset3 {
-			annexB.Reset()
-		}
-		if err := annexB.WriteUnit(ev3.Params, ev3.Unit); err != nil {
-			t.Fatalf("WriteUnit 3: %v", err)
+		waitForCondition(t, 3*time.Second, "resumed keyframe 77 fed after ringbuf drop", func() bool {
+			return src.Status().FramesFed >= 2
+		})
+		if err := src.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
 		}
 
-		if got := dropped.Load(); got != 5 {
-			t.Fatalf("FramesDropped = %d, want 5 (1 queued + 3 ringbuf delta + 1 post-drop non-keyframe)", got)
+		raw, err := os.ReadFile(tracePath)
+		if err != nil {
+			t.Fatalf("read trace: %v", err)
 		}
-
-		nalus := splitAnnexBNALUs(out.Bytes())
-		idr3Idx := -1
+		nalus := splitAnnexBNALUs(raw)
+		var seqs []uint32
+		idr77Idx := -1
 		for i, n := range nalus {
-			if len(n) >= 5 && n[0] == 0x65 && binary.BigEndian.Uint32(n[1:5]) == 3 {
-				idr3Idx = i
-				break
+			if len(n) >= 5 && (n[0] == 0x65 || n[0] == 0x41) {
+				seq := binary.BigEndian.Uint32(n[1:5])
+				seqs = append(seqs, seq)
+				if seq == 77 {
+					idr77Idx = i
+				}
 			}
 		}
-		if idr3Idx < 2 || !bytes.Equal(nalus[idr3Idx-2], params.SPS) || !bytes.Equal(nalus[idr3Idx-1], params.PPS) {
-			t.Fatalf("resumed keyframe 3 not preceded by SPS/PPS after ringbuf drop (idx=%d)", idr3Idx)
+		for _, seq := range seqs {
+			if seq == 10 {
+				t.Fatalf("pre-drop keyframe seq 10 leaked past ringbuf drop drain; seqs=%v", seqs)
+			}
+			if seq == 76 {
+				t.Fatalf("post-drop non-keyframe seq 76 should not reach child; seqs=%v", seqs)
+			}
+		}
+		if idr77Idx < 2 || !bytes.Equal(nalus[idr77Idx-2], params.SPS) || !bytes.Equal(nalus[idr77Idx-1], params.PPS) {
+			t.Fatalf("resumed keyframe 77 not preceded by SPS/PPS after ringbuf drop (idx=%d, seqs=%v)", idr77Idx, seqs)
 		}
 	})
 
