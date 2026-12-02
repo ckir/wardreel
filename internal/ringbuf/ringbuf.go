@@ -9,11 +9,14 @@ import (
 	"github.com/ckir/wardreel/internal/media"
 )
 
-// GOP is one keyframe group: a keyframe and every unit up to the next keyframe.
+// GOP is one keyframe group: a keyframe and every unit up to the next keyframe,
+// along with any audio units that arrived during the group.
 type GOP struct {
-	Params media.Params
-	Units  []media.Unit
-	Bytes  int
+	Params      media.Params
+	AudioParams media.AudioParams
+	Units       []media.Unit
+	Audio       []media.AudioUnit
+	Bytes       int
 
 	// NextDTS is the decode time of the keyframe that ended this group, which
 	// is when its last picture stops being shown. HasNext is false when the
@@ -37,18 +40,19 @@ type Stats struct {
 
 // Buffer is safe for one writer and any number of readers.
 type Buffer struct {
-	mu       sync.Mutex
-	maxSpan  time.Duration
-	maxBytes int
-	params   media.Params
-	closed   []GOP
-	open     *GOP
-	bytes    int
-	capHit   bool
-	dropped  uint64
-	aborted  uint64
-	subs     map[int]chan GOP
-	nextSub  int
+	mu          sync.Mutex
+	maxSpan     time.Duration
+	maxBytes    int
+	params      media.Params
+	audioParams media.AudioParams
+	closed      []GOP
+	open        *GOP
+	bytes       int
+	capHit      bool
+	dropped     uint64
+	aborted     uint64
+	subs        map[int]chan GOP
+	nextSub     int
 }
 
 // New returns a buffer that keeps at least maxSpan of video and at most maxBytes.
@@ -63,13 +67,41 @@ func (b *Buffer) SetParams(p media.Params) {
 	b.mu.Unlock()
 }
 
+// SetAudioParams records the audio parameters stamped onto every group that starts afterwards.
+func (b *Buffer) SetAudioParams(p media.AudioParams) {
+	b.mu.Lock()
+	b.audioParams = p
+	b.mu.Unlock()
+}
+
+// PushAudio adds one audio unit to the currently open keyframe group. Audio
+// before the first keyframe is discarded.
+func (b *Buffer) PushAudio(u media.AudioUnit) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.open == nil {
+		return
+	}
+	b.open.Audio = append(b.open.Audio, u)
+	b.open.Bytes += u.Size()
+	b.bytes += u.Size()
+	if b.open.Bytes > b.maxBytes {
+		b.bytes -= b.open.Bytes
+		b.open = nil
+		b.aborted++
+		b.capHit = true
+		return
+	}
+	b.evict()
+}
+
 // Push adds one unit. Units before the first keyframe are discarded.
 func (b *Buffer) Push(u media.Unit) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if u.Keyframe {
 		b.closeOpen(&u)
-		b.open = &GOP{Params: b.params}
+		b.open = &GOP{Params: b.params, AudioParams: b.audioParams}
 	}
 	if b.open == nil {
 		return

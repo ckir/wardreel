@@ -42,7 +42,7 @@ var deviceName = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9]|lpt[0-9])$`)
 // writeGroup writes one keyframe group. Tests replace it to make a write
 // fail inside Run.
 var writeGroup = func(w *segment.Writer, g ringbuf.GOP) error {
-	return w.WriteGOP(g.Params, g.Units, g.NextDTS, g.HasNext)
+	return w.WriteGOPWithAudio(g.Params, g.AudioParams, g.Units, g.Audio, g.NextDTS, g.HasNext)
 }
 
 // openSegmentFile is set by tests to wrap segment files opened by Run.
@@ -214,7 +214,8 @@ func Run(ctx context.Context, o Options) error {
 		drops, lastDrop := 0, ""
 		err := ingest.RunOnce(ctx, ingest.Config{
 			URL: o.URL, UDP: o.UDP, Clock: clock,
-			OnDrop: func(reason string) { drops++; lastDrop = reason },
+			OnDrop:         func(reason string) { drops++; lastDrop = reason },
+			OnAudioSkipped: func(reason string) { log.Info(reason) },
 		}, s)
 
 		buf.Flush()

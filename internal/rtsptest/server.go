@@ -14,6 +14,7 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/mpeg4audio"
 	"github.com/pion/rtp"
 
 	"github.com/ckir/wardreel/internal/media"
@@ -63,6 +64,14 @@ type Options struct {
 
 	// UDP enables UDP RTP/RTCP transport on free local ports alongside TCP.
 	UDP bool
+
+	// AudioCodec adds an AAC or Opus audio track alongside video, sending
+	// valid silent audio frames at 48 kHz stereo.
+	AudioCodec media.AudioCodec
+
+	// AudioG711 adds a G.711 PCMA audio track alongside video (unsupported by
+	// fMP4, used to test that wardreel skips and reports it).
+	AudioG711 bool
 }
 
 // frame is one access unit to send. together marks a unit sent in the same
@@ -170,10 +179,81 @@ func StartWith(o Options) (*Server, error) {
 		s.mu.Unlock()
 		return nil, err
 	}
-	desc := &description.Session{Medias: []*description.Media{{
+	medias := []*description.Media{{
 		Type:    description.MediaTypeVideo,
 		Formats: []format.Format{forma},
-	}}}
+	}}
+	var (
+		audioMedia *description.Media
+		audioSend  func(ts uint32)
+		audioStep  uint32
+		audioTick  time.Duration
+	)
+	switch {
+	case o.AudioCodec == media.AAC:
+		fAAC := &format.MPEG4Audio{
+			PayloadTyp:       97,
+			ProfileLevelID:   1,
+			SizeLength:       13,
+			IndexLength:      3,
+			IndexDeltaLength: 3,
+			Config: &mpeg4audio.AudioSpecificConfig{
+				Type:          mpeg4audio.ObjectTypeAACLC,
+				SampleRate:    48000,
+				ChannelConfig: 2,
+			},
+		}
+		aenc, aerr := fAAC.CreateEncoder()
+		if aerr != nil {
+			s.mu.Unlock()
+			s.srv.Close()
+			return nil, aerr
+		}
+		audioMedia = &description.Media{
+			Type:    description.MediaTypeAudio,
+			Formats: []format.Format{fAAC},
+		}
+		medias = append(medias, audioMedia)
+		silentAAC := []byte{0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c}
+		audioStep = 1024
+		audioTick = time.Duration(1024) * time.Second / 48000
+		audioSend = func(ts uint32) {
+			if pkts, perr := aenc.Encode([][]byte{silentAAC}); perr == nil {
+				for _, p := range pkts {
+					p.Timestamp = ts
+					_ = s.stream.WritePacketRTP(audioMedia, p)
+				}
+			}
+		}
+	case o.AudioCodec == media.Opus:
+		fOpus := &format.Opus{PayloadTyp: 97, ChannelCount: 2}
+		oenc, oerr := fOpus.CreateEncoder()
+		if oerr != nil {
+			s.mu.Unlock()
+			s.srv.Close()
+			return nil, oerr
+		}
+		audioMedia = &description.Media{
+			Type:    description.MediaTypeAudio,
+			Formats: []format.Format{fOpus},
+		}
+		medias = append(medias, audioMedia)
+		silentOpus := []byte{0xf8, 0xff, 0xfe}
+		audioStep = 960
+		audioTick = 20 * time.Millisecond
+		audioSend = func(ts uint32) {
+			if pkt, perr := oenc.Encode(silentOpus); perr == nil {
+				pkt.Timestamp = ts
+				_ = s.stream.WritePacketRTP(audioMedia, pkt)
+			}
+		}
+	case o.AudioG711:
+		medias = append(medias, &description.Media{
+			Type:    description.MediaTypeAudio,
+			Formats: []format.Format{&format.G711{PayloadTyp: 8, MULaw: false, SampleRate: 8000, ChannelCount: 1}},
+		})
+	}
+	desc := &description.Session{Medias: medias}
 	s.stream = &gortsplib.ServerStream{Server: s.srv, Desc: desc}
 	if err = s.stream.Initialize(); err != nil {
 		s.mu.Unlock()
@@ -228,6 +308,24 @@ func StartWith(o Options) (*Server, error) {
 
 	s.wg.Add(1)
 	go s.play(enc, desc.Medias[0], frames, o.FPS, o.PTS != nil, clipTicks, o.Codec, o.DelayParams, o.CorruptDTSAt)
+	if audioSend != nil {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			tick := time.NewTicker(audioTick)
+			defer tick.Stop()
+			var ts uint32
+			for {
+				select {
+				case <-s.done:
+					return
+				case <-tick.C:
+					audioSend(ts)
+					ts += audioStep
+				}
+			}
+		}()
+	}
 	return s, nil
 }
 

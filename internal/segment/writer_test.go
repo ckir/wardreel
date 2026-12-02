@@ -321,7 +321,7 @@ func TestWriteErrorIsReportedAsDamage(t *testing.T) {
 // behind or reported, or a full disc would fill the index with empty files.
 func TestFileWithoutVideoIsRemoved(t *testing.T) {
 	w, infos := newWriter(t, time.Minute)
-	if err := w.open(testParams(t), gop(0, 1)[0]); err != nil {
+	if err := w.open(testParams(t), media.AudioParams{}, gop(0, 1)[0]); err != nil {
 		t.Fatal(err)
 	}
 	path := w.info.Path
@@ -602,7 +602,7 @@ func TestGroupStartingBeforeTheLastEndedStartsANewFile(t *testing.T) {
 // An empty file that cannot be deleted still exists, so it is reported.
 func TestEmptyFileThatCannotBeDeletedIsReported(t *testing.T) {
 	w, infos := newWriter(t, time.Minute)
-	if err := w.open(testParams(t), gop(0, 1)[0]); err != nil {
+	if err := w.open(testParams(t), media.AudioParams{}, gop(0, 1)[0]); err != nil {
 		t.Fatal(err)
 	}
 	// Point the writer at something that cannot be removed: a folder that is not empty.

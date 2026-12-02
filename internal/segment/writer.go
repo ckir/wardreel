@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/mpeg4audio"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4/seekablebuffer"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/mp4/codecs"
@@ -143,16 +144,21 @@ type Writer struct {
 	// tests set it to inject write or truncate failures.
 	OpenFile func(path string) (File, error)
 
-	f            File
-	info         Info
-	params       media.Params
-	startArrival time.Duration
-	startDTS     int64
-	endDTS       int64 // decode time at which the last picture written ends
-	seq          uint32
-	damaged      bool
-	failure      error // what set damaged
-	rec          *Record
+	f             File
+	info          Info
+	params        media.Params
+	audioParams   media.AudioParams
+	startArrival  time.Duration
+	startDTS      int64
+	endDTS        int64 // decode time at which the last picture written ends
+	hasAudio      bool
+	startAudioPTS int64
+	endAudioPTS   int64
+	audioOffset   int64
+	seq           uint32
+	damaged       bool
+	failure       error // what set damaged
+	rec           *Record
 }
 
 // WriteGOP appends one keyframe group as one fragment. nextDTS is the decode
@@ -170,6 +176,12 @@ type Writer struct {
 // Close it: the partly written fragment has been removed, or, where even
 // that failed, the file will be reported as damaged when it is closed.
 func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, hasNext bool) error {
+	return w.WriteGOPWithAudio(p, media.AudioParams{}, units, nil, nextDTS, hasNext)
+}
+
+// WriteGOPWithAudio appends one keyframe group and any audio units that arrived
+// during it as one fragment (decision 0002).
+func (w *Writer) WriteGOPWithAudio(p media.Params, ap media.AudioParams, units []media.Unit, audio []media.AudioUnit, nextDTS int64, hasNext bool) error {
 	if len(units) == 0 || !units[0].Keyframe {
 		return fmt.Errorf("segment: a group must start with a keyframe")
 	}
@@ -208,7 +220,7 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 		// the file began, a new file re-anchors them.
 		drift := (units[0].Arrival - w.startArrival) - ticks(units[0].DTS-w.startDTS)
 		drifted := drift > MaxDrift || drift < -MaxDrift
-		if restarted || drifted || !p.Equal(w.params) || ticks(units[0].DTS-w.startDTS) >= w.MaxLen {
+		if restarted || drifted || !p.Equal(w.params) || !ap.Equal(w.audioParams) || ticks(units[0].DTS-w.startDTS) >= w.MaxLen {
 			// A failure to close the old file has been reported through
 			// OnClose, with the file marked damaged. It must not cost the
 			// group in hand, which belongs to the next file.
@@ -223,7 +235,7 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 		if hasSqueezedLead(units, nextDTS, hasNext) {
 			return nil
 		}
-		if err := w.open(p, units[0]); err != nil {
+		if err := w.open(p, ap, units[0]); err != nil {
 			return err
 		}
 	}
@@ -261,11 +273,74 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 		w.damaged, w.failure = true, err
 		return fmt.Errorf("segment: %w", err)
 	}
-	part := fmp4.Part{SequenceNumber: w.seq, Tracks: []*fmp4.PartTrack{{
+	partTracks := []*fmp4.PartTrack{{
 		ID:       1,
 		BaseTime: uint64(units[0].DTS - w.startDTS),
 		Samples:  samples,
-	}}}
+	}}
+
+	var (
+		audioSamples    []*fmp4.Sample
+		audioBase       uint64
+		nextHasAudio    = w.hasAudio
+		nextStartAudio  = w.startAudioPTS
+		nextAudioOffset = w.audioOffset
+		nextEndAudioPTS = w.endAudioPTS
+	)
+	if w.audioParams.Complete() && len(audio) > 0 {
+		var kept []media.AudioUnit
+		for _, a := range audio {
+			if len(a.Payload) == 0 {
+				continue
+			}
+			if len(kept) > 0 && a.PTS <= kept[len(kept)-1].PTS {
+				continue
+			}
+			if w.hasAudio && a.PTS < w.endAudioPTS {
+				continue
+			}
+			kept = append(kept, a)
+		}
+		if len(kept) > 0 {
+			if !nextHasAudio {
+				nextHasAudio = true
+				nextStartAudio = kept[0].PTS
+				if diff := kept[0].Arrival - w.startArrival; diff > 0 {
+					sr := int64(w.audioParams.SampleRate)
+					nextAudioOffset = int64(diff/time.Second)*sr + int64(diff%time.Second)*sr/int64(time.Second)
+				}
+			}
+			audioBase = uint64(kept[0].PTS - nextStartAudio + nextAudioOffset)
+			audioSamples = make([]*fmp4.Sample, len(kept))
+			defDur := uint32(1024)
+			if w.audioParams.Codec == media.Opus {
+				defDur = 960
+			}
+			for i, a := range kept {
+				var dur uint32
+				switch {
+				case i+1 < len(kept):
+					dur = uint32(kept[i+1].PTS - a.PTS)
+				case i > 0:
+					dur = audioSamples[i-1].Duration
+				default:
+					dur = defDur
+				}
+				audioSamples[i] = &fmp4.Sample{
+					Duration: dur,
+					Payload:  a.Payload,
+				}
+			}
+			nextEndAudioPTS = kept[len(kept)-1].PTS + int64(audioSamples[len(audioSamples)-1].Duration)
+			partTracks = append(partTracks, &fmp4.PartTrack{
+				ID:       2,
+				BaseTime: audioBase,
+				Samples:  audioSamples,
+			})
+		}
+	}
+
+	part := fmp4.Part{SequenceNumber: w.seq, Tracks: partTracks}
 	// The fragment is built in memory and written in one call, so that the
 	// recorder knows where its samples lie without reading the file back.
 	var buf seekablebuffer.Buffer
@@ -289,17 +364,32 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 	w.seq++
 	w.endDTS = units[last].DTS + int64(samples[last].Duration)
 	run := Run{BaseTime: part.Tracks[0].BaseTime, Offset: offset + moof.size + 8}
+	var videoBytes int64
 	for _, s := range samples {
+		videoBytes += int64(len(s.Payload))
 		run.Samples = append(run.Samples, Sample{
 			Size: uint32(len(s.Payload)), Duration: s.Duration, PTSOffset: s.PTSOffset, Sync: !s.IsNonSyncSample,
 		})
 	}
 	w.rec.Tracks[0].Runs = append(w.rec.Tracks[0].Runs, run)
+	if len(audioSamples) > 0 && len(w.rec.Tracks) > 1 {
+		w.hasAudio = nextHasAudio
+		w.startAudioPTS = nextStartAudio
+		w.audioOffset = nextAudioOffset
+		w.endAudioPTS = nextEndAudioPTS
+		arun := Run{BaseTime: audioBase, Offset: offset + moof.size + 8 + videoBytes}
+		for _, s := range audioSamples {
+			arun.Samples = append(arun.Samples, Sample{
+				Size: uint32(len(s.Payload)), Duration: s.Duration, Sync: true,
+			})
+		}
+		w.rec.Tracks[1].Runs = append(w.rec.Tracks[1].Runs, arun)
+	}
 	w.rec.End = offset + int64(len(frag))
 	return nil
 }
 
-func (w *Writer) open(p media.Params, first media.Unit) error {
+func (w *Writer) open(p media.Params, ap media.AudioParams, first media.Unit) error {
 	start := w.Wall(first.Arrival).UTC()
 	dir := filepath.Join(w.Dir, w.Camera, start.Format("2006"), start.Format("01"), start.Format("02"), start.Format("15"))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -331,7 +421,28 @@ func (w *Writer) open(p media.Params, first media.Unit) error {
 	} else {
 		codec = &codecs.H264{SPS: p.SPS, PPS: p.PPS}
 	}
-	init := fmp4.Init{Tracks: []*fmp4.InitTrack{{ID: 1, TimeScale: media.ClockRate, Codec: codec}}}
+	initTracks := []*fmp4.InitTrack{{ID: 1, TimeScale: media.ClockRate, Codec: codec}}
+	if ap.Complete() {
+		var ac codecs.Codec
+		switch ap.Codec {
+		case media.AAC:
+			var asc mpeg4audio.AudioSpecificConfig
+			if aerr := asc.Unmarshal(ap.Config); aerr != nil {
+				f.Close()
+				if rerr := remove(path); rerr != nil && w.OnClose != nil {
+					w.OnClose(Info{Path: path, Start: start, Fallback: w.Fallback, Damaged: true, Err: errors.Join(aerr, rerr), State: Damaged})
+				}
+				return fmt.Errorf("segment: %w", aerr)
+			}
+			ac = &codecs.MPEG4Audio{Config: asc}
+		case media.Opus:
+			ac = &codecs.Opus{ChannelCount: ap.Channels}
+		}
+		if ac != nil {
+			initTracks = append(initTracks, &fmp4.InitTrack{ID: 2, TimeScale: uint32(ap.SampleRate), Codec: ac})
+		}
+	}
+	init := fmp4.Init{Tracks: initTracks}
 	rec, head, err := w.head(&init)
 	if err == nil {
 		_, err = f.Write(head)
@@ -344,7 +455,8 @@ func (w *Writer) open(p media.Params, first media.Unit) error {
 		}
 		return fmt.Errorf("segment: %w", err)
 	}
-	w.f, w.params, w.seq, w.damaged, w.failure = f, p, 0, false, nil
+	w.f, w.params, w.audioParams, w.seq, w.damaged, w.failure = f, p, ap, 0, false, nil
+	w.hasAudio, w.startAudioPTS, w.endAudioPTS, w.audioOffset = false, 0, 0, 0
 	w.startArrival = first.Arrival
 	w.startDTS, w.endDTS = first.DTS, first.DTS
 	w.info = Info{Path: path, Start: start, Fallback: w.Fallback}
@@ -384,11 +496,15 @@ func (w *Writer) head(init *fmp4.Init) (*Record, []byte, error) {
 	out = append(out, freeHeader(16)...)
 	out = append(out, make([]byte, 8)...)
 	out = append(out, moov...)
+	tracks := make([]Track, len(init.Tracks))
+	for i, tr := range init.Tracks {
+		tracks[i] = Track{ID: uint32(tr.ID)}
+	}
 	rec := &Record{
 		FtypSize: ftyp.size,
 		SlotSize: slot,
 		Moov:     append([]byte(nil), moov...),
-		Tracks:   []Track{{ID: 1}},
+		Tracks:   tracks,
 		End:      int64(len(out)),
 	}
 	return rec, out, nil

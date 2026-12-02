@@ -11,6 +11,7 @@ import (
 
 	"github.com/bluenviron/gortsplib/v5"
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
+	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h265"
@@ -23,6 +24,13 @@ import (
 type Sink interface {
 	SetParams(media.Params)
 	Push(media.Unit)
+}
+
+// AudioSink is optionally implemented by a Sink that also accepts audio
+// alongside video (decision 0002). ringbuf.Buffer implements it.
+type AudioSink interface {
+	SetAudioParams(media.AudioParams)
+	PushAudio(media.AudioUnit)
 }
 
 // Config describes one stream.
@@ -38,6 +46,11 @@ type Config struct {
 	// OnDrop is called, from the stream's goroutine, each time a picture is
 	// discarded, with the reason. It may be nil.
 	OnDrop func(reason string)
+
+	// OnAudioSkipped is called when the stream carries an audio track whose
+	// codec cannot be stored unmodified in fMP4 (for example G.711), with a
+	// human-readable reason such as "audio not recorded: G.711". It may be nil.
+	OnAudioSkipped func(reason string)
 }
 
 // ErrNoVideo is returned when the stream offers neither H264 nor H265.
@@ -135,11 +148,118 @@ func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
 		return fail(err)
 	}
 
+	// Optional audio track (decision 0002): record AAC or Opus unmodified;
+	// report unsupported codecs (such as G.711) without failing video.
+	var (
+		audioSink    AudioSink
+		audioMedi    *description.Media
+		audioForma   format.Format
+		audioParams  media.AudioParams
+		aacFrameStep int64
+		onAudioPkt   func(*rtp.Packet)
+	)
+	if as, ok := sink.(AudioSink); ok {
+		audioSink = as
+		audioSink.SetAudioParams(media.AudioParams{})
+	}
+	var fAAC *format.MPEG4Audio
+	var fOpus *format.Opus
+	if audioSink != nil {
+		if am := desc.FindFormat(&fAAC); am != nil && fAAC.Config != nil {
+			cfgBytes, merr := fAAC.Config.Marshal()
+			if merr == nil {
+				ch := int(fAAC.Config.ChannelConfig)
+				if ch == 7 {
+					ch = 8
+				}
+				if ch == 0 {
+					ch = fAAC.Config.ChannelCount
+				}
+				ap := media.AudioParams{
+					Codec:      media.AAC,
+					SampleRate: fAAC.ClockRate(),
+					Channels:   ch,
+					Config:     cfgBytes,
+				}
+				if ap.Complete() {
+					if aacDec, derr := fAAC.CreateDecoder(); derr == nil {
+						if _, serr := c.Setup(desc.BaseURL, am, 0, 0); serr == nil {
+							audioMedi, audioForma, audioParams = am, fAAC, ap
+							aacFrameStep = 1024
+							if fAAC.Config.FrameLengthFlag {
+								aacFrameStep = 960
+							}
+							audioSink.SetAudioParams(audioParams)
+							onAudioPkt = func(pkt *rtp.Packet) {
+								pts, ok := c.PacketPTS(audioMedi, pkt)
+								if !ok {
+									return
+								}
+								aus, derr := aacDec.Decode(pkt)
+								if derr != nil {
+									return
+								}
+								arr := cfg.Clock()
+								for i, au := range aus {
+									if len(au) == 0 {
+										continue
+									}
+									audioSink.PushAudio(media.AudioUnit{
+										Arrival: arr,
+										PTS:     pts + int64(i)*aacFrameStep,
+										Payload: au,
+									})
+								}
+							}
+						}
+					}
+				}
+			}
+		} else if am := desc.FindFormat(&fOpus); am != nil {
+			ap := media.AudioParams{
+				Codec:      media.Opus,
+				SampleRate: fOpus.ClockRate(),
+				Channels:   fOpus.ChannelCount,
+			}
+			if ap.Complete() {
+				if opusDec, derr := fOpus.CreateDecoder(); derr == nil {
+					if _, serr := c.Setup(desc.BaseURL, am, 0, 0); serr == nil {
+						audioMedi, audioForma, audioParams = am, fOpus, ap
+						audioSink.SetAudioParams(audioParams)
+						onAudioPkt = func(pkt *rtp.Packet) {
+							pts, ok := c.PacketPTS(audioMedi, pkt)
+							if !ok {
+								return
+							}
+							frame, derr := opusDec.Decode(pkt)
+							if derr != nil || len(frame) == 0 {
+								return
+							}
+							audioSink.PushAudio(media.AudioUnit{
+								Arrival: cfg.Clock(),
+								PTS:     pts,
+								Payload: frame,
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+	if audioMedi == nil && cfg.OnAudioSkipped != nil {
+		if reason := skippedAudioReason(desc); reason != "" {
+			cfg.OnAudioSkipped(reason)
+		}
+	}
+
 	// The callback is registered with the client's internal state, so it must
 	// not be registered while this function's own AfterFunc is closing the
 	// client. Disarm it first; if it has already fired, the context is over.
 	if !stop() {
 		return ctx.Err()
+	}
+	if audioMedi != nil && onAudioPkt != nil {
+		c.OnPacketRTP(audioMedi, audioForma, onAudioPkt)
 	}
 	var pushed, timedOut atomic.Bool
 	started := false
@@ -296,4 +416,19 @@ func mergeParams(p media.Params, au [][]byte) (media.Params, bool) {
 		}
 	}
 	return p, changed
+}
+
+// skippedAudioReason reports why an audio track in desc was not set up, or ""
+// when the session offers no audio media.
+func skippedAudioReason(desc *description.Session) string {
+	var fG711 *format.G711
+	if desc.FindFormat(&fG711) != nil {
+		return "audio not recorded: G.711"
+	}
+	for _, m := range desc.Medias {
+		if m.Type == description.MediaTypeAudio && len(m.Formats) > 0 {
+			return "audio not recorded: " + m.Formats[0].Codec()
+		}
+	}
+	return ""
 }
