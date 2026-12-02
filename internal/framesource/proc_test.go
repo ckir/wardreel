@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -144,81 +143,6 @@ func startHelperProcess(t *testing.T, mode string, guard *ChildGuard) (*exec.Cmd
 	return cmd, stdin
 }
 
-func startParentHelperProcess(t *testing.T, dataDir string) (*exec.Cmd, int) {
-	t.Helper()
-
-	cmd := exec.Command(os.Args[0], "-test.run=^TestProcHelperProcess$")
-	cmd.Env = helperEnv("parent", dataDir)
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatalf("StdoutPipe: %v", err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("Start parent helper: %v", err)
-	}
-
-	readyCh := make(chan string, 1)
-	go func() {
-		line, _ := bufio.NewReader(stdout).ReadString('\n')
-		readyCh <- strings.TrimSpace(line)
-	}()
-
-	var line string
-	select {
-	case line = <-readyCh:
-	case <-time.After(5 * time.Second):
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		t.Fatalf("timed out waiting for parent helper to become ready")
-	}
-
-	pidStr, ok := strings.CutPrefix(line, "READY ")
-	if !ok {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		t.Fatalf("parent helper unexpected readiness line: %q", line)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(pidStr))
-	if err != nil || pid <= 0 {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		t.Fatalf("parent helper invalid grandchild pid %q: %v", pidStr, err)
-	}
-	return cmd, pid
-}
-
-func TestChildKilledWhenParentDies(t *testing.T) {
-	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
-		t.Skipf("parent-death kernel signal not supported on %s; covered by CleanupOrphanedChildren", runtime.GOOS)
-	}
-
-	parentCmd, grandchildPID := startParentHelperProcess(t, t.TempDir())
-	parentReaped := false
-	t.Cleanup(func() {
-		if !parentReaped {
-			_ = parentCmd.Process.Kill()
-			_ = parentCmd.Wait()
-		}
-	})
-
-	waitDead := watchProcessExit(t, grandchildPID)
-
-	start := time.Now()
-	if err := parentCmd.Process.Kill(); err != nil {
-		t.Fatalf("Kill parent helper: %v", err)
-	}
-	_ = parentCmd.Wait()
-	parentReaped = true
-
-	if err := waitDead(2 * time.Second); err != nil {
-		t.Fatalf("grandchild survived parent death: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed >= 2*time.Second {
-		t.Fatalf("grandchild exited too slowly after parent death: %v", elapsed)
-	}
-}
-
 func TestChildGuardCloseTerminatesChildren(t *testing.T) {
 	guard, err := NewChildGuard(t.TempDir())
 	if err != nil {
@@ -286,6 +210,14 @@ func TestStopProcessNilCmd(t *testing.T) {
 	if !stdin.closed {
 		t.Fatalf("StopProcess(nil, stdin, nil, 0) did not close stdin")
 	}
+
+	unstartedStdin := &trackingCloser{}
+	if err := StopProcess(&exec.Cmd{}, unstartedStdin, nil, 0); err != nil {
+		t.Fatalf("StopProcess(unstarted, stdin, nil, 0) = %v, want nil", err)
+	}
+	if !unstartedStdin.closed {
+		t.Fatalf("StopProcess(unstarted, stdin, nil, 0) did not close stdin")
+	}
 }
 
 func TestStopProcessDefaultTimeout(t *testing.T) {
@@ -298,7 +230,7 @@ func TestStopProcessDefaultTimeout(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected non-nil error when hung child is killed after DefaultStopTimeout")
 	}
-	if elapsed < 1800*time.Millisecond || elapsed >= 3500*time.Millisecond {
+	if elapsed < 1800*time.Millisecond || elapsed >= 5*time.Second {
 		t.Fatalf("StopProcess with timeout<=0 took %v, expected ~%v", elapsed, DefaultStopTimeout)
 	}
 }

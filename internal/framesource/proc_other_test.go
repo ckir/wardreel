@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -340,6 +341,9 @@ func TestChildGuardClosePIDReuseSafety(t *testing.T) {
 	var killed []int
 	killPID = func(pid int) error {
 		killed = append(killed, pid)
+		if pid == 106 {
+			return syscall.ESRCH
+		}
 		return nil
 	}
 
@@ -349,29 +353,37 @@ func TestChildGuardClosePIDReuseSafety(t *testing.T) {
 	}
 
 	// Seed tracked entries directly to simulate different PID reuse scenarios:
-	// 101: matching StartTime -> should be killed
-	// 102: mismatched StartTime -> reused PID, must NOT be killed
-	// 103: empty StartTime, ffmpeg comm -> should be killed
-	// 104: empty StartTime, non-ffmpeg comm -> must NOT be killed
+	// 101: matching StartTime + matching Comm (even non-ffmpeg test binary) -> killed
+	// 102: mismatched StartTime + matching Comm -> reused PID, must NOT be killed
+	// 103: empty StartTime + empty Comm, live ffmpeg comm -> killed
+	// 104: empty StartTime + empty Comm, live non-ffmpeg comm -> must NOT be killed
 	// 105: dead process (ok=false) -> must NOT be killed
+	// 106: matching StartTime + matching Comm, kill returns ESRCH -> ignored, no error
+	// 107: matching StartTime + mismatched Comm (same-second reuse) -> must NOT be killed
 	guard.mu.Lock()
-	guard.pids[101] = trackedPID{PID: 101, StartTime: "Mon Dec  2 18:00:00 2026"}
-	guard.pids[102] = trackedPID{PID: 102, StartTime: "Mon Dec  2 18:00:00 2026"}
-	guard.pids[103] = trackedPID{PID: 103, StartTime: ""}
-	guard.pids[104] = trackedPID{PID: 104, StartTime: ""}
-	guard.pids[105] = trackedPID{PID: 105, StartTime: "Mon Dec  2 18:00:00 2026"}
+	guard.pids[101] = trackedPID{PID: 101, Comm: "framesource.test", StartTime: "Mon Dec  2 18:00:00 2026"}
+	guard.pids[102] = trackedPID{PID: 102, Comm: "/usr/bin/ffmpeg", StartTime: "Mon Dec  2 18:00:00 2026"}
+	guard.pids[103] = trackedPID{PID: 103}
+	guard.pids[104] = trackedPID{PID: 104}
+	guard.pids[105] = trackedPID{PID: 105, Comm: "ffmpeg", StartTime: "Mon Dec  2 18:00:00 2026"}
+	guard.pids[106] = trackedPID{PID: 106, Comm: "ffmpeg", StartTime: "Mon Dec  2 18:00:00 2026"}
+	guard.pids[107] = trackedPID{PID: 107, Comm: "ffmpeg", StartTime: "Mon Dec  2 18:00:00 2026"}
 	guard.mu.Unlock()
 
 	inspectProcess = func(pid int) (string, string, bool) {
 		switch pid {
 		case 101:
-			return "/usr/bin/ffmpeg", "Mon Dec  2 18:00:00 2026", true
+			return "/tmp/framesource.test", "Mon Dec  2 18:00:00 2026", true
 		case 102:
-			return "/bin/sleep", "Mon Dec  2 18:05:00 2026", true
+			return "/usr/bin/ffmpeg", "Mon Dec  2 18:05:00 2026", true
 		case 103:
 			return "ffmpeg", "", true
 		case 104:
 			return "python3", "", true
+		case 106:
+			return "/usr/bin/ffmpeg", "Mon Dec  2 18:00:00 2026", true
+		case 107:
+			return "/bin/sleep", "Mon Dec  2 18:00:00 2026", true
 		default:
 			return "", "", false
 		}
@@ -381,14 +393,138 @@ func TestChildGuardClosePIDReuseSafety(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	if len(killed) != 2 {
-		t.Fatalf("killed PIDs = %v, want [101 103]", killed)
+	if len(killed) != 3 {
+		t.Fatalf("killed PIDs = %v, want [101 103 106]", killed)
 	}
 	got := map[int]bool{}
 	for _, pid := range killed {
 		got[pid] = true
 	}
-	if !got[101] || !got[103] {
-		t.Fatalf("killed PIDs = %v, want 101 and 103", killed)
+	if !got[101] || !got[103] || !got[106] {
+		t.Fatalf("killed PIDs = %v, want 101, 103, and 106", killed)
+	}
+}
+
+func TestChildGuardCloseAggregatesKillErrors(t *testing.T) {
+	origInspect := inspectProcess
+	origKill := killPID
+	t.Cleanup(func() {
+		inspectProcess = origInspect
+		killPID = origKill
+	})
+
+	inspectProcess = func(pid int) (string, string, bool) {
+		return "ffmpeg", "Mon Dec  2 18:00:00 2026", true
+	}
+	killPID = func(pid int) error {
+		return syscall.EPERM
+	}
+
+	guard, err := NewChildGuard(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewChildGuard: %v", err)
+	}
+	guard.mu.Lock()
+	guard.pids[201] = trackedPID{PID: 201, Comm: "ffmpeg", StartTime: "Mon Dec  2 18:00:00 2026"}
+	guard.mu.Unlock()
+
+	err = guard.Close()
+	if !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("Close() err = %v, want EPERM", err)
+	}
+}
+
+func TestTrackInvalidPID(t *testing.T) {
+	guard, err := NewChildGuard(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewChildGuard: %v", err)
+	}
+	defer func() { _ = guard.Close() }()
+
+	if err := guard.Track(&exec.Cmd{Process: &os.Process{Pid: 0}}); err == nil {
+		t.Fatalf("Track(pid=0) = nil, want error")
+	}
+	if err := guard.Track(&exec.Cmd{Process: &os.Process{Pid: -1}}); err == nil {
+		t.Fatalf("Track(pid=-1) = nil, want error")
+	}
+}
+
+func TestChildGuardTrackRollbackOnSaveError(t *testing.T) {
+	origInspect := inspectProcess
+	t.Cleanup(func() {
+		inspectProcess = origInspect
+	})
+	inspectProcess = func(pid int) (string, string, bool) {
+		return "ffmpeg", "Mon Dec  2 18:00:00 2026", true
+	}
+
+	// Point dataDir at an existing regular file so MkdirAll/saveLocked fails.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker file: %v", err)
+	}
+
+	guard, err := NewChildGuard(blocker)
+	if err != nil {
+		t.Fatalf("NewChildGuard: %v", err)
+	}
+
+	if err := guard.Track(&exec.Cmd{Process: &os.Process{Pid: 555}}); err == nil {
+		t.Fatalf("Track() = nil, want save error")
+	}
+
+	guard.mu.Lock()
+	_, stillPresent := guard.pids[555]
+	guard.mu.Unlock()
+	if stillPresent {
+		t.Fatalf("Track() left pid 555 in memory after saveLocked failure")
+	}
+}
+
+func TestCleanupOrphanedChildrenKillErrors(t *testing.T) {
+	origInspect := inspectProcess
+	origKill := killPID
+	t.Cleanup(func() {
+		inspectProcess = origInspect
+		killPID = origKill
+	})
+
+	inspectProcess = func(pid int) (string, string, bool) {
+		return "ffmpeg", "Mon Dec  2 18:00:00 2026", true
+	}
+
+	dataDir := t.TempDir()
+	pidFile := filepath.Join(dataDir, pidFileName)
+
+	// ESRCH should be ignored and stale pid file removed.
+	killPID = func(pid int) error {
+		return syscall.ESRCH
+	}
+	data, err := json.Marshal([]trackedPID{{PID: 301, Comm: "ffmpeg", StartTime: "Mon Dec  2 18:00:00 2026"}})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := os.WriteFile(pidFile, data, 0o600); err != nil {
+		t.Fatalf("write pid file: %v", err)
+	}
+	if err := CleanupOrphanedChildren(dataDir); err != nil {
+		t.Fatalf("CleanupOrphanedChildren(ESRCH) = %v, want nil", err)
+	}
+	if _, err := os.Stat(pidFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale pid file not removed after ESRCH (stat err=%v)", err)
+	}
+
+	// EPERM should be returned and stale pid file preserved for retry.
+	killPID = func(pid int) error {
+		return syscall.EPERM
+	}
+	if err := os.WriteFile(pidFile, data, 0o600); err != nil {
+		t.Fatalf("write pid file: %v", err)
+	}
+	if err := CleanupOrphanedChildren(dataDir); !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("CleanupOrphanedChildren(EPERM) = %v, want EPERM", err)
+	}
+	if _, err := os.Stat(pidFile); err != nil {
+		t.Fatalf("stale pid file should remain after EPERM (stat err=%v)", err)
 	}
 }

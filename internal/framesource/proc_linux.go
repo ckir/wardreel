@@ -10,9 +10,14 @@ import (
 // ChildGuard ensures spawned child processes cannot outlive wardreel.
 // On Linux it sets Pdeathsig to SIGKILL so the kernel terminates every child
 // if the parent dies.
+//
+// Callers must share a single ChildGuard per dataDir (owned by Manager), call
+// Track(cmd) synchronously after cmd.Start() before launching any cmd.Wait()/Untrack
+// goroutine, and kill cmd if Track returns an error.
 type ChildGuard struct{}
 
 // NewChildGuard returns a Linux ChildGuard.
+// Callers must share a single ChildGuard instance per dataDir.
 func NewChildGuard(_ string) (*ChildGuard, error) {
 	return &ChildGuard{}, nil
 }

@@ -17,12 +17,17 @@ import (
 // On Windows it uses a Job Object configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 // so the OS kernel immediately terminates every assigned child when the handle is
 // closed or the parent process crashes.
+//
+// Callers must share a single ChildGuard per dataDir (owned by Manager), call
+// Track(cmd) synchronously after cmd.Start() before launching any cmd.Wait()/Untrack
+// goroutine, and kill cmd if Track returns an error.
 type ChildGuard struct {
 	mu  sync.Mutex
 	job windows.Handle
 }
 
 // NewChildGuard creates a Windows Job Object with KILL_ON_JOB_CLOSE enabled.
+// Callers must share a single ChildGuard instance per dataDir.
 func NewChildGuard(_ string) (*ChildGuard, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
@@ -61,6 +66,9 @@ func (g *ChildGuard) Track(cmd *exec.Cmd) error {
 
 	if g.job == 0 {
 		return errors.New("child guard is closed")
+	}
+	if cmd.Process.Pid <= 0 {
+		return fmt.Errorf("invalid child pid %d", cmd.Process.Pid)
 	}
 
 	pid := uint32(cmd.Process.Pid)
