@@ -510,6 +510,10 @@ func TestCLIResetAdmin(t *testing.T) {
 
 func TestCLILockRefusesSecondInstance(t *testing.T) {
 	dataDir := t.TempDir()
+	// Create wardreel.db so missing-DB pre-checks pass and the lock check is reached.
+	if err := os.WriteFile(filepath.Join(dataDir, "wardreel.db"), []byte("placeholder"), 0o600); err != nil {
+		t.Fatalf("write placeholder db: %v", err)
+	}
 	lk, err := lock.Acquire(dataDir)
 	if err != nil {
 		t.Fatalf("lock.Acquire: %v", err)
@@ -528,5 +532,97 @@ func TestCLILockRefusesSecondInstance(t *testing.T) {
 		if !strings.Contains(stderr.String(), "already in use") {
 			t.Errorf("%v: expected lock error in stderr, got: %s", args, stderr.String())
 		}
+	}
+}
+
+func TestCLIMissingDataDirDoesNotCreateIt(t *testing.T) {
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+
+	for _, args := range [][]string{
+		{"reindex", "--data", missingDir},
+		{"reset-admin", "--data", missingDir},
+	} {
+		var stderr bytes.Buffer
+		code := run(context.Background(), args, &stderr)
+		if code != 1 {
+			t.Errorf("%v: exit code = %d, want 1; stderr: %s", args, code, stderr.String())
+		}
+		if _, err := os.Stat(missingDir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%v: missing data dir was created (stat err = %v)", args, err)
+		}
+	}
+}
+
+func TestBackupDatabaseFilesMovesSidecarsAndAvoidsCollisions(t *testing.T) {
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "wardreel.db")
+
+	writeSet := func(tag string) {
+		t.Helper()
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			if err := os.WriteFile(dbPath+suffix, []byte(tag+suffix), 0o600); err != nil {
+				t.Fatalf("write %s: %v", suffix, err)
+			}
+		}
+	}
+
+	writeSet("first")
+	if err := backupDatabaseFiles(dbPath); err != nil {
+		t.Fatalf("first backupDatabaseFiles: %v", err)
+	}
+
+	// All three original files should be gone.
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if _, err := os.Stat(dbPath + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s to be moved aside, stat err = %v", dbPath+suffix, err)
+		}
+	}
+
+	// Exactly one backup base should exist, with matching -wal and -shm sidecars.
+	allBackups, err := filepath.Glob(filepath.Join(dataDir, "wardreel.db.bak-*"))
+	if err != nil {
+		t.Fatalf("glob backups: %v", err)
+	}
+	if len(allBackups) != 3 {
+		t.Fatalf("expected 3 backup files (db, -wal, -shm), got %v", allBackups)
+	}
+	var firstBase string
+	for _, p := range allBackups {
+		if !strings.HasSuffix(p, "-wal") && !strings.HasSuffix(p, "-shm") {
+			firstBase = p
+		}
+	}
+	if firstBase == "" {
+		t.Fatalf("could not find main backup file in %v", allBackups)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		got, err := os.ReadFile(firstBase + suffix)
+		if err != nil {
+			t.Fatalf("read %s: %v", firstBase+suffix, err)
+		}
+		if string(got) != "first"+suffix {
+			t.Errorf("backup %s = %q, want %q", suffix, got, "first"+suffix)
+		}
+	}
+
+	// Second backup (even within the same second) must not overwrite the first.
+	writeSet("second")
+	if err := backupDatabaseFiles(dbPath); err != nil {
+		t.Fatalf("second backupDatabaseFiles: %v", err)
+	}
+	allBackups2, err := filepath.Glob(filepath.Join(dataDir, "wardreel.db.bak-*"))
+	if err != nil {
+		t.Fatalf("glob backups 2: %v", err)
+	}
+	if len(allBackups2) != 6 {
+		t.Fatalf("expected 6 backup files after second backup, got %v", allBackups2)
+	}
+	// First backup must remain intact.
+	gotFirst, err := os.ReadFile(firstBase)
+	if err != nil {
+		t.Fatalf("read first backup after second: %v", err)
+	}
+	if string(gotFirst) != "first" {
+		t.Errorf("first backup was overwritten: got %q, want %q", gotFirst, "first")
 	}
 }

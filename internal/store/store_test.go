@@ -143,7 +143,7 @@ func TestStoreRefusesDamagedDatabaseWithoutDeleting(t *testing.T) {
 		if !errors.Is(err, ErrDamaged) {
 			t.Fatalf("Open error = %v, want errors.Is(err, ErrDamaged)", err)
 		}
-		if !strings.Contains(err.Error(), "wardreel reindex --new-database --storage") {
+		if !strings.Contains(err.Error(), "wardreel reindex --data <folder> --new-database --storage <folder>") {
 			t.Errorf("error %q does not mention recovery command", err.Error())
 		}
 
@@ -200,7 +200,7 @@ func TestStoreRefusesDamagedDatabaseWithoutDeleting(t *testing.T) {
 		if !errors.Is(err, ErrDamaged) {
 			t.Fatalf("Open error = %v, want errors.Is(err, ErrDamaged)", err)
 		}
-		if !strings.Contains(err.Error(), "wardreel reindex --new-database --storage") {
+		if !strings.Contains(err.Error(), "wardreel reindex --data <folder> --new-database --storage <folder>") {
 			t.Errorf("error %q does not mention recovery command", err.Error())
 		}
 

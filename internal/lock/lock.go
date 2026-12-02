@@ -24,7 +24,7 @@ type Lock struct {
 // non-blocking exclusive OS file lock on it. If another process (or handle)
 // already holds the lock, Acquire closes the file and returns ErrLocked.
 func Acquire(dir string) (*Lock, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("lock: create data dir %q: %w", dir, err)
 	}
 

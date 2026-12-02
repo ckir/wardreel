@@ -132,6 +132,14 @@ func runReindex(ctx context.Context, args []string, stderr io.Writer) int {
 		return 2
 	}
 
+	dbPath := filepath.Join(*data, "wardreel.db")
+	if !*newDB {
+		if _, err := os.Stat(dbPath); err != nil {
+			fmt.Fprintln(stderr, "wardreel:", err)
+			return 1
+		}
+	}
+
 	lk, err := lock.Acquire(*data)
 	if err != nil {
 		fmt.Fprintln(stderr, "wardreel:", err)
@@ -139,7 +147,6 @@ func runReindex(ctx context.Context, args []string, stderr io.Writer) int {
 	}
 	defer lk.Release()
 
-	dbPath := filepath.Join(*data, "wardreel.db")
 	log := slog.New(slog.NewTextHandler(stderr, nil))
 
 	var (
@@ -148,7 +155,12 @@ func runReindex(ctx context.Context, args []string, stderr io.Writer) int {
 		marker        string
 	)
 	if *newDB {
-		marker, err = storage.ReadMarker(*storageDir)
+		absStorage, err := filepath.Abs(*storageDir)
+		if err != nil {
+			fmt.Fprintln(stderr, "wardreel:", err)
+			return 1
+		}
+		marker, err = storage.ReadMarker(absStorage)
 		if err != nil {
 			fmt.Fprintln(stderr, "wardreel:", err)
 			return 1
@@ -163,11 +175,11 @@ func runReindex(ctx context.Context, args []string, stderr io.Writer) int {
 			return 1
 		}
 		defer st.Close()
-		if err := st.SetStorage(*storageDir, marker); err != nil {
+		if err := st.SetStorage(absStorage, marker); err != nil {
 			fmt.Fprintln(stderr, "wardreel:", err)
 			return 1
 		}
-		targetStorage = *storageDir
+		targetStorage = absStorage
 	} else {
 		st, err = store.Open(dbPath)
 		if err != nil {
@@ -207,14 +219,42 @@ func runReindex(ctx context.Context, args []string, stderr io.Writer) int {
 }
 
 func backupDatabaseFiles(dbPath string) error {
-	backupBase := dbPath + ".bak-" + time.Now().UTC().Format("20060102T150405Z")
-	for _, suffix := range []string{"", "-wal", "-shm"} {
+	suffixes := []string{"", "-wal", "-shm"}
+	base := dbPath + ".bak-" + time.Now().UTC().Format("20060102T150405Z")
+	backupBase := base
+	for n := 1; backupPrefixExists(backupBase, suffixes); n++ {
+		backupBase = fmt.Sprintf("%s-%d", base, n)
+	}
+
+	type movedFile struct {
+		src string
+		dst string
+	}
+	var moved []movedFile
+	for _, suffix := range suffixes {
 		src := dbPath + suffix
-		if err := os.Rename(src, backupBase+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+		dst := backupBase + suffix
+		if err := os.Rename(src, dst); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			for i := len(moved) - 1; i >= 0; i-- {
+				_ = os.Rename(moved[i].dst, moved[i].src)
+			}
 			return fmt.Errorf("move %s aside: %w", src, err)
 		}
+		moved = append(moved, movedFile{src: src, dst: dst})
 	}
 	return nil
+}
+
+func backupPrefixExists(prefix string, suffixes []string) bool {
+	for _, suffix := range suffixes {
+		if _, err := os.Stat(prefix + suffix); err == nil || !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+	}
+	return false
 }
 
 func runResetAdmin(args []string, stderr io.Writer) int {
@@ -230,6 +270,12 @@ func runResetAdmin(args []string, stderr io.Writer) int {
 		return 2
 	}
 
+	dbPath := filepath.Join(*data, "wardreel.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		fmt.Fprintln(stderr, "wardreel:", err)
+		return 1
+	}
+
 	lk, err := lock.Acquire(*data)
 	if err != nil {
 		fmt.Fprintln(stderr, "wardreel:", err)
@@ -237,7 +283,7 @@ func runResetAdmin(args []string, stderr io.Writer) int {
 	}
 	defer lk.Release()
 
-	st, err := store.Open(filepath.Join(*data, "wardreel.db"))
+	st, err := store.Open(dbPath)
 	if err != nil {
 		fmt.Fprintln(stderr, "wardreel:", err)
 		return 1

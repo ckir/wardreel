@@ -112,7 +112,7 @@ func configureAndCheck(db *sql.DB) error {
 	}
 	if checkResult != "ok" {
 		return fmt.Errorf(
-			"%w: quick_check reported %q; recover with: wardreel reindex --new-database --storage <folder>",
+			"%w: quick_check reported %q; recover with: wardreel reindex --data <folder> --new-database --storage <folder>",
 			ErrDamaged,
 			checkResult,
 		)
@@ -131,7 +131,7 @@ func configureAndCheck(db *sql.DB) error {
 
 func damagedError(cause error) error {
 	return fmt.Errorf(
-		"%w: %v; recover with: wardreel reindex --new-database --storage <folder>",
+		"%w: %v; recover with: wardreel reindex --data <folder> --new-database --storage <folder>",
 		ErrDamaged,
 		cause,
 	)
