@@ -4,17 +4,23 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"image/jpeg"
 	"io"
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ckir/wardreel/internal/framesource"
 	"github.com/ckir/wardreel/internal/media"
+	"github.com/ckir/wardreel/internal/recorder"
 	"github.com/ckir/wardreel/internal/rtsptest"
 	"github.com/ckir/wardreel/internal/segment"
 	"github.com/ckir/wardreel/internal/storage"
@@ -615,4 +621,384 @@ func TestManagerRemoveCameraKeepOrDelete(t *testing.T) {
 			t.Fatalf("expected mp4 files to remain intact when delete is refused, got 0")
 		}
 	})
+}
+
+func makeMotionClip(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Fatalf("ffmpeg not found in PATH: %v", err)
+	}
+	out := filepath.Join(t.TempDir(), "motion_clip.h264")
+	args := []string{
+		"-v", "error", "-y",
+		"-f", "lavfi", "-i", "color=c=#202020:s=320x180:r=10:d=10",
+		"-f", "lavfi", "-i", "color=c=white:s=80x80:r=10:d=10",
+		"-filter_complex", "[0:v][1:v]overlay=x='20+80*(t-4)':y=50:enable='between(t,4,6)':shortest=1",
+		"-c:v", "libx264", "-g", "10", "-keyint_min", "10", "-bf", "0",
+		"-pix_fmt", "yuv420p", "-bsf:v", "h264_metadata=aud=insert", "-f", "h264", out,
+	}
+	if b, err := exec.Command("ffmpeg", args...).CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg makeMotionClip: %v\n%s", err, b)
+	}
+	return out
+}
+
+func TestManagerMotionTriggeredRecordingEndToEnd(t *testing.T) {
+	clip := makeMotionClip(t)
+	st, storageDir, _ := openTestEnv(t, true)
+	cfg, err := st.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	cfg.SegmentLenSec = 10
+	if err := st.UpdateSettings(cfg); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	mainSrv, err := rtsptest.Start(clip, media.H264, 10)
+	if err != nil {
+		t.Fatalf("rtsptest main: %v", err)
+	}
+	defer mainSrv.Close()
+
+	subSrv, err := rtsptest.Start(clip, media.H264, 10)
+	if err != nil {
+		t.Fatalf("rtsptest sub: %v", err)
+	}
+	defer subSrv.Close()
+	clipStart := time.Now()
+
+	cam := store.Camera{
+		ID:                   "cam1",
+		Name:                 "Motion Cam",
+		Enabled:              true,
+		RecordMode:           "motion",
+		FallbackMode:         "continuous",
+		MotionMode:           "full",
+		MotionPixelThreshold: 25,
+		MotionZonePercent:    1.0,
+		MotionStartDelayMs:   300,
+		MotionStopQuietMs:    1000,
+		PreTriggerSec:        2,
+		PostTriggerSec:       2,
+		BufferSpanSec:        10,
+	}
+	if err := st.CreateCamera(cam, []store.Stream{
+		{Role: "main", RTSPURL: mainSrv.URL(), Transport: "tcp"},
+		{Role: "sub", RTSPURL: subSrv.URL(), Transport: "tcp"},
+	}); err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+	if err := st.ReplaceZones("cam1", []store.Zone{
+		{
+			CameraID:   "cam1",
+			Name:       "center",
+			PointsJSON: `[[0.05,0.1],[0.95,0.1],[0.95,0.9],[0.05,0.9]]`,
+			Mode:       "include",
+		},
+	}); err != nil {
+		t.Fatalf("ReplaceZones: %v", err)
+	}
+
+	mgr, err := New(Options{
+		Store:               st,
+		DataDir:             t.TempDir(),
+		Log:                 discardLogger(),
+		StoragePollInterval: 50 * time.Millisecond,
+		RetryMin:            100 * time.Millisecond,
+		RetryMax:            500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer mgr.Stop()
+
+	// Verify status reports FFmpegAvailable and connected H.264 camera.
+	waitFor(t, 10*time.Second, "FFmpegAvailable and cam1 connected", func() bool {
+		s, err := mgr.Status()
+		if err != nil || !s.FFmpegAvailable {
+			return false
+		}
+		cs, ok := s.Cameras["cam1"]
+		return ok && cs.Connected && cs.Codec == "h264"
+	})
+
+	// Verify JPEG snapshot succeeds once keyframe is buffered.
+	var jpg []byte
+	waitFor(t, 10*time.Second, "Snapshot returns valid JPEG", func() bool {
+		b, serr := mgr.Snapshot(context.Background(), "cam1")
+		if serr != nil {
+			return false
+		}
+		jpg = b
+		return true
+	})
+	img, err := jpeg.Decode(bytes.NewReader(jpg))
+	if err != nil {
+		t.Fatalf("jpeg.Decode snapshot: %v", err)
+	}
+	if img.Bounds().Dx() != 320 || img.Bounds().Dy() != 180 {
+		t.Fatalf("snapshot dimensions = %dx%d, want 320x180", img.Bounds().Dx(), img.Bounds().Dy())
+	}
+
+	// Wait for motion event to start and finish (HasEnd == true) and segment to close.
+	var finishedEv store.Event
+	waitFor(t, 25*time.Second, "finished motion event", func() bool {
+		evs, err := st.ListEventsForRange("cam1", clipStart.Add(-time.Second), time.Now().Add(time.Minute))
+		if err != nil {
+			return false
+		}
+		for _, ev := range evs {
+			if ev.HasEnd && ev.ZoneName == "center" {
+				finishedEv = ev
+				return true
+			}
+		}
+		return false
+	})
+
+	var closedSegs []store.Segment
+	waitFor(t, 20*time.Second, "closed motion-triggered segment", func() bool {
+		closedSegs = closedSegments(t, st, "cam1")
+		return len(closedSegs) >= 1
+	})
+
+	// Verify event start timestamp is within the 2s motion lag bound of when the moving box appeared (~4s into clip).
+	boxAppear := clipStart.Add(4 * time.Second)
+	lag := finishedEv.Start.Sub(boxAppear)
+	if lag < -500*time.Millisecond || lag > 2*time.Second {
+		t.Fatalf("motion event start lag = %s (event=%s, boxAppear=%s), want within [-500ms, 2s]", lag, finishedEv.Start, boxAppear)
+	}
+
+	// Verify pre-trigger footage was included and segment is a normal (non-fallback) finalised MP4.
+	seg := closedSegs[0]
+	if seg.Fallback {
+		t.Fatalf("expected normal recording segment, got fallback: %+v", seg)
+	}
+	preCaptured := finishedEv.Start.Sub(seg.Start)
+	if preCaptured < 1500*time.Millisecond {
+		t.Fatalf("segment start %s did not capture pre-trigger before event start %s (diff=%s)", seg.Start, finishedEv.Start, preCaptured)
+	}
+	if !seg.Start.Add(seg.Duration).After(finishedEv.End) {
+		t.Fatalf("segment [%s, +%s] did not cover post-trigger past event end %s", seg.Start, seg.Duration, finishedEv.End)
+	}
+	if _, err := os.Stat(seg.Path); err != nil {
+		t.Fatalf("stat closed segment %q: %v", seg.Path, err)
+	}
+	if files := listMP4Files(t, storageDir); len(files) < 1 {
+		t.Fatalf("expected >= 1 mp4 file in storageDir, got 0")
+	}
+
+	sysStatus, err := mgr.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if !sysStatus.FFmpegAvailable || sysStatus.FFmpegError != "" {
+		t.Fatalf("SystemStatus FFmpeg = (%v, %q), want (true, \"\")", sysStatus.FFmpegAvailable, sysStatus.FFmpegError)
+	}
+	cs, ok := sysStatus.Cameras["cam1"]
+	if !ok {
+		t.Fatalf("missing cam1 in Status().Cameras")
+	}
+	if cs.MotionState != "quiet" && cs.MotionState != "active" {
+		t.Fatalf("cam1 MotionState = %q, want quiet or active", cs.MotionState)
+	}
+}
+
+func TestManagerFallbackAndFloorEndToEnd(t *testing.T) {
+	clip := testclip.Make(t, media.H264)
+	srvMotion, err := rtsptest.Start(clip, media.H264, 10)
+	if err != nil {
+		t.Fatalf("rtsptest motion: %v", err)
+	}
+	defer srvMotion.Close()
+
+	srvNormal, err := rtsptest.Start(clip, media.H264, 10)
+	if err != nil {
+		t.Fatalf("rtsptest normal: %v", err)
+	}
+	defer srvNormal.Close()
+
+	st, storageDir, _ := openTestEnv(t, true)
+	const (
+		floorBytes   uint64 = 500 << 20 // 500 MiB
+		resumeMargin uint64 = 100 << 20 // 100 MiB
+	)
+	cfg, err := st.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	cfg.SegmentLenSec = 2
+	cfg.MinFreeBytes = int64(floorBytes)
+	if err := st.UpdateSettings(cfg); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	if err := st.CreateCamera(store.Camera{
+		ID:           "cam-motion",
+		Name:         "Motion Fallback Cam",
+		Enabled:      true,
+		RecordMode:   "motion",
+		FallbackMode: "continuous",
+		MotionMode:   "full",
+	}, []store.Stream{
+		{Role: "main", RTSPURL: srvMotion.URL(), Transport: "tcp"},
+	}); err != nil {
+		t.Fatalf("CreateCamera cam-motion: %v", err)
+	}
+	if err := st.CreateCamera(store.Camera{
+		ID:         "cam-normal",
+		Name:       "Normal Cam",
+		Enabled:    true,
+		RecordMode: "continuous",
+	}, []store.Stream{
+		{Role: "main", RTSPURL: srvNormal.URL(), Transport: "tcp"},
+	}); err != nil {
+		t.Fatalf("CreateCamera cam-normal: %v", err)
+	}
+
+	var freeBytes atomic.Uint64
+	freeBytes.Store(10 << 30) // 10 GiB
+
+	mgr, err := New(Options{
+		Store:   st,
+		DataDir: t.TempDir(),
+		Log:     discardLogger(),
+		ProbeFFmpeg: func(_ context.Context, _ string) (framesource.FFmpegInfo, error) {
+			return framesource.FFmpegInfo{}, errors.New("ffmpeg unavailable in test")
+		},
+		FreeSpace: func(_ string) (uint64, error) {
+			return freeBytes.Load(), nil
+		},
+		StoragePollInterval: 50 * time.Millisecond,
+		RetentionInterval:   300 * time.Millisecond,
+		FloorCheckInterval:  100 * time.Millisecond,
+		ResumeMargin:        resumeMargin,
+		RetryMin:            100 * time.Millisecond,
+		RetryMax:            500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer mgr.Stop()
+
+	// Snapshot must return an error when FFmpeg is unavailable.
+	if _, err := mgr.Snapshot(context.Background(), "cam-normal"); err == nil {
+		t.Fatalf("Snapshot with unavailable FFmpeg succeeded, want error")
+	}
+
+	// Wait for both cameras to produce closed segments (-fb.mp4 for cam-motion).
+	waitFor(t, 15*time.Second, "fallback and normal closed segments", func() bool {
+		return len(closedSegments(t, st, "cam-motion")) >= 1 && len(closedSegments(t, st, "cam-normal")) >= 1
+	})
+
+	fbSegs := closedSegments(t, st, "cam-motion")
+	for _, s := range fbSegs {
+		if !s.Fallback || !strings.HasSuffix(s.Path, "-fb.mp4") {
+			t.Fatalf("expected -fb.mp4 fallback segment, got %+v", s)
+		}
+	}
+
+	status, err := mgr.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if status.FFmpegAvailable || status.FFmpegError == "" {
+		t.Fatalf("FFmpeg status = (%v, %q), want (false, non-empty)", status.FFmpegAvailable, status.FFmpegError)
+	}
+	cm, ok := status.Cameras["cam-motion"]
+	if !ok {
+		t.Fatalf("missing cam-motion status")
+	}
+	if cm.MotionState != "unavailable" {
+		t.Fatalf("cam-motion MotionState = %q, want unavailable", cm.MotionState)
+	}
+	if cm.RecordingState != recorder.StateFallbackContinuous {
+		t.Fatalf("cam-motion RecordingState = %q, want %q", cm.RecordingState, recorder.StateFallbackContinuous)
+	}
+	if cm.FallbackStartedAt.IsZero() {
+		t.Fatalf("cam-motion FallbackStartedAt is zero, want set")
+	}
+	if cm.FallbackBytes <= 0 {
+		t.Fatalf("cam-motion FallbackBytes = %d, want > 0", cm.FallbackBytes)
+	}
+	if !slices.Contains(cm.Warnings, "fallback in effect") {
+		t.Fatalf("cam-motion Warnings = %v, want to contain \"fallback in effect\"", cm.Warnings)
+	}
+
+	// Drop mocked free space to floor: closed fallback segments must be deleted
+	// and cam-motion must transition to fallback paused at the floor.
+	freeBytes.Store(floorBytes)
+
+	waitFor(t, 10*time.Second, "cam-motion paused at floor and fallback segments deleted", func() bool {
+		s, err := mgr.Status()
+		if err != nil {
+			return false
+		}
+		if !s.FloorPaused {
+			return false
+		}
+		cs := s.Cameras["cam-motion"]
+		if cs.RecordingState != recorder.StateFallbackPausedFloor {
+			return false
+		}
+		segs, err := st.ListSegmentsByCamera("cam-motion")
+		return err == nil && len(segs) == 0
+	})
+
+	// Raise slightly above floor (below floor + ResumeMargin) to model Step 5
+	// freeing the open fallback segment: cam-motion must remain paused (hysteresis)
+	// while cam-normal continues recording and preserves its closed segments.
+	freeBytes.Store(floorBytes + resumeMargin/2)
+	waitFor(t, 10*time.Second, "cam-normal records and keeps closed segments during hysteresis", func() bool {
+		return len(closedSegments(t, st, "cam-normal")) >= 1
+	})
+
+	sMid, err := mgr.Status()
+	if err != nil {
+		t.Fatalf("Status mid-hysteresis: %v", err)
+	}
+	if sMid.Cameras["cam-motion"].RecordingState != recorder.StateFallbackPausedFloor {
+		t.Fatalf("cam-motion exited floor pause prematurely below resume margin: %q", sMid.Cameras["cam-motion"].RecordingState)
+	}
+	if sMid.Cameras["cam-normal"].RecordingState != recorder.StateRecording {
+		t.Fatalf("cam-normal RecordingState = %q, want %q", sMid.Cameras["cam-normal"].RecordingState, recorder.StateRecording)
+	}
+	if segs, err := st.ListSegmentsByCamera("cam-motion"); err != nil || len(segs) != 0 {
+		t.Fatalf("cam-motion created fallback segments while floor paused: len=%d err=%v", len(segs), err)
+	}
+
+	// Raise free space above floor + ResumeMargin: cam-motion must resume continuous fallback.
+	freeBytes.Store(floorBytes + resumeMargin + (50 << 20))
+
+	waitFor(t, 10*time.Second, "cam-motion resumes continuous fallback", func() bool {
+		s, err := mgr.Status()
+		if err != nil {
+			return false
+		}
+		cs := s.Cameras["cam-motion"]
+		return !s.FloorPaused && cs.RecordingState == recorder.StateFallbackContinuous
+	})
+
+	waitFor(t, 15*time.Second, "cam-motion writes new closed -fb.mp4 after resume", func() bool {
+		return len(closedSegments(t, st, "cam-motion")) >= 1
+	})
+
+	// Verify -fb.mp4 exists on disk for cam-motion.
+	var hasFBFile bool
+	for _, f := range listMP4Files(t, storageDir) {
+		if strings.HasSuffix(f, "-fb.mp4") {
+			hasFBFile = true
+			break
+		}
+	}
+	if !hasFBFile {
+		t.Fatalf("expected at least one -fb.mp4 file on disk after fallback resume")
+	}
 }

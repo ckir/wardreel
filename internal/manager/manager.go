@@ -1,5 +1,6 @@
 // Package manager coordinates multi-camera recording, shared finalisation,
-// start-up/storage-return reconciliation, and missing-storage supervision.
+// start-up/storage-return reconciliation, missing-storage supervision,
+// motion-triggered recording, snapshots, and retention.
 package manager
 
 import (
@@ -13,9 +14,10 @@ import (
 	"time"
 
 	"github.com/ckir/wardreel/internal/finalise"
-	"github.com/ckir/wardreel/internal/ingest"
-	"github.com/ckir/wardreel/internal/media"
+	"github.com/ckir/wardreel/internal/framesource"
+	"github.com/ckir/wardreel/internal/recorder"
 	"github.com/ckir/wardreel/internal/recovery"
+	"github.com/ckir/wardreel/internal/retention"
 	"github.com/ckir/wardreel/internal/ringbuf"
 	"github.com/ckir/wardreel/internal/segment"
 	"github.com/ckir/wardreel/internal/storage"
@@ -29,6 +31,7 @@ const (
 	defaultSegmentLen          = 60 * time.Second
 	defaultBufferSpan          = 15 * time.Second
 	defaultBufferBytes         = 64 << 20
+	defaultProbeTimeout        = 5 * time.Second
 	stableAfter                = 10 * time.Second
 )
 
@@ -36,25 +39,55 @@ const (
 type Options struct {
 	Store               *store.Store
 	Log                 *slog.Logger
+	DataDir             string
+	FFmpegPath          string
+	ProbeFFmpeg         func(ctx context.Context, explicitPath string) (framesource.FFmpegInfo, error)
+	FrameSourceFactory  func(cam store.Camera, buf *ringbuf.Buffer, info framesource.FFmpegInfo, probeErr error, isConnected func() bool, onStatus func(framesource.Status)) (framesource.Source, error)
 	StoragePollInterval time.Duration
+	RetentionInterval   time.Duration
+	FloorCheckInterval  time.Duration
+	ResumeMargin        uint64
 	ShutdownLimit       time.Duration
 	RetryMin            time.Duration
 	RetryMax            time.Duration
 	FreeSpace           segment.FreeSpace
 }
 
-// SystemStatus reports the manager's storage availability and segment health
-// counters.
+// CameraStatus reports the live status, counters, and warnings for one
+// supervised camera.
+type CameraStatus struct {
+	CameraID            string
+	Connected           bool
+	Codec               string
+	LastError           string
+	RecordingState      recorder.State
+	FallbackStartedAt   time.Time
+	FallbackBytes       int64
+	MotionState         string
+	MotionReason        string
+	Warnings            []string
+	Reconnects          int64
+	MotionFramesDropped uint64
+	FFmpegRestarts      int64
+}
+
+// SystemStatus reports the manager's storage availability, FFmpeg status,
+// segment health counters, and per-camera status snapshots.
 type SystemStatus struct {
 	StorageAvailable   bool
 	StorageError       string
 	UnfinalisedCount   int
 	DamagedCount       int
 	KeyframeMismatches int64
+	FFmpegAvailable    bool
+	FFmpegInfo         framesource.FFmpegInfo
+	FFmpegError        string
+	FloorPaused        bool
+	Cameras            map[string]CameraStatus
 }
 
-// Manager supervises multiple cameras, shared finalisation, and storage marker
-// availability.
+// Manager supervises multiple cameras, shared finalisation, motion detection,
+// retention, and storage marker availability.
 type Manager struct {
 	opts    Options
 	store   *store.Store
@@ -67,18 +100,28 @@ type Manager struct {
 	storageMarker string
 	storageOK     bool
 	storageErr    string
+	storageLostCh chan struct{}
+
+	floorPaused atomic.Bool
 
 	opMu sync.Mutex // serializes Start, Stop, EditCamera, and RemoveCamera
 
-	mu         sync.Mutex
-	started    bool
-	stopped    bool
-	runCtx     context.Context
-	cancel     context.CancelFunc
-	segmentLen time.Duration
-	slotBytes  int64
-	queue      *finalise.Queue
-	runners    map[string]*cameraRunner
+	mu          sync.Mutex
+	started     bool
+	stopped     bool
+	runCtx      context.Context
+	cancel      context.CancelFunc
+	segmentLen  time.Duration
+	slotBytes   int64
+	queue       *finalise.Queue
+	childGuard  *framesource.ChildGuard
+	snapshotter *framesource.Snapshotter
+	ret         *retention.Runner
+	ffmpegAvail bool
+	ffmpegInfo  framesource.FFmpegInfo
+	ffmpegErr   string
+	probeErr    error
+	runners     map[string]*cameraRunner
 
 	watchWg  sync.WaitGroup
 	runnerWg sync.WaitGroup
@@ -89,8 +132,20 @@ func New(opts Options) (*Manager, error) {
 	if opts.Store == nil {
 		return nil, errors.New("manager: store is required")
 	}
+	if opts.ProbeFFmpeg == nil {
+		opts.ProbeFFmpeg = framesource.ProbeFFmpeg
+	}
 	if opts.StoragePollInterval <= 0 {
 		opts.StoragePollInterval = defaultStoragePollInterval
+	}
+	if opts.RetentionInterval <= 0 {
+		opts.RetentionInterval = retention.DefaultRetentionInterval
+	}
+	if opts.FloorCheckInterval <= 0 {
+		opts.FloorCheckInterval = retention.DefaultFloorCheckInterval
+	}
+	if opts.ResumeMargin == 0 {
+		opts.ResumeMargin = retention.DefaultResumeMargin
 	}
 	if opts.ShutdownLimit <= 0 {
 		opts.ShutdownLimit = finalise.DefaultShutdownLimit
@@ -113,12 +168,13 @@ func New(opts Options) (*Manager, error) {
 	log := slog.New(store.NewRedactHandler(baseLog.Handler(), secrets))
 
 	m := &Manager{
-		opts:    opts,
-		store:   opts.Store,
-		log:     log,
-		secrets: secrets,
-		leases:  finalise.NewLeaseManager(),
-		runners: make(map[string]*cameraRunner),
+		opts:          opts,
+		store:         opts.Store,
+		log:           log,
+		secrets:       secrets,
+		leases:        finalise.NewLeaseManager(),
+		storageLostCh: make(chan struct{}, 1),
+		runners:       make(map[string]*cameraRunner),
 	}
 	m.refreshSecrets()
 	return m, nil
@@ -136,9 +192,10 @@ func (m *Manager) Queue() *finalise.Queue {
 	return m.queue
 }
 
-// Start loads settings and cameras, starts the shared finalisation queue,
+// Start cleans up orphaned FFmpeg children, probes FFmpeg, loads settings and
+// cameras, starts the shared finalisation queue and retention runner,
 // reconciles storage if available (or starts paused if missing), launches the
-// storage watch loop, and starts all enabled cameras.
+// storage watch and retention loops, and starts all enabled cameras.
 func (m *Manager) Start(ctx context.Context) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
@@ -160,6 +217,50 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	m.refreshSecrets()
 
+	if err := framesource.CleanupOrphanedChildren(m.opts.DataDir); err != nil {
+		m.log.Warn("cleanup orphaned ffmpeg children failed", "err", err)
+	}
+	childGuard, err := framesource.NewChildGuard(m.opts.DataDir)
+	if err != nil {
+		return fmt.Errorf("manager: create child guard: %w", err)
+	}
+
+	probeCtx, probeCancel := context.WithTimeout(ctx, defaultProbeTimeout)
+	ffmpegInfo, probeErr := m.opts.ProbeFFmpeg(probeCtx, m.opts.FFmpegPath)
+	probeCancel()
+
+	var (
+		ffmpegAvail bool
+		ffmpegErr   string
+	)
+	switch {
+	case probeErr != nil:
+		ffmpegAvail = false
+		ffmpegErr = probeErr.Error()
+		m.log.Warn("ffmpeg unavailable; motion detection and snapshots disabled", "err", probeErr)
+	case !ffmpegInfo.HasH264 && !ffmpegInfo.HasH265:
+		ffmpegAvail = false
+		ffmpegErr = "ffmpeg lacks H.264 and H.265 decoders"
+		m.log.Warn("ffmpeg lacks H.264 and H.265 decoders; motion detection and snapshots disabled")
+	default:
+		ffmpegAvail = true
+	}
+
+	var snapInfo *framesource.FFmpegInfo
+	if probeErr == nil {
+		infoCopy := ffmpegInfo
+		snapInfo = &infoCopy
+	}
+	snapPath := m.opts.FFmpegPath
+	if snapPath == "" && snapInfo != nil {
+		snapPath = snapInfo.Path
+	}
+	snap := framesource.NewSnapshotter(framesource.SnapshotOptions{
+		FFmpegPath: snapPath,
+		FFmpegInfo: snapInfo,
+		Guard:      childGuard,
+	})
+
 	segLen := defaultSegmentLen
 	if cfg.SegmentLenSec > 0 {
 		segLen = time.Duration(cfg.SegmentLenSec) * time.Second
@@ -178,21 +279,29 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.storageMarker = cfg.StorageMarker
 	m.storageMu.Unlock()
 
+	checkStorage := func() error {
+		dir, marker := m.storageConfig()
+		err := storage.CheckMarker(dir, marker)
+		if err != nil {
+			m.markStorageMissing(err)
+		}
+		return err
+	}
+
 	q := finalise.New(finalise.Options{
-		Store:     m.store,
-		Leases:    m.leases,
-		Limit:     queueLimit,
-		FreeSpace: m.opts.FreeSpace,
-		Log:       m.log,
-		CheckStorage: func() error {
-			dir, marker := m.storageConfig()
-			err := storage.CheckMarker(dir, marker)
-			if err != nil {
-				m.markStorageMissing(err)
-			}
-			return err
-		},
+		Store:        m.store,
+		Leases:       m.leases,
+		Limit:        queueLimit,
+		FreeSpace:    m.opts.FreeSpace,
+		Log:          m.log,
+		CheckStorage: checkStorage,
 	})
+
+	cleanupPreStart := func() {
+		q.Stop(m.opts.ShutdownLimit)
+		_ = snap.Close()
+		_ = childGuard.Close()
+	}
 
 	if err := storage.CheckMarker(cfg.StorageDir, cfg.StorageMarker); err != nil {
 		m.setStorageState(false, err.Error())
@@ -203,12 +312,29 @@ func (m *Manager) Start(ctx context.Context) error {
 				m.setStorageState(false, rerr.Error())
 				m.log.Warn("storage disappeared during start-up reconciliation; recording paused", "dir", cfg.StorageDir, "err", rerr)
 			} else {
-				q.Stop(m.opts.ShutdownLimit)
+				cleanupPreStart()
 				return fmt.Errorf("manager: start-up reconcile: %w", rerr)
 			}
 		} else {
 			m.setStorageState(true, "")
 		}
+	}
+
+	retRunner, err := retention.NewRunner(retention.Options{
+		Store:              m.store,
+		Leases:             m.leases,
+		Queue:              q,
+		Cameras:            &managerCameraController{m: m},
+		CheckStorage:       checkStorage,
+		FreeSpace:          m.opts.FreeSpace,
+		ResumeMargin:       m.opts.ResumeMargin,
+		RetentionInterval:  m.opts.RetentionInterval,
+		FloorCheckInterval: m.opts.FloorCheckInterval,
+		Log:                m.log,
+	})
+	if err != nil {
+		cleanupPreStart()
+		return fmt.Errorf("manager: create retention runner: %w", err)
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -217,7 +343,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	if m.started {
 		m.mu.Unlock()
 		cancel()
-		q.Stop(m.opts.ShutdownLimit)
+		cleanupPreStart()
 		return errors.New("manager: already started")
 	}
 	m.started = true
@@ -226,27 +352,32 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.segmentLen = segLen
 	m.slotBytes = cfg.SlotBytes
 	m.queue = q
+	m.childGuard = childGuard
+	m.snapshotter = snap
+	m.ret = retRunner
+	m.ffmpegAvail = ffmpegAvail
+	m.ffmpegInfo = ffmpegInfo
+	m.ffmpegErr = ffmpegErr
+	m.probeErr = probeErr
 
 	for _, cam := range cams {
 		if !cam.Enabled || cam.Removed {
 			continue
 		}
-		main, ok := findMainStream(streamMap[cam.ID])
-		if !ok {
-			continue
-		}
-		m.startRunnerLocked(cam, main)
+		m.startRunnerLocked(cam, streamMap[cam.ID])
 	}
 	m.mu.Unlock()
 
-	m.watchWg.Add(1)
+	m.watchWg.Add(2)
 	go m.storageWatchLoop(runCtx)
+	go m.retentionLoop(runCtx)
 
 	return nil
 }
 
-// Stop stops the storage watch loop, all camera runners (closing open
-// segments), and drains the shared finalisation queue. It is idempotent.
+// Stop stops the storage watch and retention loops, all camera runners
+// (closing open segments), the snapshotter, the shared child guard, and drains
+// the shared finalisation queue. It is idempotent.
 func (m *Manager) Stop() {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
@@ -264,6 +395,8 @@ func (m *Manager) Stop() {
 		delete(m.runners, id)
 	}
 	q := m.queue
+	snap := m.snapshotter
+	guard := m.childGuard
 	m.mu.Unlock()
 
 	if cancel != nil {
@@ -274,13 +407,53 @@ func (m *Manager) Stop() {
 		r.stop()
 	}
 	m.runnerWg.Wait()
+	if snap != nil {
+		if err := snap.Close(); err != nil {
+			m.log.Warn("snapshotter close failed", "err", err)
+		}
+	}
+	if guard != nil {
+		if err := guard.Close(); err != nil {
+			m.log.Warn("child guard close failed", "err", err)
+		}
+	}
 	if q != nil {
 		q.Stop(m.opts.ShutdownLimit)
 	}
 }
 
-// Status returns the current storage availability, segment counts, and
-// keyframe mismatch counter.
+// Snapshot returns a single JPEG frame extracted from the latest buffered
+// keyframe of cameraID.
+func (m *Manager) Snapshot(ctx context.Context, cameraID string) ([]byte, error) {
+	m.mu.Lock()
+	started := m.started
+	stopped := m.stopped
+	ffmpegAvail := m.ffmpegAvail
+	ffmpegErr := m.ffmpegErr
+	snap := m.snapshotter
+	r := m.runners[cameraID]
+	m.mu.Unlock()
+
+	if !started || stopped {
+		return nil, errors.New("manager: not running")
+	}
+	if !ffmpegAvail {
+		if ffmpegErr != "" {
+			return nil, fmt.Errorf("manager: ffmpeg unavailable: %s", ffmpegErr)
+		}
+		return nil, errors.New("manager: ffmpeg unavailable")
+	}
+	if snap == nil {
+		return nil, errors.New("manager: snapshotter unavailable")
+	}
+	if r == nil || r.mainBuf == nil {
+		return nil, fmt.Errorf("manager: camera %q is not running", cameraID)
+	}
+	return snap.Snapshot(ctx, cameraID, r.mainBuf)
+}
+
+// Status returns the current storage availability, FFmpeg status, segment
+// counts, keyframe mismatch counter, and per-camera status snapshots.
 func (m *Manager) Status() (SystemStatus, error) {
 	m.storageMu.RLock()
 	ok := m.storageOK
@@ -292,9 +465,35 @@ func (m *Manager) Status() (SystemStatus, error) {
 		return SystemStatus{}, fmt.Errorf("manager: segment counts: %w", err)
 	}
 
+	m.mu.Lock()
+	q := m.queue
+	ffmpegAvail := m.ffmpegAvail
+	ffmpegInfo := m.ffmpegInfo
+	ffmpegErr := m.ffmpegErr
+	runners := make([]*cameraRunner, 0, len(m.runners))
+	for _, r := range m.runners {
+		runners = append(runners, r)
+	}
+	m.mu.Unlock()
+
 	var mismatches int64
-	if q := m.Queue(); q != nil {
+	if q != nil {
 		mismatches = q.KeyframeMismatches()
+	}
+
+	cameras := make(map[string]CameraStatus, len(runners))
+	floorPaused := m.floorPaused.Load()
+	for _, r := range runners {
+		cs := r.status()
+		fbBytes, err := m.store.TotalSegmentBytes(r.cam.ID, true)
+		if err != nil {
+			return SystemStatus{}, fmt.Errorf("manager: fallback bytes for %q: %w", r.cam.ID, err)
+		}
+		cs.FallbackBytes = fbBytes
+		if cs.RecordingState == recorder.StateFallbackPausedFloor {
+			floorPaused = true
+		}
+		cameras[r.cam.ID] = cs
 	}
 
 	return SystemStatus{
@@ -303,6 +502,11 @@ func (m *Manager) Status() (SystemStatus, error) {
 		UnfinalisedCount:   unfin,
 		DamagedCount:       dmg,
 		KeyframeMismatches: mismatches,
+		FFmpegAvailable:    ffmpegAvail,
+		FFmpegInfo:         ffmpegInfo,
+		FFmpegError:        ffmpegErr,
+		FloorPaused:        floorPaused,
+		Cameras:            cameras,
 	}, nil
 }
 
@@ -333,11 +537,7 @@ func (m *Manager) EditCamera(_ context.Context, cam store.Camera, streams []stor
 	if !updatedCam.Enabled || updatedCam.Removed {
 		return nil
 	}
-	main, ok := findMainStream(updatedStreams)
-	if !ok {
-		return nil
-	}
-	m.startRunnerLocked(updatedCam, main)
+	m.startRunnerLocked(updatedCam, updatedStreams)
 	return nil
 }
 
@@ -406,6 +606,10 @@ func (m *Manager) RemoveCamera(ctx context.Context, id string, deleteRecordings 
 	return nil
 }
 
+func (m *Manager) setFloorPaused(paused bool) {
+	m.floorPaused.Store(paused)
+}
+
 func (m *Manager) storageAvailable() bool {
 	m.storageMu.RLock()
 	ok := m.storageOK
@@ -438,6 +642,21 @@ func (m *Manager) markStorageMissing(err error) {
 	m.storageMu.Unlock()
 	if wasOK {
 		m.log.Warn("storage missing; pausing recording", "err", err)
+		// Signal storageWatchLoop instead of calling SetStoragePaused synchronously
+		// because markStorageMissing may be invoked inside Writer.BeforeCreate
+		// while Machine.writeMu is held.
+		select {
+		case m.storageLostCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (m *Manager) setRunnersStoragePaused(paused bool) {
+	for _, r := range m.snapshotRunners() {
+		if err := r.machine.SetStoragePaused(paused); err != nil {
+			m.log.Warn("failed to update camera storage pause state", "camera", r.cam.ID, "paused", paused, "err", err)
+		}
 	}
 }
 
@@ -451,6 +670,10 @@ func (m *Manager) storageWatchLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-m.storageLostCh:
+			if !m.storageAvailable() {
+				m.setRunnersStoragePaused(true)
+			}
 		case <-ticker.C:
 			dir, marker := m.storageConfig()
 			if m.storageAvailable() {
@@ -473,7 +696,46 @@ func (m *Manager) storageWatchLoop(ctx context.Context) {
 				continue
 			}
 			m.setStorageState(true, "")
+			m.setRunnersStoragePaused(false)
 			m.log.Info("storage available; resumed recording", "dir", dir)
+		}
+	}
+}
+
+func (m *Manager) retentionLoop(ctx context.Context) {
+	defer m.watchWg.Done()
+
+	retTicker := time.NewTicker(m.opts.RetentionInterval)
+	floorTicker := time.NewTicker(m.opts.FloorCheckInterval)
+	defer retTicker.Stop()
+	defer floorTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-retTicker.C:
+			if !m.storageAvailable() {
+				continue
+			}
+			if err := m.ret.RunOnce(ctx); err != nil && ctx.Err() == nil && !errors.Is(err, storage.ErrMissing) {
+				m.log.Warn("retention: periodic run failed", "err", err)
+			}
+		case <-floorTicker.C:
+			if !m.storageAvailable() {
+				continue
+			}
+			err := m.ret.CheckFloor(ctx)
+			switch {
+			case err == nil:
+				m.setFloorPaused(false)
+			case errors.Is(err, retention.ErrFloorReached):
+				m.setFloorPaused(true)
+			default:
+				if ctx.Err() == nil && !errors.Is(err, storage.ErrMissing) {
+					m.log.Warn("retention: floor check failed", "err", err)
+				}
+			}
 		}
 	}
 }
@@ -495,6 +757,16 @@ func (m *Manager) refreshSecrets() {
 	m.secrets.Set(secrets)
 }
 
+func (m *Manager) snapshotRunners() []*cameraRunner {
+	m.mu.Lock()
+	runners := make([]*cameraRunner, 0, len(m.runners))
+	for _, r := range m.runners {
+		runners = append(runners, r)
+	}
+	m.mu.Unlock()
+	return runners
+}
+
 func (m *Manager) stopRunner(id string) {
 	m.mu.Lock()
 	r := m.runners[id]
@@ -505,19 +777,14 @@ func (m *Manager) stopRunner(id string) {
 	}
 }
 
-func (m *Manager) startRunnerLocked(cam store.Camera, main store.Stream) {
+func (m *Manager) startRunnerLocked(cam store.Camera, streams []store.Stream) {
 	if _, exists := m.runners[cam.ID]; exists {
 		return
 	}
 	ctx, cancel := context.WithCancel(m.runCtx)
-	r := &cameraRunner{
-		mgr:        m,
-		cam:        cam,
-		main:       main,
-		segmentLen: m.segmentLen,
-		slotBytes:  m.slotBytes,
-		cancel:     cancel,
-		done:       make(chan struct{}),
+	r, ok := newCameraRunner(m, cam, streams, ctx, cancel)
+	if !ok {
+		return
 	}
 	m.runners[cam.ID] = r
 	m.runnerWg.Add(1)
@@ -528,222 +795,59 @@ func (m *Manager) startRunnerLocked(cam store.Camera, main store.Stream) {
 	}()
 }
 
-func findMainStream(streams []store.Stream) (store.Stream, bool) {
-	for _, st := range streams {
-		if st.Role == "main" {
-			return st, true
-		}
-	}
-	return store.Stream{}, false
+type managerCameraController struct {
+	m *Manager
 }
 
-type cameraRunner struct {
-	mgr        *Manager
-	cam        store.Camera
-	main       store.Stream
-	segmentLen time.Duration
-	slotBytes  int64
-	cancel     context.CancelFunc
-	done       chan struct{}
-}
-
-func (r *cameraRunner) stop() {
-	r.cancel()
-	<-r.done
-}
-
-type session struct {
-	*ringbuf.Buffer
-	first   atomic.Int64
-	last    atomic.Int64
-	onFirst func()
-}
-
-func (s *session) Push(u media.Unit) {
-	at := int64(u.Arrival) + 1
-	if s.first.CompareAndSwap(0, at) && s.onFirst != nil {
-		s.onFirst()
-	}
-	s.last.Store(at)
-	s.Buffer.Push(u)
-}
-
-func (s *session) streamed() time.Duration {
-	first := s.first.Load()
-	if first == 0 {
-		return 0
-	}
-	return time.Duration(s.last.Load() - first)
-}
-
-func nextDelay(cur, lo, hi, streamed time.Duration) (wait, next time.Duration) {
-	if streamed >= stableAfter {
-		cur = lo
-	}
-	return cur, min(cur*2, hi)
-}
-
-func wallClock(now func() time.Time, clock func() time.Duration) func(time.Duration) time.Time {
-	return func(a time.Duration) time.Time { return now().Add(a - clock()) }
-}
-
-func (r *cameraRunner) run(ctx context.Context) {
-	m := r.mgr
-	log := m.log.With("camera", r.cam.ID)
-	storageDir, storageMarker := m.storageConfig()
-
-	bufferSpan := defaultBufferSpan
-	if r.cam.BufferSpanSec > 0 {
-		bufferSpan = time.Duration(r.cam.BufferSpanSec) * time.Second
-	}
-	bufferBytes := defaultBufferBytes
-	if r.cam.BufferBytes > 0 {
-		bufferBytes = int(r.cam.BufferBytes)
-	}
-
-	start := time.Now()
-	clock := func() time.Duration { return time.Since(start) }
-	buf := ringbuf.New(bufferSpan, bufferBytes)
-	gops, cancelSub := buf.Subscribe(16)
-
-	w := &segment.Writer{
-		Dir:    storageDir,
-		Camera: r.cam.ID,
-		MaxLen: r.segmentLen,
-		Slot:   r.slotBytes,
-		Wall:   wallClock(time.Now, clock),
-		BeforeCreate: func(path string, segStart time.Time, fallback bool) error {
-			if err := storage.CheckMarker(storageDir, storageMarker); err != nil {
-				m.markStorageMissing(err)
-				return err
-			}
-			_, err := m.store.InsertSegment(store.Segment{
-				CameraID: r.cam.ID,
-				Path:     path,
-				Start:    segStart,
-				State:    segment.Open,
-				Fallback: fallback,
-			})
-			if err != nil {
-				return fmt.Errorf("manager: insert open segment %q: %w", path, err)
-			}
-			return nil
-		},
-		OnCreateAborted: func(path string) {
-			if err := m.store.DeleteSegmentByPath(path); err != nil {
-				log.Error("failed to delete aborted segment row", "path", path, "err", err)
-			}
-		},
-		OnClose: func(info segment.Info) {
-			if err := m.store.UpdateSegment(info.Path, info.State, info.Duration, !info.Damaged, info.Bytes, false); err != nil && !errors.Is(err, store.ErrNotFound) {
-				log.Error("failed to update closed segment row", "path", info.Path, "err", err)
-			}
-			if !info.Damaged && info.Record != nil {
-				if q := m.Queue(); q != nil {
-					q.AddFresh(info)
-				}
-			}
-		},
-	}
-
-	write := func(g ringbuf.GOP) {
-		if !m.storageAvailable() {
-			if err := w.Close(); err != nil {
-				log.Error("segment close failed while pausing for missing storage", "err", err)
-			}
-			return
-		}
-		if err := w.WriteGOPWithAudio(g.Params, g.AudioParams, g.Units, g.Audio, g.NextDTS, g.HasNext); err != nil {
-			if !m.storageAvailable() {
-				if cerr := w.Close(); cerr != nil {
-					log.Error("segment close failed after storage loss", "err", cerr)
-				}
-				return
-			}
-			log.Error("segment write failed; closing the file", "err", err)
-			if cerr := w.Close(); cerr != nil {
-				log.Error("segment close failed", "err", cerr)
-			}
+func (c *managerCameraController) IsOpenSegment(path string) bool {
+	for _, r := range c.m.snapshotRunners() {
+		if r.machine.IsOpenSegment(path) {
+			return true
 		}
 	}
+	return false
+}
 
-	rotate := make(chan chan struct{})
-	writerDone := make(chan struct{})
-	go func() {
-		defer close(writerDone)
-		for {
-			select {
-			case g, ok := <-gops:
-				if !ok {
-					if err := w.Close(); err != nil {
-						log.Error("segment close failed on shutdown", "err", err)
-					}
-					return
-				}
-				write(g)
-			case ack := <-rotate:
-			drain:
-				for {
-					select {
-					case g, ok := <-gops:
-						if !ok {
-							break drain
-						}
-						write(g)
-					default:
-						break drain
-					}
-				}
-				if err := w.Close(); err != nil {
-					log.Error("segment close failed on stream rotation", "err", err)
-				}
-				close(ack)
-			}
+func (c *managerCameraController) PauseAllContinuousFallback() (closedPaths []string, pausedCount int) {
+	for _, r := range c.m.snapshotRunners() {
+		closedPath, paused, err := r.machine.PauseFallbackAtFloor()
+		if err != nil {
+			c.m.log.Warn("failed to pause continuous fallback at floor", "camera", r.cam.ID, "err", err)
 		}
-	}()
-
-	dialURL := store.BuildRTSPURL(r.main.RTSPURL, r.main.Username, r.main.Password)
-	useUDP := r.main.Transport == "udp"
-	delay := m.opts.RetryMin
-
-	for ctx.Err() == nil {
-		s := &session{Buffer: buf, onFirst: func() { log.Info("receiving video") }}
-		drops, lastDrop := 0, ""
-		err := ingest.RunOnce(ctx, ingest.Config{
-			URL:            dialURL,
-			UDP:            useUDP,
-			Clock:          clock,
-			OnDrop:         func(reason string) { drops++; lastDrop = reason },
-			OnAudioSkipped: func(reason string) { log.Info(reason) },
-		}, s)
-
-		buf.Flush()
-		ack := make(chan struct{})
-		rotate <- ack
-		<-ack
-
-		if drops > 0 {
-			log.Warn("pictures were discarded on this connection", "count", drops, "last_reason", lastDrop)
+		if paused {
+			pausedCount++
 		}
-		if ctx.Err() != nil {
-			break
-		}
-		var wait time.Duration
-		wait, delay = nextDelay(delay, m.opts.RetryMin, m.opts.RetryMax, s.streamed())
-		if s.first.Load() == 0 {
-			log.Warn("no video received; trying again", "err", err, "retry_in", wait)
-		} else {
-			log.Warn("stream ended; reconnecting", "err", err, "retry_in", wait)
-		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(wait):
+		if closedPath != "" {
+			closedPaths = append(closedPaths, closedPath)
 		}
 	}
-
-	cancelSub()
-	<-writerDone
-	if st := buf.Stats(); st.Dropped > 0 || st.Aborted > 0 {
-		log.Warn("video was lost in the buffer", "groups_writer_missed", st.Dropped, "groups_over_byte_cap", st.Aborted)
+	if pausedCount > 0 {
+		c.m.setFloorPaused(true)
 	}
+	return closedPaths, pausedCount
+}
+
+func (c *managerCameraController) ResumePausedFallback() {
+	for _, r := range c.m.snapshotRunners() {
+		r.machine.ResumeFallbackFromFloor()
+	}
+	c.m.setFloorPaused(false)
+}
+
+func (c *managerCameraController) HasPausedFallback() bool {
+	for _, r := range c.m.snapshotRunners() {
+		if r.machine.IsFallbackPausedAtFloor() {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *managerCameraController) AnyRecordingNormally() bool {
+	for _, r := range c.m.snapshotRunners() {
+		if r.machine.IsRecordingNormally() {
+			return true
+		}
+	}
+	return false
 }
