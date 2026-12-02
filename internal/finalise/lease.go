@@ -85,6 +85,15 @@ func (m *LeaseManager) IsOnRecoveryList(path string) bool {
 	return ok && e.onRecoveryList
 }
 
+// IsFinalising reports whether path is currently being finalised or repaired.
+func (m *LeaseManager) IsFinalising(path string) bool {
+	key := filepath.Clean(path)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.entries[key]
+	return ok && e.finalising
+}
+
 // AcquireServe acquires a shared reader lease for serving path over HTTP.
 // It returns ErrBusy if the segment is being finalised, on the recovery list,
 // or being deleted. The returned release function is idempotent.
@@ -225,4 +234,33 @@ func (m *LeaseManager) BeginDelete(ctx context.Context, path string) (release fu
 			m.mu.Unlock()
 		})
 	}, nil
+}
+
+// TryBeginDelete acquires a non-interrupting deletion lease for path, used by
+// routine retention steps. It returns ok=false if the path is currently being
+// finalised, is on the recovery list, or is already being deleted. Active
+// readers do not block deletion (playback opens files with delete sharing on
+// Windows). The returned release function is idempotent.
+func (m *LeaseManager) TryBeginDelete(path string) (release func(), ok bool) {
+	key := filepath.Clean(path)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if e, exists := m.entries[key]; exists {
+		if e.finalising || e.onRecoveryList || e.deleting {
+			return nil, false
+		}
+	}
+	e := m.getOrCreateLocked(key)
+	e.deleting = true
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			e.deleting = false
+			m.cleanupLocked(key, e)
+			m.mu.Unlock()
+		})
+	}, true
 }

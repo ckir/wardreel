@@ -52,6 +52,7 @@ type Queue struct {
 	fresh         []segment.Info
 	background    []string
 	bgSet         map[string]struct{}
+	activePath    string
 	stopping      bool
 	cancelCurrent context.CancelFunc
 
@@ -238,6 +239,33 @@ func (q *Queue) RemovePending(path string) {
 	}
 }
 
+// IsPending reports whether path is currently active or queued for
+// finalisation or recovery.
+func (q *Queue) IsPending(path string) bool {
+	target := filepath.Clean(path)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if q.activePath != "" && filepath.Clean(q.activePath) == target {
+		return true
+	}
+	for _, item := range q.fresh {
+		if filepath.Clean(item.Path) == target {
+			return true
+		}
+	}
+	_, exists := q.bgSet[target]
+	return exists
+}
+
+// ActiveFinalisePath returns the path of the segment currently being finalised
+// or repaired, if any.
+func (q *Queue) ActiveFinalisePath() (string, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.activePath, q.activePath != ""
+}
+
 // Stop stops accepting new work and drains queued newly closed segments for up
 // to limit (ignoring remaining background items). If limit expires while a try
 // is running, it cancels the active try context, waits for the worker to exit,
@@ -342,6 +370,15 @@ func (q *Queue) processFresh(info segment.Info) {
 		}
 	}
 
+	q.mu.Lock()
+	q.activePath = info.Path
+	q.mu.Unlock()
+	defer func() {
+		q.mu.Lock()
+		q.activePath = ""
+		q.mu.Unlock()
+	}()
+
 	setMode, release, ok := q.leases.TryBeginFinalise(info.Path)
 	if !ok {
 		size := statSizeOr(info.Path, info.Bytes)
@@ -396,6 +433,15 @@ func (q *Queue) processBackground(path string) {
 			return
 		}
 	}
+
+	q.mu.Lock()
+	q.activePath = path
+	q.mu.Unlock()
+	defer func() {
+		q.mu.Lock()
+		q.activePath = ""
+		q.mu.Unlock()
+	}()
 
 	setMode, release, ok := q.leases.TryBeginFinalise(path)
 	if !ok {

@@ -1,0 +1,750 @@
+package retention
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ckir/wardreel/internal/finalise"
+	"github.com/ckir/wardreel/internal/segment"
+	"github.com/ckir/wardreel/internal/store"
+)
+
+func openTestStore(t *testing.T, storageDir string, minFree int64) *store.Store {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "wardreel.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg, err := st.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	cfg.StorageDir = storageDir
+	cfg.MinFreeBytes = minFree
+	if err := st.UpdateSettings(cfg); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+	return st
+}
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func createSegFile(t *testing.T, st *store.Store, dir, camID, name string, start time.Time, size int64, state segment.State, fb bool) store.Segment {
+	t.Helper()
+	camDir := filepath.Join(dir, camID)
+	if err := os.MkdirAll(camDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", camDir, err)
+	}
+	p := filepath.Join(camDir, name)
+	if err := os.WriteFile(p, make([]byte, size), 0o644); err != nil {
+		t.Fatalf("WriteFile(%s): %v", p, err)
+	}
+	seg := store.Segment{
+		CameraID:      camID,
+		Path:          p,
+		Start:         start.UTC(),
+		Duration:      10 * time.Second,
+		DurationKnown: true,
+		Bytes:         size,
+		State:         state,
+		Fallback:      fb,
+	}
+	id, err := st.InsertSegment(seg)
+	if err != nil {
+		t.Fatalf("InsertSegment(%s): %v", p, err)
+	}
+	seg.ID = id
+	return seg
+}
+
+func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+type mockCameras struct {
+	mu              sync.Mutex
+	openPaths       map[string]bool
+	closedPaths     []string
+	pausedCount     int
+	paused          bool
+	recordingNormal bool
+	events          *[]string
+	onPause         func()
+}
+
+func (m *mockCameras) IsOpenSegment(path string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.openPaths[filepath.Clean(path)]
+}
+
+func (m *mockCameras) PauseAllContinuousFallback() ([]string, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.events != nil {
+		*m.events = append(*m.events, "PAUSE_ALL_FB")
+	}
+	m.paused = true
+	for _, p := range m.closedPaths {
+		delete(m.openPaths, filepath.Clean(p))
+	}
+	if m.onPause != nil {
+		m.onPause()
+	}
+	out := append([]string(nil), m.closedPaths...)
+	m.closedPaths = nil
+	return out, m.pausedCount
+}
+
+func (m *mockCameras) ResumePausedFallback() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.events != nil {
+		*m.events = append(*m.events, "RESUME_FB")
+	}
+	m.paused = false
+}
+
+func (m *mockCameras) HasPausedFallback() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.paused
+}
+
+func (m *mockCameras) AnyRecordingNormally() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.recordingNormal
+}
+
+func TestRetentionSixStepOrder(t *testing.T) {
+	storageDir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	st := openTestStore(t, storageDir, 1000)
+
+	// cam_fb: tests Step 1 fallback age (>24h) and 25% size cap (100 of 400).
+	if err := st.CreateCamera(store.Camera{
+		ID:                 "cam_fb",
+		Name:               "Cam FB",
+		Enabled:            true,
+		RetentionMaxAgeSec: 7200,
+		RetentionMaxBytes:  400,
+	}, nil); err != nil {
+		t.Fatalf("CreateCamera cam_fb: %v", err)
+	}
+	// cam_age: tests Step 2 max age (3600s).
+	if err := st.CreateCamera(store.Camera{
+		ID:                 "cam_age",
+		Name:               "Cam Age",
+		Enabled:            true,
+		RetentionMaxAgeSec: 3600,
+	}, nil); err != nil {
+		t.Fatalf("CreateCamera cam_age: %v", err)
+	}
+	// cam_rem: soft-removed camera with an expired segment; purged in Step 9.
+	if err := st.CreateCamera(store.Camera{
+		ID:                 "cam_rem",
+		Name:               "Cam Removed",
+		Enabled:            true,
+		RetentionMaxAgeSec: 3600,
+	}, nil); err != nil {
+		t.Fatalf("CreateCamera cam_rem: %v", err)
+	}
+	if err := st.MarkCameraRemoved("cam_rem"); err != nil {
+		t.Fatalf("MarkCameraRemoved: %v", err)
+	}
+	// cam_size: tests Step 3 max total bytes (100).
+	if err := st.CreateCamera(store.Camera{
+		ID:                "cam_size",
+		Name:              "Cam Size",
+		Enabled:           true,
+		RetentionMaxBytes: 100,
+	}, nil); err != nil {
+		t.Fatalf("CreateCamera cam_size: %v", err)
+	}
+	// cam_cfb1 (open fallback), cam_cfb2 (idle/reconnecting continuous fallback, no open file), cam_norm (normal recording).
+	for _, id := range []string{"cam_cfb1", "cam_cfb2", "cam_norm"} {
+		if err := st.CreateCamera(store.Camera{ID: id, Name: id, Enabled: true}, nil); err != nil {
+			t.Fatalf("CreateCamera %s: %v", id, err)
+		}
+	}
+
+	// Step 1 segments on cam_fb:
+	fbOldAge := createSegFile(t, st, storageDir, "cam_fb", "fb_old_age.mp4", now.Add(-25*time.Hour), 50, segment.Closed, true)
+	fbCap1 := createSegFile(t, st, storageDir, "cam_fb", "fb_cap_1.mp4", now.Add(-90*time.Minute), 80, segment.Closed, true)
+	fbCap2 := createSegFile(t, st, storageDir, "cam_fb", "fb_cap_2.mp4", now.Add(-60*time.Minute), 80, segment.Closed, true)
+
+	// Step 2 segments on cam_age and cam_rem:
+	ageExpired := createSegFile(t, st, storageDir, "cam_age", "age_expired.mp4", now.Add(-2*time.Hour), 50, segment.Closed, false)
+	ageKept := createSegFile(t, st, storageDir, "cam_age", "age_kept.mp4", now.Add(-4*time.Minute), 50, segment.Closed, false)
+	remSeg := createSegFile(t, st, storageDir, "cam_rem", "rem_expired.mp4", now.Add(-2*time.Hour), 50, segment.Closed, false)
+
+	// Step 3 segments on cam_size:
+	sizeOver := createSegFile(t, st, storageDir, "cam_size", "size_over.mp4", now.Add(-50*time.Minute), 80, segment.Closed, false)
+	sizeKept := createSegFile(t, st, storageDir, "cam_size", "size_kept.mp4", now.Add(-5*time.Minute), 80, segment.Closed, false)
+
+	// Step 4 extra closed fallback segment on cam_cfb2 (newer than fbCap2):
+	fbOther := createSegFile(t, st, storageDir, "cam_cfb2", "fb_other.mp4", now.Add(-30*time.Minute), 100, segment.Closed, true)
+
+	// Step 5 open fallback segment on cam_cfb1 (cam_cfb2 has no open file):
+	fbOpen := createSegFile(t, st, storageDir, "cam_cfb1", "fb_open.mp4", now.Add(-5*time.Minute), 150, segment.Open, true)
+
+	// Step 6 normal segments on cam_norm:
+	norm1 := createSegFile(t, st, storageDir, "cam_norm", "norm_1.mp4", now.Add(-35*time.Minute), 200, segment.Closed, false)
+	norm2 := createSegFile(t, st, storageDir, "cam_norm", "norm_2.mp4", now.Add(-20*time.Minute), 200, segment.Closed, false)
+	norm3 := createSegFile(t, st, storageDir, "cam_norm", "norm_3.mp4", now.Add(-10*time.Minute), 200, segment.Closed, false)
+
+	var (
+		mu       sync.Mutex
+		events   []string
+		diskFree uint64 = 200
+	)
+	sizeByPath := map[string]uint64{
+		fbOldAge.Path:   50,
+		fbCap1.Path:     80,
+		ageExpired.Path: 50,
+		remSeg.Path:     50,
+		sizeOver.Path:   80,
+		fbCap2.Path:     80,
+		fbOther.Path:    100,
+		fbOpen.Path:     150,
+		norm1.Path:      200,
+		norm2.Path:      200,
+		norm3.Path:      200,
+	}
+
+	cams := &mockCameras{
+		openPaths:       map[string]bool{filepath.Clean(fbOpen.Path): true},
+		closedPaths:     []string{fbOpen.Path},
+		pausedCount:     2, // cam_cfb1 (open) + cam_cfb2 (idle/reconnecting)
+		recordingNormal: true,
+		events:          &events,
+	}
+
+	runner, err := NewRunner(Options{
+		Store:        st,
+		Leases:       finalise.NewLeaseManager(),
+		Cameras:      cams,
+		ResumeMargin: 500, // floor + margin = 1500
+		FreeSpace: func(string) (uint64, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return diskFree, nil
+		},
+		RemoveFile: func(path string) error {
+			err := os.Remove(path)
+			if err == nil {
+				mu.Lock()
+				events = append(events, "del:"+filepath.Base(path))
+				diskFree += sizeByPath[path]
+				mu.Unlock()
+			}
+			return err
+		},
+		Now: func() time.Time { return now },
+		Log: discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	if err := runner.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+
+	// Steps 1-3 free 310 -> 510 <= 1000.
+	// Step 4 deletes fb_cap_2 (80 -> 590) then fb_other (100 -> 690) <= 1000.
+	// Step 5 pauses all continuous fallback cameras and deletes fb_open (150 -> 840) <= 1000.
+	// Step 6 deletes norm_1 (200 -> 1040 > 1000) and stops immediately (never freeing to 1500).
+	wantEvents := []string{
+		"del:fb_old_age.mp4",
+		"del:fb_cap_1.mp4",
+		"del:age_expired.mp4",
+		"del:rem_expired.mp4",
+		"del:size_over.mp4",
+		"del:fb_cap_2.mp4",
+		"del:fb_other.mp4",
+		"PAUSE_ALL_FB",
+		"del:fb_open.mp4",
+		"del:norm_1.mp4",
+	}
+	if !reflect.DeepEqual(events, wantEvents) {
+		t.Fatalf("event order mismatch:\n got: %v\nwant: %v", events, wantEvents)
+	}
+
+	if !cams.HasPausedFallback() {
+		t.Fatalf("expected fallback to remain paused when free (1040) < floor+margin (1500)")
+	}
+
+	// Kept segments must still exist in DB and on disk.
+	for _, kept := range []store.Segment{ageKept, sizeKept, norm2, norm3} {
+		if _, err := st.GetSegmentByPath(kept.Path); err != nil {
+			t.Fatalf("expected kept segment %s in DB: %v", kept.Path, err)
+		}
+		if _, err := os.Stat(kept.Path); err != nil {
+			t.Fatalf("expected kept segment %s on disk: %v", kept.Path, err)
+		}
+	}
+
+	// Soft-removed camera cam_rem had 0 remaining segments and must be purged.
+	if _, _, err := st.GetCamera("cam_rem"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetCamera(cam_rem) = %v, want ErrNotFound after purge", err)
+	}
+
+	// Verify Step 6 is skipped when !AnyRecordingNormally() and CheckFloor returns ErrFloorReached.
+	mu.Lock()
+	diskFree = 500
+	events = nil
+	mu.Unlock()
+	cams.mu.Lock()
+	cams.recordingNormal = false
+	cams.mu.Unlock()
+
+	err = runner.CheckFloor(context.Background())
+	if !errors.Is(err, ErrFloorReached) {
+		t.Fatalf("CheckFloor when !AnyRecordingNormally = %v, want ErrFloorReached", err)
+	}
+	for _, kept := range []store.Segment{norm2, norm3} {
+		if _, err := st.GetSegmentByPath(kept.Path); err != nil {
+			t.Fatalf("normal segment %s should not be deleted when !AnyRecordingNormally: %v", kept.Path, err)
+		}
+	}
+}
+
+func TestRetentionFallbackWaitingOrRewritingAtFloor(t *testing.T) {
+	storageDir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	st := openTestStore(t, storageDir, 500)
+
+	if err := st.CreateCamera(store.Camera{ID: "cam1", Name: "Cam 1", Enabled: true}, nil); err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	fbRewriting := createSegFile(t, st, storageDir, "cam1", "fb_rewriting.mp4", now.Add(-30*time.Minute), 300, segment.Open, true)
+	fbWaiting := createSegFile(t, st, storageDir, "cam1", "fb_waiting.mp4", now.Add(-20*time.Minute), 300, segment.Open, true)
+	normWaiting := createSegFile(t, st, storageDir, "cam1", "norm_waiting.mp4", now.Add(-15*time.Minute), 300, segment.Open, false)
+	normClosed := createSegFile(t, st, storageDir, "cam1", "norm_closed.mp4", now.Add(-10*time.Minute), 300, segment.Closed, false)
+
+	// Create active .tmp file for fbRewriting.
+	tmpPath := fbRewriting.Path + segment.TmpSuffix
+	if err := os.WriteFile(tmpPath, make([]byte, 50), 0o644); err != nil {
+		t.Fatalf("WriteFile tmp: %v", err)
+	}
+
+	leases := finalise.NewLeaseManager()
+	rewriteStarted := make(chan struct{})
+	rewriteCancelled := make(chan struct{})
+
+	q := finalise.New(finalise.Options{
+		Store:  st,
+		Leases: leases,
+		Limit:  10,
+		FinaliseFresh: func(ctx context.Context, path string, r *segment.Record, free segment.FreeSpace) error {
+			if path == fbRewriting.Path {
+				close(rewriteStarted)
+				<-ctx.Done()
+				_ = os.Remove(path + segment.TmpSuffix)
+				close(rewriteCancelled)
+				return ctx.Err()
+			}
+			return nil
+		},
+		Now: func() time.Time { return now },
+		Log: discardLogger(),
+	})
+	defer q.Stop(2 * time.Second)
+
+	dummyRec := &segment.Record{FtypSize: 24, SlotSize: 1024, End: 100}
+	q.AddFresh(segment.Info{Path: fbRewriting.Path, Bytes: 300, Duration: 10 * time.Second, State: segment.Open, Record: dummyRec})
+	<-rewriteStarted
+	q.AddFresh(segment.Info{Path: fbWaiting.Path, Bytes: 300, Duration: 10 * time.Second, State: segment.Open, Record: dummyRec})
+	q.AddFresh(segment.Info{Path: normWaiting.Path, Bytes: 300, Duration: 10 * time.Second, State: segment.Open, Record: dummyRec})
+
+	waitFor(t, time.Second, "fbRewriting active and fbWaiting/normWaiting pending", func() bool {
+		ap, ok := q.ActiveFinalisePath()
+		return ok && ap == fbRewriting.Path && leases.IsFinalising(fbRewriting.Path) && q.IsPending(fbWaiting.Path) && q.IsPending(normWaiting.Path)
+	})
+
+	var (
+		mu       sync.Mutex
+		diskFree uint64 = 100 // + 50 tmp = 150 <= 500
+		deleted  []string
+	)
+	runner, err := NewRunner(Options{
+		Store:  st,
+		Leases: leases,
+		Queue:  q,
+		FreeSpace: func(string) (uint64, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return diskFree, nil
+		},
+		RemoveFile: func(path string) error {
+			err := os.Remove(path)
+			if err == nil {
+				mu.Lock()
+				deleted = append(deleted, filepath.Base(path))
+				diskFree += 300
+				mu.Unlock()
+			}
+			return err
+		},
+		Now: func() time.Time { return now },
+		Log: discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	if err := runner.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+
+	select {
+	case <-rewriteCancelled:
+	case <-time.After(time.Second):
+		t.Fatalf("expected running fallback rewrite to be cancelled")
+	}
+
+	// Deleting fbRewriting (+300 => 400) and fbWaiting (+300 => 700 > 500) lifts free space above floor,
+	// so Step 6 must not touch any normal segment (and normWaiting/normClosed remain intact).
+	wantDeleted := []string{"fb_rewriting.mp4", "fb_waiting.mp4"}
+	if !reflect.DeepEqual(deleted, wantDeleted) {
+		t.Fatalf("deleted = %v, want %v", deleted, wantDeleted)
+	}
+
+	for _, fb := range []store.Segment{fbRewriting, fbWaiting} {
+		if _, err := st.GetSegmentByPath(fb.Path); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected %s DB row deleted, got %v", fb.Path, err)
+		}
+		if _, err := os.Stat(fb.Path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s file removed, got %v", fb.Path, err)
+		}
+	}
+	for _, norm := range []store.Segment{normWaiting, normClosed} {
+		if _, err := st.GetSegmentByPath(norm.Path); err != nil {
+			t.Fatalf("expected normal segment %s preserved in DB: %v", norm.Path, err)
+		}
+		if _, err := os.Stat(norm.Path); err != nil {
+			t.Fatalf("expected normal segment %s preserved on disk: %v", norm.Path, err)
+		}
+	}
+}
+
+func TestRetentionResumeMarginPreventsCycling(t *testing.T) {
+	storageDir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	st := openTestStore(t, storageDir, 1000)
+
+	if err := st.CreateCamera(store.Camera{ID: "cam1", Name: "Cam 1", Enabled: true}, nil); err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+	fbOpen := createSegFile(t, st, storageDir, "cam1", "fb_open.mp4", now.Add(-5*time.Minute), 200, segment.Open, true)
+
+	var (
+		mu       sync.Mutex
+		diskFree uint64 = 900
+	)
+	cams := &mockCameras{
+		openPaths:       map[string]bool{filepath.Clean(fbOpen.Path): true},
+		closedPaths:     []string{fbOpen.Path},
+		pausedCount:     1,
+		recordingNormal: false,
+	}
+
+	runner, err := NewRunner(Options{
+		Store:        st,
+		Leases:       finalise.NewLeaseManager(),
+		Cameras:      cams,
+		ResumeMargin: 500, // floor = 1000, resume at >= 1500
+		FreeSpace: func(string) (uint64, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return diskFree, nil
+		},
+		RemoveFile: func(path string) error {
+			err := os.Remove(path)
+			if err == nil {
+				mu.Lock()
+				diskFree += 200
+				mu.Unlock()
+			}
+			return err
+		},
+		Now: func() time.Time { return now },
+		Log: discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	// At floor (900 <= 1000), Step 5 pauses continuous fallback and deletes fb_open (+200 => 1100).
+	if err := runner.CheckFloor(context.Background()); err != nil {
+		t.Fatalf("CheckFloor at floor: %v", err)
+	}
+	if !cams.HasPausedFallback() {
+		t.Fatalf("expected continuous fallback to be paused")
+	}
+
+	// Free = 1200 (> floor, < floor+margin): must stay paused.
+	mu.Lock()
+	diskFree = 1200
+	mu.Unlock()
+	if err := runner.CheckFloor(context.Background()); err != nil {
+		t.Fatalf("CheckFloor at 1200: %v", err)
+	}
+	if !cams.HasPausedFallback() {
+		t.Fatalf("expected fallback to stay paused at 1200")
+	}
+
+	// Free = 1499 (1 byte below resume threshold): must stay paused.
+	mu.Lock()
+	diskFree = 1499
+	mu.Unlock()
+	if err := runner.CheckFloor(context.Background()); err != nil {
+		t.Fatalf("CheckFloor at 1499: %v", err)
+	}
+	if !cams.HasPausedFallback() {
+		t.Fatalf("expected fallback to stay paused at 1499")
+	}
+
+	// Free = 1500 (== floor+margin): must resume.
+	mu.Lock()
+	diskFree = 1500
+	mu.Unlock()
+	if err := runner.CheckFloor(context.Background()); err != nil {
+		t.Fatalf("CheckFloor at 1500: %v", err)
+	}
+	if cams.HasPausedFallback() {
+		t.Fatalf("expected fallback to resume once effective free >= floor+margin")
+	}
+}
+
+func TestRetentionCountsTempAsFreeAndPrunesEvents(t *testing.T) {
+	storageDir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	st := openTestStore(t, storageDir, 1000)
+
+	if err := st.CreateCamera(store.Camera{
+		ID:                 "cam1",
+		Name:               "Cam 1",
+		Enabled:            true,
+		RetentionMaxAgeSec: 3600, // 1h
+	}, nil); err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	activeSeg := createSegFile(t, st, storageDir, "cam1", "active.mp4", now.Add(-5*time.Minute), 400, segment.Open, false)
+	keptNorm := createSegFile(t, st, storageDir, "cam1", "kept.mp4", now.Add(-10*time.Minute), 400, segment.Closed, false)
+	retrySeg := createSegFile(t, st, storageDir, "cam1", "retry.mp4", now.Add(-20*time.Minute), 300, segment.Unfinalised, false)
+	if err := st.RecordFinaliseFailure(retrySeg.Path, 300, false, now.Add(-2*time.Minute), time.Minute); err != nil {
+		t.Fatalf("RecordFinaliseFailure: %v", err)
+	}
+
+	// Events: one finished 2h ago (pruned), one finished 30m ago (kept), one ongoing started 10m ago (kept).
+	if _, err := st.InsertEvent(store.Event{
+		CameraID:  "cam1",
+		ZoneName:  "yard",
+		Start:     now.Add(-130 * time.Minute),
+		End:       now.Add(-120 * time.Minute),
+		HasEnd:    true,
+		PeakScore: 0.8,
+	}); err != nil {
+		t.Fatalf("InsertEvent old: %v", err)
+	}
+	recentID, err := st.InsertEvent(store.Event{
+		CameraID:  "cam1",
+		ZoneName:  "yard",
+		Start:     now.Add(-35 * time.Minute),
+		End:       now.Add(-30 * time.Minute),
+		HasEnd:    true,
+		PeakScore: 0.7,
+	})
+	if err != nil {
+		t.Fatalf("InsertEvent recent: %v", err)
+	}
+	ongoingID, err := st.InsertEvent(store.Event{
+		CameraID:  "cam1",
+		ZoneName:  "yard",
+		Start:     now.Add(-10 * time.Minute),
+		HasEnd:    false,
+		PeakScore: 0.6,
+	})
+	if err != nil {
+		t.Fatalf("InsertEvent ongoing: %v", err)
+	}
+
+	// Write a 600-byte .tmp file for active.mp4 while FinaliseFresh blocks.
+	tmpPath := activeSeg.Path + segment.TmpSuffix
+	if err := os.WriteFile(tmpPath, make([]byte, 600), 0o644); err != nil {
+		t.Fatalf("WriteFile tmp: %v", err)
+	}
+
+	leases := finalise.NewLeaseManager()
+	activeStarted := make(chan struct{})
+	releaseActive := make(chan struct{})
+	var retried atomic.Bool
+
+	q := finalise.New(finalise.Options{
+		Store:  st,
+		Leases: leases,
+		FinaliseFresh: func(ctx context.Context, path string, r *segment.Record, free segment.FreeSpace) error {
+			close(activeStarted)
+			<-releaseActive
+			return nil
+		},
+		Classify: func(path string) (segment.Classification, error) {
+			return segment.Classification{Class: segment.ClassClosed, Duration: 10 * time.Second, DurationKnown: true}, nil
+		},
+		Repair: func(ctx context.Context, path string, c segment.Classification, free segment.FreeSpace) (segment.Outcome, error) {
+			if path == retrySeg.Path {
+				retried.Store(true)
+			}
+			return segment.Untouched, nil
+		},
+		Now: func() time.Time { return now },
+		Log: discardLogger(),
+	})
+	defer q.Stop(2 * time.Second)
+
+	q.AddFresh(segment.Info{
+		Path:     activeSeg.Path,
+		Bytes:    400,
+		Duration: 10 * time.Second,
+		State:    segment.Open,
+		Record:   &segment.Record{FtypSize: 24, SlotSize: 1024, End: 400},
+	})
+	<-activeStarted
+
+	runner, err := NewRunner(Options{
+		Store:  st,
+		Leases: leases,
+		Queue:  q,
+		FreeSpace: func(string) (uint64, error) {
+			return 500, nil // 500 + 600 (.tmp) = 1100 > 1000 floor
+		},
+		Now: func() time.Time { return now },
+		Log: discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	// CheckFloor must count the 600-byte .tmp file as free (500 + 600 = 1100 > 1000) and NOT trigger floor deletion.
+	if err := runner.CheckFloor(context.Background()); err != nil {
+		t.Fatalf("CheckFloor with tmp credit: %v", err)
+	}
+	if _, err := st.GetSegmentByPath(keptNorm.Path); err != nil {
+		t.Fatalf("keptNorm should not be deleted when tmp credit lifts free above floor: %v", err)
+	}
+
+	// RunOnce prunes old event, keeps recent & ongoing events, and triggers finalise retries.
+	if err := runner.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	close(releaseActive)
+
+	evs, err := st.ListEventsForRange("cam1", now.Add(-24*time.Hour), now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("ListEventsForRange: %v", err)
+	}
+	if len(evs) != 2 || evs[0].ID != recentID || evs[1].ID != ongoingID {
+		t.Fatalf("unexpected remaining events: %+v (want IDs %d, %d)", evs, recentID, ongoingID)
+	}
+
+	waitFor(t, time.Second, "TriggerRetries to process due retry segment", func() bool {
+		return retried.Load()
+	})
+}
+
+func TestRetentionSkipsInUseFile(t *testing.T) {
+	storageDir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	st := openTestStore(t, storageDir, 0)
+
+	if err := st.CreateCamera(store.Camera{
+		ID:                 "cam1",
+		Name:               "Cam 1",
+		Enabled:            true,
+		RetentionMaxAgeSec: 3600,
+	}, nil); err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	seg1 := createSegFile(t, st, storageDir, "cam1", "seg1_inuse.mp4", now.Add(-3*time.Hour), 200, segment.Closed, false)
+	seg2 := createSegFile(t, st, storageDir, "cam1", "seg2_ok.mp4", now.Add(-2*time.Hour), 200, segment.Closed, false)
+
+	var inUse atomic.Bool
+	inUse.Store(true)
+
+	runner, err := NewRunner(Options{
+		Store:  st,
+		Leases: finalise.NewLeaseManager(),
+		RemoveFile: func(path string) error {
+			// File must ALWAYS be removed before the DB row.
+			if _, err := st.GetSegmentByPath(path); err != nil {
+				t.Fatalf("DB row for %s already missing before RemoveFile: %v", path, err)
+			}
+			if path == seg1.Path && inUse.Load() {
+				return errors.New("file in use")
+			}
+			return os.Remove(path)
+		},
+		Now: func() time.Time { return now },
+		Log: discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	if err := runner.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce #1: %v", err)
+	}
+
+	// seg1 failed RemoveFile so its file and DB row must be preserved; seg2 succeeded.
+	if _, err := st.GetSegmentByPath(seg1.Path); err != nil {
+		t.Fatalf("expected seg1 DB row preserved on RemoveFile failure: %v", err)
+	}
+	if _, err := os.Stat(seg1.Path); err != nil {
+		t.Fatalf("expected seg1 file preserved on RemoveFile failure: %v", err)
+	}
+	if _, err := st.GetSegmentByPath(seg2.Path); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected seg2 DB row deleted, got %v", err)
+	}
+	if _, err := os.Stat(seg2.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected seg2 file deleted, got %v", err)
+	}
+
+	// Next run when file is no longer in use deletes seg1 cleanly.
+	inUse.Store(false)
+	if err := runner.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce #2: %v", err)
+	}
+	if _, err := st.GetSegmentByPath(seg1.Path); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected seg1 DB row deleted on retry, got %v", err)
+	}
+	if _, err := os.Stat(seg1.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected seg1 file deleted on retry, got %v", err)
+	}
+}
