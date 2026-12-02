@@ -335,7 +335,6 @@ func sampleTables(t *Track, isVideo bool, shift int64) (tables [][]byte, mediaDu
 		minOff = min(minOff, int64(s.PTSOffset))
 	}
 	up := -minOff
-	earliest = math.MaxUint64
 	needCtts := false
 	for _, s := range all {
 		off := int64(s.PTSOffset) + up
@@ -343,8 +342,11 @@ func sampleTables(t *Track, isVideo bool, shift int64) (tables [][]byte, mediaDu
 			return nil, 0, 0, 0, fmt.Errorf("display offset does not fit 32 bits")
 		}
 		needCtts = needCtts || off != 0
-		earliest = min(earliest, s.dts-firstBase+uint64(off))
 	}
+	// Start presentation at the first picture in decode order (the keyframe):
+	// in closed GOPs it is also the earliest display time, and in open-GOP
+	// H.265 streams it skips undecodable RASL leading pictures before a CRA.
+	earliest = uint64(int64(all[0].PTSOffset) + up)
 
 	var stts []byte
 	runs := uint32(0)

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -215,6 +216,13 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 		}
 	}
 	if w.f == nil {
+		// At the start of a B-frame session, mediacommon's DTSExtractor inserts
+		// 90-tick decode-time pauses while it learns the reorder depth. Drop
+		// that warm-up group before opening the first file so every segment
+		// begins with a steady decode-time lead.
+		if hasSqueezedLead(units, nextDTS, hasNext) {
+			return nil
+		}
 		if err := w.open(p, units[0]); err != nil {
 			return err
 		}
@@ -434,4 +442,29 @@ func (w *Writer) Close() error {
 // apart from the rest so that long spans do not overflow.
 func ticks(n int64) time.Duration {
 	return time.Duration(n/media.ClockRate)*time.Second + time.Duration(n%media.ClockRate)*time.Second/media.ClockRate
+}
+
+// hasSqueezedLead reports whether a keyframe group carries the 90-tick
+// decode-time pause that mediacommon's DTSExtractor emits while learning a
+// B-frame stream's reorder depth at the start of a session.
+func hasSqueezedLead(units []media.Unit, nextDTS int64, hasNext bool) bool {
+	reordered := false
+	minStep, maxStepSeen := int64(math.MaxInt64), int64(0)
+	for i, u := range units {
+		if u.PTS != u.DTS {
+			reordered = true
+		}
+		var step int64
+		switch {
+		case i+1 < len(units):
+			step = units[i+1].DTS - u.DTS
+		case hasNext:
+			step = nextDTS - u.DTS
+		default:
+			continue
+		}
+		minStep = min(minStep, step)
+		maxStepSeen = max(maxStepSeen, step)
+	}
+	return reordered && minStep <= 90 && maxStepSeen >= minStep*10
 }

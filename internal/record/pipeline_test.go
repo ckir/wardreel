@@ -158,17 +158,24 @@ func checkBFrames(t *testing.T, codec media.Codec) {
 			t.Errorf("file %d: first picture shown is %d but first in decode order is %d", n, nums[0], first)
 		}
 		out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0",
-			"-show_entries", "packet=pts,dts", "-of", "csv=p=0", i.Path).Output()
+			"-show_entries", "packet=pts,dts,duration", "-of", "csv=p=0", i.Path).Output()
 		if err != nil {
 			t.Fatalf("ffprobe: %v", err)
 		}
 		reordered := false
 		for _, line := range strings.Split(strings.ReplaceAll(string(out), "\r", ""), "\n") {
-			p, d, ok := strings.Cut(strings.TrimSpace(line), ",")
-			pv, e1 := strconv.ParseInt(p, 10, 64)
-			dv, e2 := strconv.ParseInt(strings.TrimRight(d, ","), 10, 64) // ffprobe may end the line with a comma
-			if ok && e1 == nil && e2 == nil && pv != dv {
+			fields := strings.Split(strings.TrimRight(strings.TrimSpace(line), ","), ",")
+			if len(fields) < 3 {
+				continue
+			}
+			pv, e1 := strconv.ParseInt(fields[0], 10, 64)
+			dv, e2 := strconv.ParseInt(fields[1], 10, 64)
+			dur, e3 := strconv.ParseInt(fields[2], 10, 64)
+			if e1 == nil && e2 == nil && pv != dv {
 				reordered = true
+			}
+			if e3 == nil && dur > 0 && dur <= 90 {
+				t.Errorf("file %d: packet has squeezed decode duration %d ticks (pts=%d dts=%d)", n, dur, pv, dv)
 			}
 		}
 		if !reordered {
