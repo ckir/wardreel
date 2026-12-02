@@ -9,8 +9,8 @@ import (
 )
 
 var (
-	reH264Decoder = regexp.MustCompile(`(?m)^\s*V\S*\s+h264\b`)
-	reH265Decoder = regexp.MustCompile(`(?m)^\s*V\S*\s+hevc\b`)
+	reH264Decoder = regexp.MustCompile(`(?m)^\s*V\S*\s+h264(?:\s|$)`)
+	reH265Decoder = regexp.MustCompile(`(?m)^\s*V\S*\s+hevc(?:\s|$)`)
 )
 
 // FFmpegInfo describes the probed FFmpeg binary and its decoder capabilities.
@@ -45,12 +45,17 @@ func ProbeFFmpeg(ctx context.Context, explicitPath string) (FFmpegInfo, error) {
 		return FFmpegInfo{}, fmt.Errorf("probe ffmpeg decoders (%s): %w", path, err)
 	}
 
+	hasH264, hasH265 := parseFFmpegDecoders(decOut)
 	return FFmpegInfo{
 		Path:    path,
 		Version: version,
-		HasH264: reH264Decoder.Match(decOut),
-		HasH265: reH265Decoder.Match(decOut),
+		HasH264: hasH264,
+		HasH265: hasH265,
 	}, nil
+}
+
+func parseFFmpegDecoders(out []byte) (hasH264, hasH265 bool) {
+	return reH264Decoder.Match(out), reH265Decoder.Match(out)
 }
 
 func firstLine(s string) string {

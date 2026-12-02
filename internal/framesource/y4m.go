@@ -12,6 +12,7 @@ import (
 const (
 	y4mStreamPrefix = "YUV4MPEG2 "
 	y4mMaxLineBytes = 4096
+	y4mMaxDim       = 16384
 )
 
 // ParseY4M reads a YUV4MPEG2 stream from r, extracts the Y (luma) plane of each
@@ -55,7 +56,7 @@ func ParseY4M(r io.Reader, wantW, wantH int, emit func(gray []byte) error) error
 		}
 	}
 
-	if w <= 0 || h <= 0 {
+	if w <= 0 || h <= 0 || w > y4mMaxDim || h > y4mMaxDim {
 		return fmt.Errorf("y4m: invalid dimensions %dx%d", w, h)
 	}
 	if (wantW > 0 && w != wantW) || (wantH > 0 && h != wantH) {

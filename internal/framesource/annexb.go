@@ -34,7 +34,7 @@ func (a *AnnexBWriter) Reset() {
 // parameter sets are written immediately before the next keyframe.
 func (a *AnnexBWriter) WriteUnit(p media.Params, u media.Unit) error {
 	if !a.sentParams || !p.Equal(a.lastParams) {
-		if !u.Keyframe {
+		if !u.Keyframe || !p.Complete() {
 			return nil
 		}
 		if err := a.writeParams(p); err != nil {

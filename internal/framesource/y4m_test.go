@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -106,6 +107,14 @@ func TestParseY4MMonoAnd420(t *testing.T) {
 		err := ParseY4M(buf, 4, 2, func([]byte) error { return nil })
 		if err == nil {
 			t.Fatal("expected error for dimension mismatch, got nil")
+		}
+	})
+
+	t.Run("dimension exceeds maximum bound", func(t *testing.T) {
+		buf := bytes.NewBufferString("YUV4MPEG2 W99999 H99999 Cmono\n")
+		err := ParseY4M(buf, 0, 0, func([]byte) error { return nil })
+		if err == nil {
+			t.Fatal("expected error for oversized dimensions, got nil")
 		}
 	})
 
@@ -260,6 +269,169 @@ func TestAnnexBWriterEmitsParamsOnStartAndAfterDrop(t *testing.T) {
 			t.Fatalf("H265 bytes = %x, want %x", buf.Bytes(), want)
 		}
 	})
+
+	t.Run("incomplete params skipped without latching", func(t *testing.T) {
+		var buf bytes.Buffer
+		w := NewAnnexBWriter(&buf)
+
+		incomplete := media.Params{
+			Codec: media.H264,
+			SPS:   []byte{0x67, 0x42},
+			// PPS missing
+		}
+		if err := w.WriteUnit(incomplete, media.Unit{
+			NALUs:    [][]byte{{0x65, 0x01}},
+			Keyframe: true,
+		}); err != nil {
+			t.Fatalf("WriteUnit incomplete keyframe: %v", err)
+		}
+		if buf.Len() != 0 {
+			t.Fatalf("expected 0 bytes for incomplete params, got %d", buf.Len())
+		}
+
+		// Subsequent non-keyframe with complete params must still wait for a keyframe.
+		complete := media.Params{
+			Codec: media.H264,
+			SPS:   []byte{0x67, 0x42},
+			PPS:   []byte{0x68, 0xCE},
+		}
+		if err := w.WriteUnit(complete, media.Unit{
+			NALUs:    [][]byte{{0x41, 0x02}},
+			Keyframe: false,
+		}); err != nil {
+			t.Fatalf("WriteUnit non-keyframe after incomplete: %v", err)
+		}
+		if buf.Len() != 0 {
+			t.Fatalf("expected 0 bytes before first complete keyframe, got %d", buf.Len())
+		}
+	})
+
+	t.Run("mid-stream param change waits for keyframe", func(t *testing.T) {
+		var buf bytes.Buffer
+		w := NewAnnexBWriter(&buf)
+
+		p1 := media.Params{Codec: media.H264, SPS: []byte{0x67, 0x01}, PPS: []byte{0x68, 0x01}}
+		p2 := media.Params{Codec: media.H264, SPS: []byte{0x67, 0x02}, PPS: []byte{0x68, 0x02}}
+		idr := []byte{0x65, 0xAA}
+
+		if err := w.WriteUnit(p1, media.Unit{NALUs: [][]byte{idr}, Keyframe: true}); err != nil {
+			t.Fatalf("WriteUnit p1 keyframe: %v", err)
+		}
+		buf.Reset()
+
+		// Non-keyframe with new params must be dropped.
+		if err := w.WriteUnit(p2, media.Unit{NALUs: [][]byte{{0x41, 0x01}}, Keyframe: false}); err != nil {
+			t.Fatalf("WriteUnit p2 non-keyframe: %v", err)
+		}
+		if buf.Len() != 0 {
+			t.Fatalf("expected 0 bytes for non-keyframe on param change, got %d", buf.Len())
+		}
+
+		// Next keyframe emits p2 params + IDR.
+		if err := w.WriteUnit(p2, media.Unit{NALUs: [][]byte{idr}, Keyframe: true}); err != nil {
+			t.Fatalf("WriteUnit p2 keyframe: %v", err)
+		}
+		want := bytes.Join([][]byte{sc, p2.SPS, sc, p2.PPS, sc, idr}, nil)
+		if !bytes.Equal(buf.Bytes(), want) {
+			t.Fatalf("p2 keyframe bytes = %x, want %x", buf.Bytes(), want)
+		}
+	})
+
+	t.Run("caller slice mutation does not corrupt lastParams", func(t *testing.T) {
+		var buf bytes.Buffer
+		w := NewAnnexBWriter(&buf)
+
+		sps := []byte{0x67, 0x42, 0x00}
+		pps := []byte{0x68, 0xCE, 0x3C}
+		p := media.Params{Codec: media.H264, SPS: sps, PPS: pps}
+
+		if err := w.WriteUnit(p, media.Unit{NALUs: [][]byte{{0x65, 0x01}}, Keyframe: true}); err != nil {
+			t.Fatalf("WriteUnit initial keyframe: %v", err)
+		}
+		buf.Reset()
+
+		// Mutate caller's SPS slice in place; writer should detect params changed and drop non-keyframe.
+		sps[2] = 0xFF
+		if err := w.WriteUnit(p, media.Unit{NALUs: [][]byte{{0x41, 0x01}}, Keyframe: false}); err != nil {
+			t.Fatalf("WriteUnit mutated non-keyframe: %v", err)
+		}
+		if buf.Len() != 0 {
+			t.Fatalf("expected writer to detect param change after caller mutation, got %d bytes", buf.Len())
+		}
+	})
+
+	t.Run("empty NALUs skipped", func(t *testing.T) {
+		var buf bytes.Buffer
+		w := NewAnnexBWriter(&buf)
+
+		p := media.Params{Codec: media.H264, SPS: []byte{0x67, 0x01}, PPS: []byte{0x68, 0x01}}
+		idr := []byte{0x65, 0x99}
+
+		if err := w.WriteUnit(p, media.Unit{
+			NALUs:    [][]byte{nil, {}, idr, {}},
+			Keyframe: true,
+		}); err != nil {
+			t.Fatalf("WriteUnit with empty NALUs: %v", err)
+		}
+		want := bytes.Join([][]byte{sc, p.SPS, sc, p.PPS, sc, idr}, nil)
+		if !bytes.Equal(buf.Bytes(), want) {
+			t.Fatalf("bytes = %x, want %x", buf.Bytes(), want)
+		}
+	})
+}
+
+func TestParseFFmpegDecoders(t *testing.T) {
+	cases := []struct {
+		name     string
+		out      string
+		wantH264 bool
+		wantH265 bool
+	}{
+		{
+			name: "both h264 and hevc present",
+			out: "Decoders:\n" +
+				" VFS..D h264                 H.264 / AVC / MPEG-4 AVC\n" +
+				" VFS..D hevc                 HEVC (High Efficiency Video Coding)\n",
+			wantH264: true,
+			wantH265: true,
+		},
+		{
+			name: "crlf line endings",
+			out: "Decoders:\r\n" +
+				" V....D h264\r\n" +
+				" V....D hevc\r\n",
+			wantH264: true,
+			wantH265: true,
+		},
+		{
+			name: "variants with suffix do not falsely match",
+			out: "Decoders:\n" +
+				" V....D h264_qsv             H264 video (Intel Quick Sync Video)\n" +
+				" V....D h264-foo             Custom H264 variant\n" +
+				" V....D hevc_cuvid           Nvidia CUVID HEVC decoder\n" +
+				" V....D hevc-bar             Custom HEVC variant\n",
+			wantH264: false,
+			wantH265: false,
+		},
+		{
+			name: "only h264 present",
+			out: "Decoders:\n" +
+				" VFS..D h264                 H.264 / AVC\n" +
+				" A....D aac                  AAC\n",
+			wantH264: true,
+			wantH265: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotH264, gotH265 := parseFFmpegDecoders([]byte(tc.out))
+			if gotH264 != tc.wantH264 || gotH265 != tc.wantH265 {
+				t.Fatalf("parseFFmpegDecoders() = (%v, %v), want (%v, %v)",
+					gotH264, gotH265, tc.wantH264, tc.wantH265)
+			}
+		})
+	}
 }
 
 func TestProbeFFmpeg(t *testing.T) {
@@ -267,6 +439,9 @@ func TestProbeFFmpeg(t *testing.T) {
 	defer cancel()
 
 	t.Run("system PATH ffmpeg", func(t *testing.T) {
+		if _, err := exec.LookPath("ffmpeg"); err != nil {
+			t.Skip("ffmpeg not on PATH")
+		}
 		info, err := ProbeFFmpeg(ctx, "")
 		if err != nil {
 			t.Fatalf("ProbeFFmpeg on PATH failed: %v", err)
