@@ -144,6 +144,15 @@ type Writer struct {
 	// tests set it to inject write or truncate failures.
 	OpenFile func(path string) (File, error)
 
+	// BeforeCreate, if set, is called after the segment path is chosen and
+	// before the file is created on disc. Returning an error prevents the file
+	// from being created (e.g. missing storage marker or DB failure).
+	BeforeCreate func(path string, start time.Time, fallback bool) error
+
+	// OnCreateAborted, if set, is called when BeforeCreate succeeded but
+	// creating or initialising the file failed and no file was left on disc.
+	OnCreateAborted func(path string)
+
 	f             File
 	info          Info
 	params        media.Params
@@ -392,9 +401,6 @@ func (w *Writer) WriteGOPWithAudio(p media.Params, ap media.AudioParams, units [
 func (w *Writer) open(p media.Params, ap media.AudioParams, first media.Unit) error {
 	start := w.Wall(first.Arrival).UTC()
 	dir := filepath.Join(w.Dir, w.Camera, start.Format("2006"), start.Format("01"), start.Format("02"), start.Format("15"))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("segment: %w", err)
-	}
 	var suffix [4]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
 		return fmt.Errorf("segment: %w", err)
@@ -404,6 +410,17 @@ func (w *Writer) open(p media.Params, ap media.AudioParams, first media.Unit) er
 		name += "-fb"
 	}
 	path := filepath.Join(dir, name+".mp4")
+	if w.BeforeCreate != nil {
+		if err := w.BeforeCreate(path, start, w.Fallback); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		if w.OnCreateAborted != nil {
+			w.OnCreateAborted(path)
+		}
+		return fmt.Errorf("segment: %w", err)
+	}
 	var f File
 	var err error
 	if w.OpenFile != nil {
@@ -412,6 +429,9 @@ func (w *Writer) open(p media.Params, ap media.AudioParams, first media.Unit) er
 		f, err = os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
 	}
 	if err != nil {
+		if w.OnCreateAborted != nil {
+			w.OnCreateAborted(path)
+		}
 		return fmt.Errorf("segment: %w", err)
 	}
 
@@ -429,8 +449,12 @@ func (w *Writer) open(p media.Params, ap media.AudioParams, first media.Unit) er
 			var asc mpeg4audio.AudioSpecificConfig
 			if aerr := asc.Unmarshal(ap.Config); aerr != nil {
 				f.Close()
-				if rerr := remove(path); rerr != nil && w.OnClose != nil {
-					w.OnClose(Info{Path: path, Start: start, Fallback: w.Fallback, Damaged: true, Err: errors.Join(aerr, rerr), State: Damaged})
+				if rerr := remove(path); rerr != nil {
+					if w.OnClose != nil {
+						w.OnClose(Info{Path: path, Start: start, Fallback: w.Fallback, Damaged: true, Err: errors.Join(aerr, rerr), State: Damaged})
+					}
+				} else if w.OnCreateAborted != nil {
+					w.OnCreateAborted(path)
 				}
 				return fmt.Errorf("segment: %w", aerr)
 			}
@@ -449,9 +473,13 @@ func (w *Writer) open(p media.Params, ap media.AudioParams, first media.Unit) er
 	}
 	if err != nil {
 		f.Close()
-		if rerr := remove(path); rerr != nil && w.OnClose != nil {
-			// The file could not be taken away again: it exists, so it is reported.
-			w.OnClose(Info{Path: path, Start: start, Fallback: w.Fallback, Damaged: true, Err: errors.Join(err, rerr), State: Damaged})
+		if rerr := remove(path); rerr != nil {
+			if w.OnClose != nil {
+				// The file could not be taken away again: it exists, so it is reported.
+				w.OnClose(Info{Path: path, Start: start, Fallback: w.Fallback, Damaged: true, Err: errors.Join(err, rerr), State: Damaged})
+			}
+		} else if w.OnCreateAborted != nil {
+			w.OnCreateAborted(path)
 		}
 		return fmt.Errorf("segment: %w", err)
 	}
@@ -529,6 +557,9 @@ func (w *Writer) Close() error {
 				w.OnClose(w.info)
 			}
 			return fmt.Errorf("segment: %w", rerr)
+		}
+		if w.OnCreateAborted != nil {
+			w.OnCreateAborted(w.info.Path)
 		}
 		return nil
 	}

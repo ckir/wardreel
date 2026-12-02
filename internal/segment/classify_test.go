@@ -617,3 +617,95 @@ func TestDeeplyNestedBoxesAreNotWalked(t *testing.T) {
 		t.Fatalf("%v, want not closed", c)
 	}
 }
+
+func TestClassifyReportsDuration(t *testing.T) {
+	path, openBytes, rec, _ := written(t)
+
+	openC := classifyBytes(t, openBytes)
+	if openC.Class != ClassOpen {
+		t.Fatalf("open: got %v, want open", openC)
+	}
+	if !openC.DurationKnown || openC.Duration <= 0 {
+		t.Fatalf("open: DurationKnown=%v Duration=%v, want true and > 0", openC.DurationKnown, openC.Duration)
+	}
+
+	if err := Finalise(path, rec); err != nil {
+		t.Fatal(err)
+	}
+	closedBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedC := classifyBytes(t, closedBytes)
+	if closedC.Class != ClassClosed {
+		t.Fatalf("closed: got %v, want closed", closedC)
+	}
+	if !closedC.DurationKnown || closedC.Duration != openC.Duration {
+		t.Fatalf("closed: DurationKnown=%v Duration=%v, want true and %v", closedC.DurationKnown, closedC.Duration, openC.Duration)
+	}
+
+	damagedC := classifyBytes(t, []byte("not an mp4 file at all!!"))
+	if damagedC.Class != ClassDamaged {
+		t.Fatalf("damaged: got %v, want damaged", damagedC)
+	}
+	if damagedC.DurationKnown {
+		t.Fatalf("damaged: DurationKnown=true (Duration=%v), want false", damagedC.Duration)
+	}
+}
+
+func TestMoovDuration(t *testing.T) {
+	makeMoov := func(mvhd []byte) []byte {
+		var out []byte
+		out = binary.BigEndian.AppendUint32(out, uint32(8+len(mvhd)))
+		out = append(out, "moov"...)
+		out = append(out, mvhd...)
+		return out
+	}
+
+	// Version 0: timescale at 20, duration (uint32) at 24.
+	v0 := make([]byte, 108)
+	binary.BigEndian.PutUint32(v0[0:], uint32(len(v0)))
+	copy(v0[4:], "mvhd")
+	binary.BigEndian.PutUint32(v0[20:], 90000)
+	binary.BigEndian.PutUint32(v0[24:], 270000) // 3s
+	if dur, ok := moovDuration(makeMoov(v0)); !ok || dur != 3*time.Second {
+		t.Fatalf("v0: got (%v, %v), want (3s, true)", dur, ok)
+	}
+
+	// Version 1: timescale at 28, duration (uint64) at 32.
+	v1 := make([]byte, 120)
+	binary.BigEndian.PutUint32(v1[0:], uint32(len(v1)))
+	copy(v1[4:], "mvhd")
+	v1[8] = 1
+	binary.BigEndian.PutUint32(v1[28:], 1000)
+	binary.BigEndian.PutUint64(v1[32:], 4500) // 4.5s
+	if dur, ok := moovDuration(makeMoov(v1)); !ok || dur != 4500*time.Millisecond {
+		t.Fatalf("v1: got (%v, %v), want (4.5s, true)", dur, ok)
+	}
+
+	// Large timescale and remainder where rem*1e9 would overflow uint64 without Mul64/Div64.
+	v1Large := make([]byte, 120)
+	binary.BigEndian.PutUint32(v1Large[0:], uint32(len(v1Large)))
+	copy(v1Large[4:], "mvhd")
+	v1Large[8] = 1
+	binary.BigEndian.PutUint32(v1Large[28:], 0xFFFFFFFF)
+	binary.BigEndian.PutUint64(v1Large[32:], 0xFFFFFFFF+0x80000000) // ~1.5s
+	if dur, ok := moovDuration(makeMoov(v1Large)); !ok || dur < 1499*time.Millisecond || dur > 1501*time.Millisecond {
+		t.Fatalf("v1Large: got (%v, %v), want ~1.5s", dur, ok)
+	}
+
+	// Zero timescale -> false.
+	v0Zero := append([]byte(nil), v0...)
+	binary.BigEndian.PutUint32(v0Zero[20:], 0)
+	if _, ok := moovDuration(makeMoov(v0Zero)); ok {
+		t.Fatal("zero timescale: got ok=true, want false")
+	}
+
+	// Overflowing duration -> false.
+	v1Overflow := append([]byte(nil), v1...)
+	binary.BigEndian.PutUint32(v1Overflow[28:], 1)
+	binary.BigEndian.PutUint64(v1Overflow[32:], math.MaxUint64)
+	if _, ok := moovDuration(makeMoov(v1Overflow)); ok {
+		t.Fatal("overflow duration: got ok=true, want false")
+	}
+}

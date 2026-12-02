@@ -457,9 +457,11 @@ func finish(rd reader, rec *Record, tracks []trackInfo, cutTo int64, rule int) (
 	if cutTo > 0 {
 		rec.End = cutTo
 	}
-	if _, err := BuildIndex(rec, 0); err != nil {
+	moov, err := BuildIndex(rec, 0)
+	if err != nil {
 		return damaged(rule, "the index cannot be built: %v", err)
 	}
+	c.Duration, c.DurationKnown = moovDuration(moov)
 	c.Record = rec
 	return c, nil
 }

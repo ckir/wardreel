@@ -741,3 +741,117 @@ func TestFragmentsAreNumberedInOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestWriterBeforeCreateRunsBeforeFileCreation(t *testing.T) {
+	t.Run("runs before dir and file exist", func(t *testing.T) {
+		w, infos := newWriter(t, time.Minute)
+		w.Fallback = true
+		var beforePath string
+		var beforeStart time.Time
+		var beforeFallback bool
+		var aborted []string
+
+		w.BeforeCreate = func(path string, start time.Time, fallback bool) error {
+			beforePath, beforeStart, beforeFallback = path, start, fallback
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Errorf("file already exists in BeforeCreate: err=%v", err)
+			}
+			if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
+				t.Errorf("dated subdir already exists in BeforeCreate: err=%v", err)
+			}
+			return nil
+		}
+		w.OnCreateAborted = func(path string) {
+			aborted = append(aborted, path)
+		}
+
+		put(t, w, testParams(t), gop(0, 10))
+		closeWriter(t, w)
+
+		if len(*infos) != 1 {
+			t.Fatalf("files = %d, want 1", len(*infos))
+		}
+		if beforePath != (*infos)[0].Path {
+			t.Errorf("BeforeCreate path = %q, want %q", beforePath, (*infos)[0].Path)
+		}
+		if !beforeStart.Equal(epoch) || !beforeFallback {
+			t.Errorf("BeforeCreate start=%v fallback=%v, want %v true", beforeStart, beforeFallback, epoch)
+		}
+		if len(aborted) != 0 {
+			t.Errorf("OnCreateAborted called unexpectedly: %v", aborted)
+		}
+	})
+
+	t.Run("error prevents file and dir creation and skips OnCreateAborted", func(t *testing.T) {
+		w, infos := newWriter(t, time.Minute)
+		var aborted []string
+		wantErr := errors.New("storage marker missing")
+		w.BeforeCreate = func(path string, start time.Time, fallback bool) error {
+			return wantErr
+		}
+		w.OnCreateAborted = func(path string) {
+			aborted = append(aborted, path)
+		}
+
+		err := w.WriteGOP(testParams(t), gop(0, 10), 0, false)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("WriteGOP error = %v, want %v", err, wantErr)
+		}
+		entries, err := os.ReadDir(w.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("storage dir not empty after BeforeCreate error: %v", entries)
+		}
+		if len(aborted) != 0 {
+			t.Fatalf("OnCreateAborted called after BeforeCreate rejected: %v", aborted)
+		}
+		if len(*infos) != 0 {
+			t.Fatalf("OnClose called after BeforeCreate rejected: %v", *infos)
+		}
+	})
+
+	t.Run("OpenFile failure calls OnCreateAborted with exact path", func(t *testing.T) {
+		w, _ := newWriter(t, time.Minute)
+		var beforePath string
+		var aborted []string
+		w.BeforeCreate = func(path string, start time.Time, fallback bool) error {
+			beforePath = path
+			return nil
+		}
+		w.OnCreateAborted = func(path string) {
+			aborted = append(aborted, path)
+		}
+		w.OpenFile = func(path string) (File, error) {
+			return nil, errors.New("disk full")
+		}
+
+		if err := w.WriteGOP(testParams(t), gop(0, 10), 0, false); err == nil {
+			t.Fatal("WriteGOP succeeded despite OpenFile error")
+		}
+		if len(aborted) != 1 || aborted[0] != beforePath {
+			t.Fatalf("OnCreateAborted = %v, want [%q]", aborted, beforePath)
+		}
+	})
+
+	t.Run("Close on empty file calls OnCreateAborted", func(t *testing.T) {
+		w, _ := newWriter(t, time.Minute)
+		var beforePath string
+		var aborted []string
+		w.BeforeCreate = func(path string, start time.Time, fallback bool) error {
+			beforePath = path
+			return nil
+		}
+		w.OnCreateAborted = func(path string) {
+			aborted = append(aborted, path)
+		}
+		if err := w.open(testParams(t), media.AudioParams{}, gop(0, 1)[0]); err != nil {
+			t.Fatal(err)
+		}
+		closeWriter(t, w)
+		if len(aborted) != 1 || aborted[0] != beforePath {
+			t.Fatalf("OnCreateAborted = %v, want [%q]", aborted, beforePath)
+		}
+	})
+}

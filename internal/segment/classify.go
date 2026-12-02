@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
+	"math/bits"
 	"os"
 	"slices"
+	"time"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4/seekablebuffer"
@@ -44,6 +47,11 @@ type Classification struct {
 	// Mismatches counts pictures whose keyframe flag in the fragments
 	// disagreed with the picture itself. The picture decides.
 	Mismatches []int
+
+	// Duration is the media duration from the moov's mvhd box, when known
+	// (ClassClosed, ClassOpen, ClassInterrupted).
+	Duration      time.Duration
+	DurationKnown bool
 }
 
 // openFtyp is the ftyp the recorder writes at the start of every file.
@@ -168,7 +176,60 @@ func finished(rd reader) (Classification, bool, error) {
 	if why := finishedIndex(moov, mv.start, nx.payloadStart(), nx.end()); why != "" {
 		return Classification{}, false, nil
 	}
-	return Classification{Class: ClassClosed, Rule: 1}, true, nil
+	dur, ok := moovDuration(moov)
+	return Classification{Class: ClassClosed, Rule: 1, Duration: dur, DurationKnown: ok}, true, nil
+}
+
+// moovDuration reads the movie header (mvhd) inside moov and converts its
+// duration to a time.Duration. It supports version 0 and version 1 mvhd boxes.
+func moovDuration(moov []byte) (time.Duration, bool) {
+	top, err := readBox(moov, 0, 0, int64(len(moov)))
+	if err != nil || top.typ != "moov" {
+		return 0, false
+	}
+	kids, err := children(moov, 0, top)
+	if err != nil {
+		return 0, false
+	}
+	mv, err := child(kids, "mvhd")
+	if err != nil || mv.hdr != 8 || mv.size < 12 {
+		return 0, false
+	}
+	b := moov[mv.start:mv.end()]
+	var scale uint32
+	var dur uint64
+	switch b[8] {
+	case 0:
+		if len(b) < 28 {
+			return 0, false
+		}
+		scale = binary.BigEndian.Uint32(b[20:24])
+		dur = uint64(binary.BigEndian.Uint32(b[24:28]))
+	case 1:
+		if len(b) < 40 {
+			return 0, false
+		}
+		scale = binary.BigEndian.Uint32(b[28:32])
+		dur = binary.BigEndian.Uint64(b[32:40])
+	default:
+		return 0, false
+	}
+	if scale == 0 {
+		return 0, false
+	}
+	sec := dur / uint64(scale)
+	rem := dur % uint64(scale)
+	const maxSec = uint64(math.MaxInt64 / int64(time.Second))
+	if sec > maxSec {
+		return 0, false
+	}
+	hi, lo := bits.Mul64(rem, uint64(time.Second))
+	frac, _ := bits.Div64(hi, lo, uint64(scale))
+	secNs := sec * uint64(time.Second)
+	if frac > uint64(math.MaxInt64)-secNs {
+		return 0, false
+	}
+	return time.Duration(secNs + frac), true
 }
 
 // readOnly passes on a read error and drops any other.
