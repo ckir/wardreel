@@ -855,3 +855,37 @@ func TestWriterBeforeCreateRunsBeforeFileCreation(t *testing.T) {
 		}
 	})
 }
+
+func TestWriterOpenPathAndCloseDiscard(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	if path, ok := w.OpenPath(); ok || path != "" {
+		t.Fatalf("OpenPath before write = (%q, %v), want (\"\", false)", path, ok)
+	}
+	if path, err := w.CloseDiscard(); err != nil || path != "" {
+		t.Fatalf("CloseDiscard when closed = (%q, %v), want (\"\", nil)", path, err)
+	}
+
+	w.Fallback = true
+	put(t, w, testParams(t), gop(0, 10))
+	openPath, ok := w.OpenPath()
+	if !ok || openPath == "" {
+		t.Fatalf("OpenPath while open = (%q, %v), want non-empty path and true", openPath, ok)
+	}
+
+	discardPath, err := w.CloseDiscard()
+	if err != nil {
+		t.Fatalf("CloseDiscard error = %v", err)
+	}
+	if discardPath != openPath {
+		t.Fatalf("CloseDiscard path = %q, want %q", discardPath, openPath)
+	}
+	if path, ok := w.OpenPath(); ok || path != "" {
+		t.Fatalf("OpenPath after CloseDiscard = (%q, %v), want (\"\", false)", path, ok)
+	}
+	if len(*infos) != 0 {
+		t.Fatalf("OnClose called %d times on CloseDiscard, want 0", len(*infos))
+	}
+	if _, err := os.Stat(discardPath); err != nil {
+		t.Fatalf("CloseDiscard deleted file (caller must delete): %v", err)
+	}
+}

@@ -585,6 +585,32 @@ func (w *Writer) Close() error {
 	return nil
 }
 
+// OpenPath returns the path of the currently open segment file, if any.
+func (w *Writer) OpenPath() (string, bool) {
+	if w.f == nil {
+		return "", false
+	}
+	return w.info.Path, true
+}
+
+// CloseDiscard closes the currently open segment file without finalising or
+// invoking OnClose, returning its path so the caller can delete it.
+func (w *Writer) CloseDiscard() (string, error) {
+	if w.f == nil {
+		return "", nil
+	}
+	f := w.f
+	path := w.info.Path
+	w.f = nil
+	w.rec = nil
+	w.damaged = false
+	w.failure = nil
+	if err := f.Close(); err != nil {
+		return path, fmt.Errorf("segment: %w", err)
+	}
+	return path, nil
+}
+
 // ticks converts clock ticks to a duration. Whole seconds are converted
 // apart from the rest so that long spans do not overflow.
 func ticks(n int64) time.Duration {
