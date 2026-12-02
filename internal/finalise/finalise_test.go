@@ -783,3 +783,248 @@ func TestQueueBackgroundOutcomesAndMismatches(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueRemovePending(t *testing.T) {
+	st := openTestStore(t)
+	dir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	blocker := writeDummyFile(t, dir, "blocker.mp4", 100)
+	frKeep := writeDummyFile(t, dir, "fr-keep.mp4", 100)
+	frDrop := writeDummyFile(t, dir, "fr-drop.mp4", 100)
+	bgKeep := writeDummyFile(t, dir, "bg-keep.mp4", 100)
+	bgDrop := writeDummyFile(t, dir, "bg-drop.mp4", 100)
+
+	for i, p := range []string{blocker, frKeep, frDrop, bgKeep, bgDrop} {
+		insertOpenSegment(t, st, p, now.Add(time.Duration(i)*time.Second), 100)
+	}
+
+	blockerStarted := make(chan struct{})
+	releaseBlocker := make(chan struct{})
+
+	var mu sync.Mutex
+	seen := make(map[string]int)
+	markSeen := func(p string) {
+		mu.Lock()
+		seen[p]++
+		mu.Unlock()
+	}
+
+	q := New(Options{
+		Store: st,
+		Limit: 4,
+		Now:   func() time.Time { return now },
+		Log:   discardLogger(),
+		FinaliseFresh: func(ctx context.Context, path string, r *segment.Record, free segment.FreeSpace) error {
+			if path == blocker {
+				close(blockerStarted)
+				<-releaseBlocker
+			}
+			markSeen(path)
+			return nil
+		},
+		Classify: func(path string) (segment.Classification, error) {
+			markSeen(path)
+			return segment.Classification{Class: segment.ClassClosed, Rule: 1, Duration: 5 * time.Second, DurationKnown: true}, nil
+		},
+		Repair: func(ctx context.Context, path string, c segment.Classification, free segment.FreeSpace) (segment.Outcome, error) {
+			return segment.Untouched, nil
+		},
+	})
+	defer q.Stop(time.Second)
+
+	q.AddFresh(segment.Info{Path: blocker, Duration: 5 * time.Second, Bytes: 100, Record: &segment.Record{}, State: segment.Open})
+	<-blockerStarted
+
+	q.AddFresh(segment.Info{Path: frDrop, Duration: 5 * time.Second, Bytes: 100, Record: &segment.Record{}, State: segment.Open})
+	q.AddFresh(segment.Info{Path: frKeep, Duration: 5 * time.Second, Bytes: 100, Record: &segment.Record{}, State: segment.Open})
+	q.EnqueueRecovery([]string{bgDrop, bgKeep})
+
+	q.RemovePending(frDrop)
+	q.RemovePending(bgDrop)
+
+	close(releaseBlocker)
+	waitForCondition(t, 2*time.Second, "kept items processed", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return seen[frKeep] == 1 && seen[bgKeep] == 1
+	})
+
+	mu.Lock()
+	if seen[frDrop] != 0 || seen[bgDrop] != 0 {
+		mu.Unlock()
+		t.Fatalf("removed items were processed: frDrop=%d bgDrop=%d", seen[frDrop], seen[bgDrop])
+	}
+	mu.Unlock()
+
+	// Verify bgSet cleanup allows re-enqueueing bgDrop.
+	q.EnqueueRecovery([]string{bgDrop})
+	waitForCondition(t, 2*time.Second, "re-enqueued bgDrop processed", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return seen[bgDrop] == 1
+	})
+}
+
+func TestQueueStopDrainsFreshSkipsBackground(t *testing.T) {
+	st := openTestStore(t)
+	dir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	fr1 := writeDummyFile(t, dir, "fr1.mp4", 100)
+	fr2 := writeDummyFile(t, dir, "fr2.mp4", 100)
+	bg1 := writeDummyFile(t, dir, "bg1.mp4", 100)
+	for i, p := range []string{fr1, fr2, bg1} {
+		insertOpenSegment(t, st, p, now.Add(time.Duration(i)*time.Second), 100)
+	}
+
+	fr1Started := make(chan struct{})
+	releaseFR1 := make(chan struct{})
+	var bgCalls atomic.Int32
+
+	q := New(Options{
+		Store: st,
+		Limit: 4,
+		Now:   func() time.Time { return now },
+		Log:   discardLogger(),
+		FinaliseFresh: func(ctx context.Context, path string, r *segment.Record, free segment.FreeSpace) error {
+			if path == fr1 {
+				close(fr1Started)
+				<-releaseFR1
+			}
+			return nil
+		},
+		Classify: func(path string) (segment.Classification, error) {
+			bgCalls.Add(1)
+			return segment.Classification{Class: segment.ClassClosed, Rule: 1}, nil
+		},
+	})
+
+	q.AddFresh(segment.Info{Path: fr1, Duration: 5 * time.Second, Bytes: 100, Record: &segment.Record{}, State: segment.Open})
+	<-fr1Started
+	q.AddFresh(segment.Info{Path: fr2, Duration: 5 * time.Second, Bytes: 100, Record: &segment.Record{}, State: segment.Open})
+	q.EnqueueRecovery([]string{bg1})
+
+	stopDone := make(chan struct{})
+	go func() {
+		q.Stop(2 * time.Second)
+		close(stopDone)
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	close(releaseFR1)
+
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Stop did not finish draining fresh items")
+	}
+
+	for _, p := range []string{fr1, fr2} {
+		seg, err := st.GetSegmentByPath(p)
+		if err != nil {
+			t.Fatalf("GetSegmentByPath(%s): %v", p, err)
+		}
+		if seg.State != segment.Closed {
+			t.Errorf("%s state = %v, want closed", filepath.Base(p), seg.State)
+		}
+	}
+	if bgCalls.Load() != 0 {
+		t.Errorf("background item was processed during Stop: calls=%d", bgCalls.Load())
+	}
+	bgSeg, err := st.GetSegmentByPath(bg1)
+	if err != nil {
+		t.Fatalf("GetSegmentByPath(bg1): %v", err)
+	}
+	if bgSeg.State != segment.Open {
+		t.Errorf("bg1 state = %v, want open", bgSeg.State)
+	}
+}
+
+func TestQueueLeaseIntegrationBusyFreshAndDeleteCancel(t *testing.T) {
+	t.Run("active reader marks fresh segment unfinalised instead of leaving open", func(t *testing.T) {
+		st := openTestStore(t)
+		dir := t.TempDir()
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+		p := writeDummyFile(t, dir, "busy.mp4", 120)
+		insertOpenSegment(t, st, p, now, 120)
+
+		var freshCalls atomic.Int32
+		q := New(Options{
+			Store: st,
+			Now:   func() time.Time { return now },
+			Log:   discardLogger(),
+			FinaliseFresh: func(ctx context.Context, path string, r *segment.Record, free segment.FreeSpace) error {
+				freshCalls.Add(1)
+				return nil
+			},
+		})
+		defer q.Stop(time.Second)
+
+		releaseServe, err := q.Leases().AcquireServe(p)
+		if err != nil {
+			t.Fatalf("AcquireServe: %v", err)
+		}
+		defer releaseServe()
+
+		q.AddFresh(segment.Info{Path: p, Duration: 5 * time.Second, Bytes: 120, Record: &segment.Record{}, State: segment.Open})
+
+		waitForCondition(t, time.Second, "busy fresh segment marked unfinalised", func() bool {
+			seg, err := st.GetSegmentByPath(p)
+			return err == nil && seg.State == segment.Unfinalised
+		})
+
+		if freshCalls.Load() != 0 {
+			t.Errorf("FinaliseFresh called while serve lease held")
+		}
+		seg, err := st.GetSegmentByPath(p)
+		if err != nil {
+			t.Fatalf("GetSegmentByPath: %v", err)
+		}
+		if seg.RetryCount != 1 || seg.NotClassified {
+			t.Errorf("busy segment = {RetryCount:%d NotClassified:%v}, want {1 false}", seg.RetryCount, seg.NotClassified)
+		}
+	})
+
+	t.Run("BeginDelete cancels active rewrite without recording failure", func(t *testing.T) {
+		st := openTestStore(t)
+		dir := t.TempDir()
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+		p := writeDummyFile(t, dir, "del-cancel.mp4", 120)
+		insertOpenSegment(t, st, p, now, 120)
+
+		started := make(chan struct{})
+		q := New(Options{
+			Store: st,
+			Now:   func() time.Time { return now },
+			Log:   discardLogger(),
+			FinaliseFresh: func(ctx context.Context, path string, r *segment.Record, free segment.FreeSpace) error {
+				close(started)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		})
+		defer q.Stop(time.Second)
+
+		q.AddFresh(segment.Info{Path: p, Duration: 5 * time.Second, Bytes: 120, Record: &segment.Record{}, State: segment.Open})
+		<-started
+
+		relDel, err := q.Leases().BeginDelete(context.Background(), p)
+		if err != nil {
+			t.Fatalf("BeginDelete: %v", err)
+		}
+		relDel()
+
+		// Confirm SQLite row was NOT marked unfinalised (no failure recorded).
+		seg, err := st.GetSegmentByPath(p)
+		if err != nil {
+			t.Fatalf("GetSegmentByPath: %v", err)
+		}
+		if seg.State != segment.Open || seg.RetryCount != 0 || seg.Version != 1 {
+			t.Errorf("after delete-cancelled rewrite: state=%v retry=%d version=%d, want open/0/1",
+				seg.State, seg.RetryCount, seg.Version)
+		}
+	})
+}

@@ -214,7 +214,11 @@ func (q *Queue) RemovePending(path string) {
 			}
 		}
 		clear(q.fresh[len(kept):])
-		q.fresh = kept
+		if len(kept) == 0 {
+			q.fresh = nil
+		} else {
+			q.fresh = kept
+		}
 	}
 
 	if _, exists := q.bgSet[target]; exists {
@@ -226,7 +230,11 @@ func (q *Queue) RemovePending(path string) {
 			}
 		}
 		clear(q.background[len(kept):])
-		q.background = kept
+		if len(kept) == 0 {
+			q.background = nil
+		} else {
+			q.background = kept
+		}
 	}
 }
 
@@ -277,6 +285,9 @@ func (q *Queue) run() {
 			item := q.fresh[0]
 			q.fresh[0] = segment.Info{}
 			q.fresh = q.fresh[1:]
+			if len(q.fresh) == 0 {
+				q.fresh = nil
+			}
 			q.mu.Unlock()
 			q.processFresh(item)
 			continue
@@ -287,7 +298,11 @@ func (q *Queue) run() {
 		}
 		if len(q.background) > 0 {
 			path := q.background[0]
+			q.background[0] = ""
 			q.background = q.background[1:]
+			if len(q.background) == 0 {
+				q.background = nil
+			}
 			delete(q.bgSet, filepath.Clean(path))
 			q.mu.Unlock()
 			q.processBackground(path)
@@ -299,23 +314,24 @@ func (q *Queue) run() {
 	}
 }
 
-func (q *Queue) newTryContext() (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(context.Background())
+func (q *Queue) newTryContext() (ctx context.Context, cancel context.CancelFunc, cleanup func()) {
+	ctx, cancel = context.WithCancel(context.Background())
 	q.mu.Lock()
 	if q.shutdownCancelled.Load() {
 		q.mu.Unlock()
 		cancel()
-		return ctx, cancel
+		return ctx, cancel, func() {}
 	}
 	q.cancelCurrent = cancel
 	q.mu.Unlock()
 
-	return ctx, func() {
+	cleanup = func() {
 		q.mu.Lock()
 		q.cancelCurrent = nil
 		q.mu.Unlock()
 		cancel()
 	}
+	return ctx, cancel, cleanup
 }
 
 func (q *Queue) processFresh(info segment.Info) {
@@ -328,20 +344,32 @@ func (q *Queue) processFresh(info segment.Info) {
 
 	setMode, release, ok := q.leases.TryBeginFinalise(info.Path)
 	if !ok {
-		q.opts.Log.Debug("segment busy; skipping finalise", "path", info.Path)
+		size := statSizeOr(info.Path, info.Bytes)
+		if serr := q.opts.Store.RecordFinaliseFailure(info.Path, size, false, q.opts.Now(), q.opts.RetryBase); serr != nil && !errors.Is(serr, store.ErrNotFound) {
+			q.opts.Log.Error("failed to mark busy segment unfinalised", "path", info.Path, "err", serr)
+		}
+		q.opts.Log.Warn("segment busy; left unfinalised for retry", "path", info.Path)
 		return
 	}
 	defer release()
 
-	tryCtx, cancelTry := q.newTryContext()
-	defer cancelTry()
+	tryCtx, cancelTry, cleanupTry := q.newTryContext()
+	defer cleanupTry()
 	if q.shutdownCancelled.Load() {
 		return
 	}
-	setMode(false, cancelTry)
+	var deleteCancelled atomic.Bool
+	setMode(false, func() {
+		deleteCancelled.Store(true)
+		cancelTry()
+	})
 
 	err := q.opts.FinaliseFresh(tryCtx, info.Path, info.Record, q.opts.FreeSpace)
 	if err != nil {
+		if errors.Is(err, context.Canceled) && deleteCancelled.Load() {
+			q.opts.Log.Debug("segment finalise cancelled for deletion", "path", info.Path)
+			return
+		}
 		if errors.Is(err, context.Canceled) && q.shutdownCancelled.Load() {
 			q.opts.Log.Warn("segment left open at shutdown", "path", info.Path)
 			return
@@ -379,7 +407,12 @@ func (q *Queue) processBackground(path string) {
 	if q.shutdownCancelled.Load() {
 		return
 	}
-	defer q.leases.ClearRecovery(path)
+	clearRecovery := true
+	defer func() {
+		if clearRecovery {
+			q.leases.ClearRecovery(path)
+		}
+	}()
 
 	st, err := os.Stat(path)
 	if err != nil {
@@ -412,16 +445,26 @@ func (q *Queue) processBackground(path string) {
 		q.opts.Log.Warn("picture keyframe flag mismatch", "path", path, "pictures", c.Mismatches)
 	}
 
-	tryCtx, cancelTry := q.newTryContext()
-	defer cancelTry()
+	tryCtx, cancelTry, cleanupTry := q.newTryContext()
+	defer cleanupTry()
 	if q.shutdownCancelled.Load() {
+		clearRecovery = false
 		return
 	}
-	setMode(false, cancelTry)
+	var deleteCancelled atomic.Bool
+	setMode(false, func() {
+		deleteCancelled.Store(true)
+		cancelTry()
+	})
 
 	outcome, rerr := q.opts.Repair(tryCtx, path, c, q.opts.FreeSpace)
 	if rerr != nil {
+		if errors.Is(rerr, context.Canceled) && deleteCancelled.Load() {
+			q.opts.Log.Debug("segment repair cancelled for deletion", "path", path)
+			return
+		}
 		if errors.Is(rerr, context.Canceled) && q.shutdownCancelled.Load() {
+			clearRecovery = false
 			q.opts.Log.Warn("segment repair interrupted at shutdown", "path", path)
 			return
 		}
