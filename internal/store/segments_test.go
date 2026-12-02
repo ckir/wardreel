@@ -1,0 +1,421 @@
+package store
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/ckir/wardreel/internal/segment"
+)
+
+func mustCreateTestCamera(t *testing.T, st *Store, id string) {
+	t.Helper()
+	if err := st.CreateCamera(Camera{ID: id, Name: id, Enabled: true}, nil); err != nil {
+		t.Fatalf("CreateCamera(%q): %v", id, err)
+	}
+}
+
+func TestSegmentRowLifecycleAndVersionBump(t *testing.T) {
+	st := openTestStore(t)
+	mustCreateTestCamera(t, st, "front")
+
+	start := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	path := "front/2026/05/01/10/20260501T100000Z-a1b2c3d4.mp4"
+
+	id, err := st.InsertSegment(Segment{
+		CameraID:      "front",
+		Path:          path,
+		Start:         start,
+		DurationKnown: false,
+		Bytes:         0,
+		State:         segment.Open,
+	})
+	if err != nil {
+		t.Fatalf("InsertSegment: %v", err)
+	}
+	if id <= 0 {
+		t.Fatalf("InsertSegment returned id = %d, want > 0", id)
+	}
+
+	got, err := st.GetSegmentByPath(path)
+	if err != nil {
+		t.Fatalf("GetSegmentByPath after insert: %v", err)
+	}
+	if got.ID != id {
+		t.Errorf("ID = %d, want %d", got.ID, id)
+	}
+	if got.Version != 1 {
+		t.Errorf("Version after insert = %d, want 1", got.Version)
+	}
+	if got.DurationKnown {
+		t.Errorf("DurationKnown after insert = true, want false")
+	}
+	if got.State != segment.Open {
+		t.Errorf("State after insert = %v, want open", got.State)
+	}
+	if !got.Start.Equal(start) {
+		t.Errorf("Start = %v, want %v", got.Start, start)
+	}
+
+	// Close the segment with known duration and bytes.
+	if err := st.UpdateSegment(path, segment.Closed, 60*time.Second, true, 123456, false); err != nil {
+		t.Fatalf("UpdateSegment (close): %v", err)
+	}
+	got, err = st.GetSegmentByPath(path)
+	if err != nil {
+		t.Fatalf("GetSegmentByPath after close: %v", err)
+	}
+	if got.Version != 2 {
+		t.Errorf("Version after close = %d, want 2", got.Version)
+	}
+	if !got.DurationKnown || got.Duration != 60*time.Second {
+		t.Errorf("Duration = (%v, known=%v), want (60s, true)", got.Duration, got.DurationKnown)
+	}
+	if got.Bytes != 123456 {
+		t.Errorf("Bytes = %d, want 123456", got.Bytes)
+	}
+	if got.State != segment.Closed {
+		t.Errorf("State = %v, want closed", got.State)
+	}
+
+	// Subsequent rewrite changing size bumps version again.
+	if err := st.UpdateSegment(path, segment.Closed, 60*time.Second, true, 130000, false); err != nil {
+		t.Fatalf("UpdateSegment (rewrite): %v", err)
+	}
+	got, err = st.GetSegmentByPath(path)
+	if err != nil {
+		t.Fatalf("GetSegmentByPath after rewrite: %v", err)
+	}
+	if got.Version != 3 {
+		t.Errorf("Version after rewrite = %d, want 3", got.Version)
+	}
+	if got.Bytes != 130000 {
+		t.Errorf("Bytes = %d, want 130000", got.Bytes)
+	}
+
+	// UpdateSegmentBytes bumps version only when bytes actually change.
+	if err := st.UpdateSegmentBytes(path, 130000); err != nil {
+		t.Fatalf("UpdateSegmentBytes (unchanged): %v", err)
+	}
+	got, _ = st.GetSegmentByPath(path)
+	if got.Version != 3 {
+		t.Errorf("Version after unchanged UpdateSegmentBytes = %d, want 3", got.Version)
+	}
+	if err := st.UpdateSegmentBytes(path, 131072); err != nil {
+		t.Fatalf("UpdateSegmentBytes (changed): %v", err)
+	}
+	got, _ = st.GetSegmentByPath(path)
+	if got.Version != 4 || got.Bytes != 131072 {
+		t.Errorf("after changed UpdateSegmentBytes: version=%d bytes=%d, want 4, 131072", got.Version, got.Bytes)
+	}
+
+	// Insert unfinalised and damaged segments and verify SegmentCounts.
+	if _, err := st.InsertSegment(Segment{
+		CameraID: "front",
+		Path:     "front/unfin1.mp4",
+		Start:    start.Add(time.Minute),
+		State:    segment.Unfinalised,
+	}); err != nil {
+		t.Fatalf("InsertSegment unfin1: %v", err)
+	}
+	if _, err := st.InsertSegment(Segment{
+		CameraID: "front",
+		Path:     "front/unfin2.mp4",
+		Start:    start.Add(2 * time.Minute),
+		State:    segment.Unfinalised,
+	}); err != nil {
+		t.Fatalf("InsertSegment unfin2: %v", err)
+	}
+	if _, err := st.InsertSegment(Segment{
+		CameraID: "front",
+		Path:     "front/dmg1.mp4",
+		Start:    start.Add(3 * time.Minute),
+		State:    segment.Damaged,
+	}); err != nil {
+		t.Fatalf("InsertSegment dmg1: %v", err)
+	}
+
+	unfin, dmg, err := st.SegmentCounts()
+	if err != nil {
+		t.Fatalf("SegmentCounts: %v", err)
+	}
+	if unfin != 2 || dmg != 1 {
+		t.Errorf("SegmentCounts = (%d, %d), want (2, 1)", unfin, dmg)
+	}
+
+	// Missing path returns ErrNotFound for get/update/updateBytes; delete is idempotent.
+	if _, err := st.GetSegmentByPath("front/missing.mp4"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("GetSegmentByPath missing err = %v, want ErrNotFound", err)
+	}
+	if err := st.UpdateSegment("front/missing.mp4", segment.Closed, time.Second, true, 10, false); !errors.Is(err, ErrNotFound) {
+		t.Errorf("UpdateSegment missing err = %v, want ErrNotFound", err)
+	}
+	if err := st.UpdateSegmentBytes("front/missing.mp4", 10); !errors.Is(err, ErrNotFound) {
+		t.Errorf("UpdateSegmentBytes missing err = %v, want ErrNotFound", err)
+	}
+	if err := st.DeleteSegmentByPath("front/missing.mp4"); err != nil {
+		t.Errorf("DeleteSegmentByPath missing err = %v, want nil", err)
+	}
+	if err := st.DeleteSegmentByPath("front/dmg1.mp4"); err != nil {
+		t.Fatalf("DeleteSegmentByPath existing: %v", err)
+	}
+	unfin, dmg, err = st.SegmentCounts()
+	if err != nil {
+		t.Fatalf("SegmentCounts after delete: %v", err)
+	}
+	if unfin != 2 || dmg != 0 {
+		t.Errorf("SegmentCounts after delete = (%d, %d), want (2, 0)", unfin, dmg)
+	}
+}
+
+func TestListSegmentsForRangeIncludesUnknownDuration(t *testing.T) {
+	st := openTestStore(t)
+	mustCreateTestCamera(t, st, "front")
+	mustCreateTestCamera(t, st, "back")
+
+	base := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+
+	// A: 10:00:00, 60s, closed (overlaps [10:00:20, 10:01:00))
+	if _, err := st.InsertSegment(Segment{
+		CameraID:      "front",
+		Path:          "front/A.mp4",
+		Start:         base,
+		Duration:      60 * time.Second,
+		DurationKnown: true,
+		Bytes:         1000,
+		State:         segment.Closed,
+	}); err != nil {
+		t.Fatalf("InsertSegment A: %v", err)
+	}
+	// B: 10:00:30, unknown duration, damaged (found by start time alone)
+	if _, err := st.InsertSegment(Segment{
+		CameraID:      "front",
+		Path:          "front/B.mp4",
+		Start:         base.Add(30 * time.Second),
+		DurationKnown: false,
+		Bytes:         500,
+		State:         segment.Damaged,
+	}); err != nil {
+		t.Fatalf("InsertSegment B: %v", err)
+	}
+	// C: 10:02:00, 60s, closed (outside range)
+	if _, err := st.InsertSegment(Segment{
+		CameraID:      "front",
+		Path:          "front/C.mp4",
+		Start:         base.Add(2 * time.Minute),
+		Duration:      60 * time.Second,
+		DurationKnown: true,
+		Bytes:         1000,
+		State:         segment.Closed,
+	}); err != nil {
+		t.Fatalf("InsertSegment C: %v", err)
+	}
+	// Other camera segment in the same window must not be returned.
+	if _, err := st.InsertSegment(Segment{
+		CameraID:      "back",
+		Path:          "back/other.mp4",
+		Start:         base.Add(30 * time.Second),
+		Duration:      60 * time.Second,
+		DurationKnown: true,
+		Bytes:         1000,
+		State:         segment.Closed,
+	}); err != nil {
+		t.Fatalf("InsertSegment other: %v", err)
+	}
+
+	got, err := st.ListSegmentsForRange("front", base.Add(20*time.Second), base.Add(60*time.Second))
+	if err != nil {
+		t.Fatalf("ListSegmentsForRange: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len(got) = %d, want 2 (got %+v)", len(got), got)
+	}
+	if got[0].Path != "front/A.mp4" || got[1].Path != "front/B.mp4" {
+		t.Errorf("paths = [%q, %q], want [front/A.mp4, front/B.mp4]", got[0].Path, got[1].Path)
+	}
+
+	// Sub-second timestamp ordering and filtering: .000Z must sort before .500Z.
+	mustCreateTestCamera(t, st, "subsec")
+	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	tHalf := time.Date(2026, 5, 1, 12, 0, 0, 500_000_000, time.UTC)
+	if _, err := st.InsertSegment(Segment{
+		CameraID:      "subsec",
+		Path:          "subsec/half.mp4",
+		Start:         tHalf,
+		DurationKnown: false,
+		State:         segment.Open,
+	}); err != nil {
+		t.Fatalf("InsertSegment half: %v", err)
+	}
+	if _, err := st.InsertSegment(Segment{
+		CameraID:      "subsec",
+		Path:          "subsec/zero.mp4",
+		Start:         t0,
+		DurationKnown: false,
+		State:         segment.Open,
+	}); err != nil {
+		t.Fatalf("InsertSegment zero: %v", err)
+	}
+
+	byCam, err := st.ListSegmentsByCamera("subsec")
+	if err != nil {
+		t.Fatalf("ListSegmentsByCamera: %v", err)
+	}
+	if len(byCam) != 2 || byCam[0].Path != "subsec/zero.mp4" || byCam[1].Path != "subsec/half.mp4" {
+		t.Fatalf("sub-second sort order = %+v, want [zero.mp4, half.mp4]", byCam)
+	}
+
+	// Range [12:00:00.000Z, 12:00:00.500Z) should include zero.mp4 and exclude half.mp4.
+	subGot, err := st.ListSegmentsForRange("subsec", t0, tHalf)
+	if err != nil {
+		t.Fatalf("ListSegmentsForRange sub-second: %v", err)
+	}
+	if len(subGot) != 1 || subGot[0].Path != "subsec/zero.mp4" {
+		t.Fatalf("sub-second range = %+v, want only subsec/zero.mp4", subGot)
+	}
+}
+
+func TestRetryBackoffDoublesUpToOneHour(t *testing.T) {
+	baseInterval := 60 * time.Second
+	want := []struct {
+		retryCount int
+		delay      time.Duration
+	}{
+		{0, time.Minute},
+		{1, time.Minute},
+		{2, 2 * time.Minute},
+		{3, 4 * time.Minute},
+		{4, 8 * time.Minute},
+		{5, 16 * time.Minute},
+		{6, 32 * time.Minute},
+		{7, time.Hour},
+		{8, time.Hour},
+		{100, time.Hour},
+	}
+	for _, tc := range want {
+		if got := NextRetryDelay(tc.retryCount, baseInterval); got != tc.delay {
+			t.Errorf("NextRetryDelay(%d, %v) = %v, want %v", tc.retryCount, baseInterval, got, tc.delay)
+		}
+	}
+	if got := NextRetryDelay(1, 0); got != time.Minute {
+		t.Errorf("NextRetryDelay(1, 0) = %v, want 1m default", got)
+	}
+	if got := NextRetryDelay(1, 2*time.Hour); got != MaxRetryDelay {
+		t.Errorf("NextRetryDelay(1, 2h) = %v, want %v", got, MaxRetryDelay)
+	}
+
+	st := openTestStore(t)
+	mustCreateTestCamera(t, st, "front")
+
+	now := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	if _, err := st.InsertSegment(Segment{
+		CameraID:      "front",
+		Path:          "front/retry.mp4",
+		Start:         now.Add(-time.Minute),
+		Duration:      60 * time.Second,
+		DurationKnown: true,
+		Bytes:         2048,
+		State:         segment.Open,
+	}); err != nil {
+		t.Fatalf("InsertSegment retry: %v", err)
+	}
+	// An unfinalised segment with no next_retry_at is immediately due.
+	if _, err := st.InsertSegment(Segment{
+		CameraID: "front",
+		Path:     "front/immediate.mp4",
+		Start:    now.Add(-2 * time.Minute),
+		State:    segment.Unfinalised,
+	}); err != nil {
+		t.Fatalf("InsertSegment immediate: %v", err)
+	}
+	// A closed segment must never appear in ListDueRetries.
+	if _, err := st.InsertSegment(Segment{
+		CameraID: "front",
+		Path:     "front/closed.mp4",
+		Start:    now.Add(-3 * time.Minute),
+		State:    segment.Closed,
+	}); err != nil {
+		t.Fatalf("InsertSegment closed: %v", err)
+	}
+
+	// First failure: retry_count=1, next_retry_at=now+1m, version=2, keeps duration.
+	if err := st.RecordFinaliseFailure("front/retry.mp4", 2048, false, now, baseInterval); err != nil {
+		t.Fatalf("RecordFinaliseFailure 1: %v", err)
+	}
+	seg, err := st.GetSegmentByPath("front/retry.mp4")
+	if err != nil {
+		t.Fatalf("GetSegmentByPath: %v", err)
+	}
+	if seg.State != segment.Unfinalised || seg.RetryCount != 1 || seg.Version != 2 {
+		t.Fatalf("after 1st failure: state=%v retry=%d version=%d, want unfinalised, 1, 2", seg.State, seg.RetryCount, seg.Version)
+	}
+	if !seg.HasNextRetry || !seg.NextRetryAt.Equal(now.Add(time.Minute)) {
+		t.Fatalf("NextRetryAt = (%v, has=%v), want (%v, true)", seg.NextRetryAt, seg.HasNextRetry, now.Add(time.Minute))
+	}
+	if !seg.DurationKnown || seg.Duration != 60*time.Second {
+		t.Errorf("DurationKnown after classified failure = (%v, %v), want (true, 60s)", seg.DurationKnown, seg.Duration)
+	}
+
+	// At now+30s only immediate.mp4 is due.
+	due, err := st.ListDueRetries(now.Add(30 * time.Second))
+	if err != nil {
+		t.Fatalf("ListDueRetries +30s: %v", err)
+	}
+	if len(due) != 1 || due[0].Path != "front/immediate.mp4" {
+		t.Fatalf("ListDueRetries +30s = %+v, want only front/immediate.mp4", due)
+	}
+
+	// At now+1m both immediate.mp4 and retry.mp4 are due.
+	due, err = st.ListDueRetries(now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("ListDueRetries +1m: %v", err)
+	}
+	if len(due) != 2 || due[0].Path != "front/immediate.mp4" || due[1].Path != "front/retry.mp4" {
+		t.Fatalf("ListDueRetries +1m = %+v, want [immediate.mp4, retry.mp4]", due)
+	}
+
+	// Second failure with notClassified=true: retry_count=2, next_retry_at=(now+1m)+2m, duration becomes unknown.
+	t2 := now.Add(time.Minute)
+	if err := st.RecordFinaliseFailure("front/retry.mp4", 2048, true, t2, baseInterval); err != nil {
+		t.Fatalf("RecordFinaliseFailure 2: %v", err)
+	}
+	seg, err = st.GetSegmentByPath("front/retry.mp4")
+	if err != nil {
+		t.Fatalf("GetSegmentByPath after 2nd failure: %v", err)
+	}
+	if seg.RetryCount != 2 || seg.Version != 3 || !seg.NotClassified || seg.DurationKnown {
+		t.Fatalf("after 2nd failure: retry=%d version=%d notClassified=%v durKnown=%v", seg.RetryCount, seg.Version, seg.NotClassified, seg.DurationKnown)
+	}
+	if !seg.NextRetryAt.Equal(t2.Add(2 * time.Minute)) {
+		t.Fatalf("NextRetryAt after 2nd failure = %v, want %v", seg.NextRetryAt, t2.Add(2*time.Minute))
+	}
+
+	// Closing resets retry_count and clears next_retry_at.
+	if err := st.UpdateSegment("front/retry.mp4", segment.Closed, 60*time.Second, true, 2000, false); err != nil {
+		t.Fatalf("UpdateSegment close after retry: %v", err)
+	}
+	seg, err = st.GetSegmentByPath("front/retry.mp4")
+	if err != nil {
+		t.Fatalf("GetSegmentByPath after close: %v", err)
+	}
+	if seg.RetryCount != 0 || seg.HasNextRetry || seg.NotClassified || seg.Version != 4 {
+		t.Fatalf("after close: retry=%d hasNext=%v notClassified=%v version=%d", seg.RetryCount, seg.HasNextRetry, seg.NotClassified, seg.Version)
+	}
+
+	// ListSegmentsByStates and ListAllSegments sanity check.
+	unfinSegs, err := st.ListSegmentsByStates(segment.Unfinalised)
+	if err != nil {
+		t.Fatalf("ListSegmentsByStates(Unfinalised): %v", err)
+	}
+	if len(unfinSegs) != 1 || unfinSegs[0].Path != "front/immediate.mp4" {
+		t.Fatalf("ListSegmentsByStates(Unfinalised) = %+v", unfinSegs)
+	}
+	emptySegs, err := st.ListSegmentsByStates()
+	if err != nil || len(emptySegs) != 0 {
+		t.Fatalf("ListSegmentsByStates() = (%+v, %v), want empty, nil", emptySegs, err)
+	}
+	allSegs, err := st.ListAllSegments()
+	if err != nil || len(allSegs) != 3 {
+		t.Fatalf("ListAllSegments() = (len %d, %v), want 3, nil", len(allSegs), err)
+	}
+}
