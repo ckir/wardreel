@@ -65,16 +65,17 @@ Covered from spec section 6.8 and the segment-format items of section 10:
 | One keyframe rule for the recorder and recovery (H.264 IDR; H.265 IDR, CRA, BLA), used by ingest | `TestIsKeyframeFollowsTheSpecRule`, `TestIsKeyframeSkipsEmptyUnits`, `TestNALUType`, `TestPictureKindFollowsTheSharedRule` | 1 |
 | While open: `ftyp` (major brand `mp42`, minor version 1, brands `mp41 mp42 isom hlsf`), slot of size `S`, 16-byte `free`, `moov` with `mvex`, fragments; slot written as zeros | `TestOpenFileReservesTheSlot` | 6 |
 | `S`: default, range 64 KiB to 16 MiB, rounding to 4 KiB and to a multiple of 16 with `F`; a slot out of range leaves no file | `TestDefaultSlot`, `TestSlotOutsideItsRangeIsRefused` | 6 |
-| Final index from the recorder's own record: chunks, `stco`/`co64`, `stss` always, `ctts` v0 shifted, `elst`, late track and gap, zero times, same index every time | `TestIndexPlacesALateTrackAndCarriesItsGap`, `TestIndexShiftsNegativeOffsets`, `TestIndexUsesCo64AboveFourGiB`, `TestIndexIsTheSameEveryTime`, `TestIndexRefusesVideoWithoutAKeyframe` | 6 |
+| Final index from the recorder's own record: chunks, `stco`/`co64`, `stss` always, `ctts` v0 shifted, `elst`, late track and gap, zero times in `mvhd`, `tkhd` and `mdhd`, same index every time; `stss` also when every picture is a keyframe; times converted without wrapping round | `TestIndexPlacesALateTrackAndCarriesItsGap`, `TestIndexShiftsNegativeOffsets`, `TestIndexUsesCo64AboveFourGiB`, `TestIndexIsTheSameEveryTime`, `TestIndexRefusesVideoWithoutAKeyframe`, `TestIndexKeepsTheKeyframeTableWhenEveryPictureIsOne`, `TestToMovieNeverWrapsRound` | 6 |
 | Three synced writes; `M == S` or `M <= S - 8`, the rest of the slot covered by a `free` header; finished `ftyp` (brands, minor version 1); repeatable | `TestFinaliseInPlace`, `TestFinaliseTwiceChangesNothing`, `TestIndexFitsTheSlotExactlyOrWithRoomForAFreeHeader`, `TestFinalWritesFillTheSlot`, `TestFinaliseLeavesTheFileWhenTheIndexDoesNotFit`, `TestFinaliseRefusesAFileOfAnotherSize` | 6 |
 | Rewrite when the index does not fit: `.tmp`, sync, rename, free space checked first, cancellable, temporary file removed on error; a try that fails for lack of space succeeds later; a rewrite stopped part-way leaves the original as it was (a crash during a rewrite leaves a `.tmp` beside it, which plan 2c deletes at start-up); a copy that comes up short is an error; free space read from the disc | `TestRewriteWhenTheIndexDoesNotFit`, `TestRewriteNeedsFreeSpace`, `TestCancelledRewriteLeavesTheFileAsItWas`, `TestCopyRefusesAShortSource`, `TestDiskFree` | 7 |
 | A rewritten file, also one in which every picture is a keyframe, is classified as closed | `TestRewrittenFileIsClosed` | 8 |
-| Rule 1, finished; lookalikes are not (bytes after the `ftyp`'s brands, boxes the finished index never holds, no `mvhd`, another brand, no video, a wrong `stss`, an offset that wraps, boxes too short for what is read from them) | `TestFinishedFileIsClosed`, `TestFinishedLookalikesAreDamaged`, `TestIndexLookalikesAreNotClosed`, `TestShrunkBoxesAreNeitherOpenNorClosed` | 8 |
+| Rule 1, finished; lookalikes are not (an `mdat` of size field 0, bytes after the `ftyp`'s brands, boxes the finished index never holds, no `mvhd`, an `mvhd` with a 64-bit size, another brand, no video, a wrong `stss`, an offset that wraps, sample sizes that add up past the range, a first chunk no `stsc` entry describes, boxes too short for what is read from them, boxes nested deeper than the recorder writes) | `TestFinishedFileIsClosed`, `TestFinishedLookalikesAreDamaged`, `TestIndexLookalikesAreNotClosed`, `TestShrunkBoxesAreNeitherOpenNorClosed`, `TestDeeplyNestedBoxesAreNotWalked` | 8 |
+| A size field that claims most of a large file is not read whole | `TestHugeSizeFieldsAreNotReadWhole` | 8 |
 | Rule 2, creation stub: every cut of the head; content, not length | `TestCreationStubs`, `TestEveryCutOfTheHeadIsAStub`, `TestHugeFirstMoovSizeIsNotAStub`, `TestUngrammaticalFirstMoovAloneIsNotDeleted`, `TestHeadFollowedByZerosAlone` | 8 |
 | Rule 3, open layout: rebuild equals the normal index; cut-short fragment removed, and only it; zero tail removed; zeros at the end of an `mdat` kept; zeros in place of a fragment are damage; partial headers; index built before any cut; no complete fragment means deleted; a cut that stands when finalising then fails is reported as such | `TestOpenFileIsRebuiltToTheNormalIndex`, `TestFragmentCutShortIsRemoved`, `TestEveryCutOfAFragmentRemovesOnlyThatFragment`, `TestCutHeaderThatBeginsNoAllowedBoxIsDamage`, `TestZeroTailIsRemoved`, `TestZerosAtTheEndOfAnMdatAreKept`, `TestZerosInPlaceOfAFragmentAreDamage`, `TestIndexIsBuiltBeforeTheCut`, `TestRepairActsOnEachClass` | 8 |
 | Rule 4, interrupted finalising: a crash before, during and after each write; the `mvhd` guard and the 16-byte box guard; a finished file with a damaged index area restored exactly | `TestEveryCrashPointDuringFinalisingIsRecovered`, `TestRuleFourGuards`, `TestDamagedFinalIndexIsRestored` | 8 |
 | Rule 5, damaged, never modified: damage in the middle; a plain fragmented file as plan 1 wrote; one changed size field anywhere, in a file short enough that a length limit would not have protected it | `TestDamageInTheMiddleIsKept`, `TestPlainFragmentedFileIsDamaged`, `TestOneChangedSizeFieldIsDamage`, `TestGrownMoofInASmallFileIsDamage`, `TestGrownMoofWithMuchAfterItIsDamage` | 8 |
-| The grammar of the boxes recovery reads, including cut headers: the exact sizes and versions of the boxes the recorder writes, the `stbl` children in the recorder's order | `TestGrammar`, `TestHeaderBegins`, `TestCutHeadHeaderMustBeginTheRecordersHeader`, `TestNearMissesOfTheRecordersBoxesAreDamage` | 8 |
+| The grammar of the boxes recovery reads, including cut headers: the exact sizes and versions of the boxes the recorder writes, the `stbl` children in the recorder's order; a box the file ends in must have room for a box the grammar allows; a `trun` holds at least one sample; decode times that would wrap round are damage | `TestGrammar`, `TestHeaderBegins`, `TestCutHeadHeaderMustBeginTheRecordersHeader`, `TestNearMissesOfTheRecordersBoxesAreDamage`, `TestGrownBoxEndingAtAChildIsDamage`, `TestTrunTooSmallForASampleIsDamage`, `TestDecodeTimePastTheRangeIsDamage` | 8 |
 | Keyframe flag that disagrees with its picture: the picture decides, counted | `TestKeyframeFlagThatDisagreesWithThePicture` | 8 |
 | A read error is not a classification (the file is left, "not yet classified") | `TestReadErrorIsNotAClassification` | 8 |
 | The rule that applied is reported (for the log of deletions and cuts) | `TestClassificationNamesItsRule`, `ExampleClassification` | 8 |
@@ -2992,6 +2993,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"testing"
 
 	amp4 "github.com/abema/go-mp4"
@@ -3157,10 +3159,21 @@ func TestIndexUsesCo64AboveFourGiB(t *testing.T) {
 // The same record always gives the same bytes, and the index carries no
 // creation or modification time.
 func TestIndexIsTheSameEveryTime(t *testing.T) {
-	r := &Record{FtypSize: 32, SlotSize: 1 << 16, Moov: firstMoov(t, false), Tracks: []Track{
+	// The first moov given times of its own in all three headers: the index
+	// carries none of them.
+	moov := firstMoov(t, false)
+	for _, typ := range []string{"mvhd", "tkhd", "mdhd"} {
+		at := bytes.Index(moov, []byte(typ)) - 4
+		binary.BigEndian.PutUint32(moov[at+12:], 0x5eed0001) // creation time
+		binary.BigEndian.PutUint32(moov[at+16:], 0x5eed0002) // modification time
+	}
+	r := &Record{FtypSize: 32, SlotSize: 1 << 16, Moov: moov, Tracks: []Track{
 		{ID: 1, Runs: []Run{{BaseTime: 0, Offset: 70000, Samples: pictures(10)}}},
 	}}
-	a, _ := BuildIndex(r, 0)
+	a, err := BuildIndex(r, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	b, _ := BuildIndex(r, 0)
 	if !bytes.Equal(a, b) {
 		t.Fatal("two builds differ")
@@ -3168,7 +3181,54 @@ func TestIndexIsTheSameEveryTime(t *testing.T) {
 	got, _ := amp4.ExtractBoxWithPayload(bytes.NewReader(a), nil, amp4.BoxPath{amp4.BoxTypeMoov(), amp4.BoxTypeMvhd()})
 	m := got[0].Payload.(*amp4.Mvhd)
 	if m.CreationTimeV0 != 0 || m.ModificationTimeV0 != 0 {
-		t.Fatal("the index carries a creation or modification time")
+		t.Error("the mvhd carries a creation or modification time")
+	}
+	tk := parsed[*amp4.Tkhd](t, a, amp4.BoxTypeTkhd())[0]
+	if tk.CreationTimeV0 != 0 || tk.ModificationTimeV0 != 0 {
+		t.Error("the tkhd carries a creation or modification time")
+	}
+	md := parsed[*amp4.Mdhd](t, a, amp4.BoxTypeMdia(), amp4.BoxTypeMdhd())[0]
+	if md.CreationTimeV0 != 0 || md.ModificationTimeV0 != 0 {
+		t.Error("the mdhd carries a creation or modification time")
+	}
+}
+
+// The keyframe table is written even when every picture is a keyframe,
+// where a reader would take its absence to mean the same (spec section 6.8).
+func TestIndexKeepsTheKeyframeTableWhenEveryPictureIsOne(t *testing.T) {
+	s := pictures(5)
+	for i := range s {
+		s[i].Sync = true
+	}
+	r := &Record{FtypSize: 32, SlotSize: 1 << 16, Moov: firstMoov(t, false), Tracks: []Track{
+		{ID: 1, Runs: []Run{{BaseTime: 0, Offset: 70000, Samples: s}}},
+	}}
+	idx, err := BuildIndex(r, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stss := parsed[*amp4.Stss](t, idx, stblPath(amp4.BoxTypeStss())...)
+	if len(stss) != 1 || !equalU32(stss[0].SampleNumber, []uint32{1, 2, 3, 4, 5}) {
+		t.Fatalf("stss %v, want one table of samples 1 to 5", stss)
+	}
+}
+
+// A conversion to the movie timescale is exact even where the product of a
+// duration and the movie timescale passes 64 bits, and a result that does
+// not fit 64 bits is an error, not a small number wrapped round.
+func TestToMovieNeverWrapsRound(t *testing.T) {
+	if d, err := toMovie(90000, 90000, 1000); err != nil || d != 1000 {
+		t.Fatalf("one second: %d, %v", d, err)
+	}
+	if d, err := toMovie(1, 90000, 1000); err != nil || d != 1 {
+		t.Fatalf("one tick rounds up to one millisecond: %d, %v", d, err)
+	}
+	// d * 1000 passes 2^64; the result, rounded up, is 204963823041218.
+	if d, err := toMovie(math.MaxUint64/1000+1, 90000, 1000); err != nil || d != 204963823041218 {
+		t.Fatalf("a product past 64 bits: %d, %v; want 204963823041218", d, err)
+	}
+	if d, err := toMovie(math.MaxUint64, 1, 2); err == nil {
+		t.Fatalf("a result past 64 bits converted to %d", d)
 	}
 }
 
@@ -3541,7 +3601,7 @@ func TestIndexFitsTheSlotExactlyOrWithRoomForAFreeHeader(t *testing.T) {
 go vet ./internal/segment/
 ```
 
-Expected: the build fails with errors from this list: `undefined: box`, `undefined: readBox`, `undefined: Record`, `undefined: Sample`, `undefined: Finalise`, `undefined: finalWrites`, `undefined: DefaultSlot`, `info.Record undefined (type Info has no field or method Record)`.
+Expected: the build fails with errors from this list: `undefined: box`, `undefined: readBox`, `undefined: Record`, `undefined: Sample`, `undefined: Finalise`, `undefined: finalWrites`, `undefined: toMovie`, `undefined: DefaultSlot`, `info.Record undefined (type Info has no field or method Record)`.
 
 - [ ] **Step 3: Write the code**
 
@@ -3737,6 +3797,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 )
 
 // ErrNoKeyframe is returned when a video track holds no keyframe. Such a
@@ -3877,9 +3938,17 @@ func header(b []byte, durAt int, dur uint64) ([]byte, error) {
 }
 
 // toMovie converts a duration in the media timescale to the movie
-// timescale, rounding up so that the last picture is never cut short.
-func toMovie(d uint64, mediaScale, movieScale uint32) uint64 {
-	return (d*uint64(movieScale) + uint64(mediaScale) - 1) / uint64(mediaScale)
+// timescale, rounding up so that the last picture is never cut short. A
+// result that does not fit 64 bits is an error.
+func toMovie(d uint64, mediaScale, movieScale uint32) (uint64, error) {
+	hi, lo := bits.Mul64(d, uint64(movieScale))
+	lo, carry := bits.Add64(lo, uint64(mediaScale)-1, 0)
+	hi += carry
+	if hi >= uint64(mediaScale) {
+		return 0, fmt.Errorf("segment: duration %d does not fit the movie timescale", d)
+	}
+	q, _ := bits.Div64(hi, lo, uint64(mediaScale))
+	return q, nil
 }
 
 // buildTrak builds one track's trak and returns it with its duration in the
@@ -3970,9 +4039,19 @@ func buildTrak(buf []byte, trak box, t *Track, movieScale uint32, shift int64) (
 	// picture shown when that is not media time 0.
 	var edits []byte
 	n := uint32(0)
-	trackDur := toMovie(mediaDur, mediaScale, movieScale)
+	mediaMovie, err := toMovie(mediaDur, mediaScale, movieScale)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if mediaMovie > math.MaxUint32 {
+		return nil, 0, false, fmt.Errorf("track duration does not fit 32 bits")
+	}
+	trackDur := mediaMovie
 	if firstBase > 0 {
-		empty := toMovie(firstBase, mediaScale, movieScale)
+		empty, err := toMovie(firstBase, mediaScale, movieScale)
+		if err != nil {
+			return nil, 0, false, err
+		}
 		if empty > math.MaxUint32 {
 			return nil, 0, false, fmt.Errorf("start offset does not fit 32 bits")
 		}
@@ -3981,7 +4060,7 @@ func buildTrak(buf []byte, trak box, t *Track, movieScale uint32, shift int64) (
 		trackDur += empty
 	}
 	if firstBase > 0 || earliest != 0 {
-		d := toMovie(mediaDur, mediaScale, movieScale)
+		d := mediaMovie
 		if d > math.MaxUint32 || earliest > math.MaxInt32 {
 			return nil, 0, false, fmt.Errorf("edit does not fit 32 bits")
 		}
@@ -5160,6 +5239,7 @@ import (
 	"encoding/binary"
 	"math"
 	"os"
+	"runtime/debug"
 	"slices"
 	"testing"
 	"time"
@@ -5399,12 +5479,15 @@ func finishedBytes(t *testing.T) ([]byte, *Record) {
 // A finished file is closed only if it is exactly the finished layout (rule
 // 1); anything else that looks finished is damaged and left alone.
 func TestFinishedLookalikesAreDamaged(t *testing.T) {
-	b, rec := finishedBytes(t)
-	stco := bytes.Index(b, []byte("stco"))
-	if stco < 0 {
-		t.Fatal("no stco")
-	}
+	b, _ := finishedBytes(t)
+	mdat := findBox(t, b, "mdat")[0]
 	cases := map[string][]byte{
+		// a size field of 0, "to the end", is not accepted
+		"an mdat with size field 0": func() []byte {
+			x := append([]byte(nil), b...)
+			binary.BigEndian.PutUint32(x[mdat.start:], 0)
+			return x
+		}(),
 		// the mdat must end exactly at the end of the file
 		"one byte appended": append(append([]byte(nil), b...), 0),
 		// only the brands of a finished ftyp
@@ -5414,7 +5497,6 @@ func TestFinishedLookalikesAreDamaged(t *testing.T) {
 			return x
 		}(),
 	}
-	_ = rec
 	for name, x := range cases {
 		if c := classifyBytes(t, x); c.Class != ClassDamaged {
 			t.Errorf("%s: %v, want damaged", name, c)
@@ -5642,14 +5724,49 @@ func TestIndexLookalikesAreNotClosed(t *testing.T) {
 	ragged = append(append(ragged, freeHeader(free.size-2)...), make([]byte, free.size-10)...)
 	ragged = append(ragged, fin[free.end():]...)
 	binary.BigEndian.PutUint32(ragged, uint32(moov.start+2))
+	// A first chunk outside the mdat that no stsc entry describes: the
+	// offsets gain one in front, and every entry starts one chunk later.
+	skipped := replaceBox(t, fin, mk("stco", be32(0, uint32(n+1), 0), fin[stco.start+16:stco.end()]), append(stbl, "stco")...)
+	stsc := findBox(t, skipped, append(stbl, "stsc")...)
+	for e, sc := 0, stsc[len(stsc)-1]; e < int(binary.BigEndian.Uint32(skipped[sc.start+12:])); e++ {
+		o := sc.start + 16 + 12*int64(e)
+		binary.BigEndian.PutUint32(skipped[o:], binary.BigEndian.Uint32(skipped[o:])+1)
+	}
+	// One chunk of 2^31+1 samples of 2^32-1 bytes each, in a small file:
+	// adding the sizes up would wrap round.
+	mdat := findBox(t, fin, "mdat")[0]
+	huge := replaceBox(t, fin, mk("stsz", be32(0, 0xFFFFFFFF, 0x80000001)), append(stbl, "stsz")...)
+	huge = replaceBox(t, huge, mk("stsc", be32(0, 1, 1, 0x80000001, 1)), append(stbl, "stsc")...)
+	huge = replaceBox(t, huge, mk("stco", be32(0, 1, uint32(mdat.payloadStart()))), append(stbl, "stco")...)
+	huge = replaceBox(t, huge, mk("stss", be32(0, 1, 1)), append(stbl, "stss")...)
+	// An mvhd with a 64-bit size of 108: its first byte after the header,
+	// read as a version, is 0.
+	wide := edit(func(x []byte) {
+		binary.BigEndian.PutUint32(x[mvhd.start:], 1)
+		binary.BigEndian.PutUint64(x[mvhd.start+8:], 108)
+	})
+	stsz := at(append(stbl, "stsz")...)
+	// The sample sizes as one fixed size, with the old table left after it.
+	fixedPlus := edit(func(x []byte) { binary.BigEndian.PutUint32(x[stsz.start+12:], 1) })
+	// One sample more in the last chunk than the size table holds.
+	sc := at(append(stbl, "stsc")...)
+	last := sc.start + 16 + 12*int64(binary.BigEndian.Uint32(fin[sc.start+12:])-1)
+	oneMore := edit(func(x []byte) {
+		binary.BigEndian.PutUint32(x[last+4:], binary.BigEndian.Uint32(x[last+4:])+1)
+	})
 	cases := map[string][]byte{
-		"an ftyp with bytes left over": ragged,
-		"an mvex in the moov":          edit(func(x []byte) { copy(x[dinf.start+4:], "mvex") }),
-		"a free box in the moov":       edit(func(x []byte) { copy(x[dinf.start+4:], "free") }),
-		"a skip box in the moov":       edit(func(x []byte) { copy(x[dinf.start+4:], "skip") }),
-		"no mvhd":                      edit(func(x []byte) { copy(x[mvhd.start+4:], "xvhd") }),
-		"another major brand":          edit(func(x []byte) { copy(x[8:12], "mp42") }),
-		"no video track":               edit(func(x []byte) { copy(x[hdlr.start+16:], "soun") }),
+		"a fixed sample size followed by a table": fixedPlus,
+		"more chunk samples than sizes":           oneMore,
+		"a first chunk no stsc entry describes":   skipped,
+		"sample sizes that add up past 2^63":      huge,
+		"an mvhd with a 64-bit size":              wide,
+		"an ftyp with bytes left over":            ragged,
+		"an mvex in the moov":                     edit(func(x []byte) { copy(x[dinf.start+4:], "mvex") }),
+		"a free box in the moov":                  edit(func(x []byte) { copy(x[dinf.start+4:], "free") }),
+		"a skip box in the moov":                  edit(func(x []byte) { copy(x[dinf.start+4:], "skip") }),
+		"no mvhd":                                 edit(func(x []byte) { copy(x[mvhd.start+4:], "xvhd") }),
+		"another major brand":                     edit(func(x []byte) { copy(x[8:12], "mp42") }),
+		"no video track":                          edit(func(x []byte) { copy(x[hdlr.start+16:], "soun") }),
 		"a keyframe table one too long": edit(func(x []byte) {
 			binary.BigEndian.PutUint32(x[stss.start+12:], binary.BigEndian.Uint32(x[stss.start+12:])+1)
 		}),
@@ -5660,6 +5777,77 @@ func TestIndexLookalikesAreNotClosed(t *testing.T) {
 		if c := classifyBytes(t, x); c.Class == ClassClosed {
 			t.Errorf("%s: %v, want not closed", name, c)
 		}
+	}
+}
+
+// be32 joins 32-bit big-endian words.
+func be32(v ...uint32) []byte {
+	var b []byte
+	for _, x := range v {
+		b = binary.BigEndian.AppendUint32(b, x)
+	}
+	return b
+}
+
+// largest records the largest single read from a file of zeros that begins
+// with prefix.
+type largest struct {
+	prefix []byte
+	most   int
+}
+
+func (l *largest) ReadAt(p []byte, at int64) (int, error) {
+	l.most = max(l.most, len(p))
+	clear(p)
+	if at < int64(len(l.prefix)) {
+		copy(p, l.prefix[at:])
+	}
+	return len(p), nil
+}
+
+// A size field that claims most of a large file is not read whole: rule 1
+// reads an ftyp only as large as the finished one, and rule 2 reads a first
+// moov only when its header could be the recorder's. No read is larger than
+// the largest slot, which rule 4 may read.
+func TestHugeSizeFieldsAreNotReadWhole(t *testing.T) {
+	_, open, rec, _ := written(t)
+	hugeMoov := append([]byte(nil), open[:rec.MoovAt()+8]...)
+	binary.BigEndian.PutUint32(hugeMoov[rec.MoovAt():], 0x7fffffff)
+	for name, prefix := range map[string][]byte{
+		"an ftyp of 128 MiB":            append(be32(128<<20), "ftypisom"...),
+		"a 64-bit ftyp of 128 MiB":      append(append(be32(1), "ftyp"...), binary.BigEndian.AppendUint64(nil, 128<<20)...),
+		"a first moov of size 2^31 - 1": hugeMoov,
+	} {
+		l := &largest{prefix: prefix}
+		c, err := classify(reader{r: l, size: 128 << 20})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if l.most > MaxSlot+12 || c.Class != ClassDamaged {
+			t.Errorf("%s: %v, largest read %d bytes; want damaged and no read over %d", name, c, l.most, MaxSlot+12)
+		}
+	}
+}
+
+// A finished moov nested deeper than the recorder writes is not walked to
+// the bottom: walking it would overflow the stack and end the process.
+func TestDeeplyNestedBoxesAreNotWalked(t *testing.T) {
+	fin, _ := finishedBytes(t)
+	ft := findBox(t, fin, "ftyp")[0]
+	md := findBox(t, fin, "mdat")[0]
+	const depth = 200000
+	moov := make([]byte, 8+8*depth)
+	binary.BigEndian.PutUint32(moov, uint32(len(moov)))
+	copy(moov[4:], "moov")
+	for i := range depth {
+		binary.BigEndian.PutUint32(moov[8+8*i:], uint32(8*(depth-i)))
+		copy(moov[12+8*i:], "dinf")
+	}
+	x := append(append(append([]byte(nil), fin[:ft.end()]...), moov...), fin[md.start:md.end()]...)
+	// A small stack, so that a walk without a bound fails here quickly.
+	defer debug.SetMaxStack(debug.SetMaxStack(16 << 20))
+	if c := classifyBytes(t, x); c.Class == ClassClosed {
+		t.Fatalf("%v, want not closed", c)
 	}
 }
 ```
@@ -5948,6 +6136,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -6613,6 +6802,77 @@ func TestRepairActsOnEachClass(t *testing.T) {
 		t.Error("damaged file was modified")
 	}
 }
+
+// A box whose stated size runs past the end of the file, where the file
+// ends exactly after one of its children, is cut short only if a box the
+// grammar allows there could still follow; otherwise its size is wrong, and
+// the file is damaged, never deleted or cut (spec section 6.8).
+func TestGrownBoxEndingAtAChildIsDamage(t *testing.T) {
+	_, b, rec, _ := written(t)
+	starts := fragmentStarts(t, b)
+	mv := rec.MoovAt()
+	moov := append([]byte(nil), b[:mv+int64(len(rec.Moov))]...)
+	binary.BigEndian.PutUint32(moov[mv:], uint32(len(rec.Moov))+20) // nothing may follow the mvex
+	first := append([]byte(nil), b[:starts[0]+24]...)
+	binary.BigEndian.PutUint32(first[starts[0]:], 25) // one byte left: no traf fits
+	third := append([]byte(nil), b[:starts[2]+24]...)
+	binary.BigEndian.PutUint32(third[starts[2]:], 28) // four bytes left: no traf fits
+	for name, x := range map[string][]byte{
+		"a first moov grown past its mvex":     moov,
+		"the first moof with room for no traf": first,
+		"the third moof with room for no traf": third,
+	} {
+		if c := classifyBytes(t, x); c.Class != ClassDamaged {
+			t.Errorf("%s: %v, want damaged", name, c)
+		}
+	}
+}
+
+// A trun whose size cannot hold one sample, in a fragment the file ends
+// inside, is damage, not a fragment cut short.
+func TestTrunTooSmallForASampleIsDamage(t *testing.T) {
+	_, b, _, _ := written(t)
+	starts := fragmentStarts(t, b)
+	for _, i := range []int{0, 2} {
+		at := starts[i] + int64(bytes.Index(b[starts[i]:], []byte("trun"))) - 4
+		x := append([]byte(nil), b[:at+12]...)
+		binary.BigEndian.PutUint32(x[at:], 12)
+		if c := classifyBytes(t, x); c.Class != ClassDamaged {
+			t.Errorf("fragment %d: %v, want damaged", i+1, c)
+		}
+	}
+	// Cut after the flags, before the sample count: a size of 20 bytes
+	// holds no sample, and a size one word more than a whole number of
+	// samples holds none either.
+	at := starts[2] + int64(bytes.Index(b[starts[2]:], []byte("trun"))) - 4
+	size := int64(binary.BigEndian.Uint32(b[at:]))
+	count := int64(binary.BigEndian.Uint32(b[at+12:]))
+	per := (size - 20) / count // bytes a sample
+	for _, bad := range []int64{20, 20 + per + 4} {
+		x := append([]byte(nil), b[:at+12]...)
+		binary.BigEndian.PutUint32(x[at:], uint32(bad))
+		if c := classifyBytes(t, x); c.Class != ClassDamaged {
+			t.Errorf("a trun of %d bytes, cut after its flags: %v, want damaged", bad, c)
+		}
+	}
+}
+
+// Decode times so large that converting them to the movie timescale would
+// wrap round make the index impossible: the file is damaged.
+func TestDecodeTimePastTheRangeIsDamage(t *testing.T) {
+	_, b, _, _ := written(t)
+	x := append([]byte(nil), b...)
+	for _, s := range fragmentStarts(t, b) {
+		at := s + int64(bytes.Index(x[s:], []byte("tfdt"))) - 4
+		if x[at+8] != 1 {
+			t.Fatalf("a tfdt of version %d", x[at+8])
+		}
+		binary.BigEndian.PutUint64(x[at+12:], binary.BigEndian.Uint64(x[at+12:])+math.MaxUint64/1000+1)
+	}
+	if c := classifyBytes(t, x); c.Class != ClassDamaged {
+		t.Fatalf("%v, want damaged", c)
+	}
+}
 ```
 
 `internal/segment/realclip_test.go`:
@@ -7255,6 +7515,11 @@ func emptyTable(n int64) func([]byte, int64) error {
 // duration and size, and perhaps flags and display offsets; its size fits
 // its sample count.
 func trunLeaf(p []byte, size int64) error {
+	// The header, flags, count and data offset, and at least one sample of
+	// two words: 28 bytes or more, in whole words.
+	if size < 28 || (size-20)%4 != 0 {
+		return fmt.Errorf("a trun of %d bytes", size)
+	}
 	if err := prefixIs(p, 0, []byte{1}, "a trun that is not of version 1"); err != nil {
 		return err
 	}
@@ -7274,20 +7539,17 @@ func trunLeaf(p []byte, size int64) error {
 	if tf&always != always || tf&^(always|sometimes) != 0 {
 		return fmt.Errorf("a trun with flags %#x the recorder does not write", tf)
 	}
-	if len(p) < 8 {
-		return nil
-	}
 	per := int64(2)
 	for _, bit := range []uint32{0x400, 0x800} {
 		if tf&bit != 0 {
 			per++
 		}
 	}
-	count := int64(binary.BigEndian.Uint32(p[4:]))
-	if count == 0 || size != 8+4+4+4+count*per*4 {
-		return fmt.Errorf("a trun of %d bytes for %d samples", size, count)
+	// The size gives the sample count; the count's bytes present must be it.
+	if (size-20)%(per*4) != 0 {
+		return fmt.Errorf("a trun of %d bytes with %d words a sample", size, per)
 	}
-	return nil
+	return fieldIs(p, 4, uint32((size-20)/(per*4)), fmt.Sprintf("a trun of %d bytes with another sample count", size))
 }
 
 // fieldIs checks the bytes present of the 32-bit field at p[at:].
@@ -7403,6 +7665,11 @@ func checkBox(typ string, buf []byte, room int64) (int64, error) {
 		}
 		kinds = append(kinds, t)
 		at += n
+	}
+	// The file ends exactly after a child, inside this box: the box's size
+	// says more follows, so a box the grammar allows must still fit.
+	if !full && at == int64(len(p)) && !headerBegins(nil, allowed(), size-at) {
+		return 0, fmt.Errorf("a %s box whose size leaves room for no box the grammar allows", typ)
 	}
 	if full && (k != len(sh.kids)-1 || count == 0) {
 		return 0, fmt.Errorf("a %s box that lacks a %s", typ, sh.kids[min(k+1, len(sh.kids)-1)].types[0])
@@ -7588,7 +7855,10 @@ func finished(rd reader) (Classification, bool, error) {
 	if isRead(err) {
 		return Classification{}, false, err
 	}
-	if err != nil || ft.typ != "ftyp" || ft.size < 16 || (ft.size-16)%4 != 0 || ft.end() > rd.size {
+	// The finished ftyp holds at most every finished brand once: nothing
+	// larger is read.
+	if err != nil || ft.typ != "ftyp" || ft.size < 16 || (ft.size-16)%4 != 0 ||
+		ft.size > 16+4*int64(len(finishedBrands)) || ft.end() > rd.size {
 		return Classification{}, false, nil
 	}
 	b, err := rd.bytes(0, ft.size)
@@ -7651,13 +7921,25 @@ func readOnly(err error) error {
 // rules below.
 const maxFinishedMoov = 64 << 20
 
-// finishedIndex checks a finished file's moov: no mvex and no unused box
-// anywhere inside it, at least one video track with a picture, a non-empty
-// keyframe table in every video track, and every chunk inside the mdat's
-// payload [lo, hi). It returns what is wrong, or "".
+// maxFinishedDepth bounds how deep rule 1 walks into a finished moov. The
+// recorder's deepest box is a sample table: moov, trak, mdia, minf, stbl,
+// then the table, six levels.
+const maxFinishedDepth = 6
+
+// finishedIndex checks a finished file's moov: every box in it with an
+// 8-byte header, no deeper than the recorder nests them, no mvex and no
+// unused box anywhere inside it, at least one video track with a picture, a
+// non-empty keyframe table in every video track, and every chunk inside the
+// mdat's payload [lo, hi). It returns what is wrong, or "".
 func finishedIndex(moov []byte, base, lo, hi int64) string {
-	var walk func(b box) string
-	walk = func(b box) string {
+	var walk func(b box, depth int) string
+	walk = func(b box, depth int) string {
+		if depth > maxFinishedDepth {
+			return "nests boxes deeper than the recorder writes them"
+		}
+		if b.hdr != 8 {
+			return "holds a " + b.typ + " box with a 64-bit size"
+		}
 		switch b.typ {
 		case "mvex", "free", "skip":
 			return "holds a " + b.typ + " box"
@@ -7667,7 +7949,7 @@ func finishedIndex(moov []byte, base, lo, hi int64) string {
 				return "cannot be read: " + err.Error()
 			}
 			for _, k := range kids {
-				if why := walk(k); why != "" {
+				if why := walk(k, depth+1); why != "" {
 					return why
 				}
 			}
@@ -7678,7 +7960,7 @@ func finishedIndex(moov []byte, base, lo, hi int64) string {
 	if err != nil {
 		return "cannot be read"
 	}
-	if why := walk(top); why != "" {
+	if why := walk(top, 1); why != "" {
 		return why
 	}
 	kids, _ := children(moov, 0, top)
@@ -7746,7 +8028,7 @@ func checkTrak(moov []byte, trak box, lo, hi int64) (int, bool, string) {
 	}
 	count := int(binary.BigEndian.Uint32(stsz[16:]))
 	fixed := binary.BigEndian.Uint32(stsz[12:])
-	if fixed == 0 && len(stsz) != 20+4*count {
+	if fixed == 0 && len(stsz) != 20+4*count || fixed != 0 && len(stsz) != 20 {
 		return 0, false, "has an stsz of the wrong length"
 	}
 	size := func(i int) int64 {
@@ -7793,22 +8075,35 @@ func checkTrak(moov []byte, trak box, lo, hi int64) (int, bool, string) {
 		if e+1 < n {
 			last = int(binary.BigEndian.Uint32(stsc[16+12*(e+1):])) - 1
 		}
-		if first < 0 || first >= last || last > len(offs) || per <= 0 {
+		// The first entry starts at chunk 1: every chunk is described.
+		if first < 0 || e == 0 && first != 0 || first >= last || last > len(offs) || per <= 0 {
 			return 0, false, "has an stsc that does not fit its chunks"
 		}
 		for c := first; c < last; c++ {
-			at, end := offs[c], offs[c]
-			for k := 0; k < per; k++ {
-				if sample >= count {
-					return 0, false, "has more chunk samples than sizes"
-				}
-				end += size(sample)
-				sample++
+			at := offs[c]
+			if at < lo || at > hi {
+				return 0, false, fmt.Sprintf("puts a chunk at %d, outside the mdat (%d to %d)", at, lo, hi)
 			}
-			// at is checked on its own too: a co64 offset near the top of
-			// the 64-bit range would make end wrap round.
-			if at < lo || at > hi || end > hi {
-				return 0, false, fmt.Sprintf("puts a chunk at %d to %d, outside the mdat (%d to %d)", at, end, lo, hi)
+			if per > count-sample {
+				return 0, false, "has more chunk samples than sizes"
+			}
+			// Each size is held against the room left, so that nothing
+			// added can wrap round, and a fixed size takes one step.
+			room := hi - at
+			if fixed != 0 {
+				if int64(per) > room/int64(fixed) {
+					return 0, false, fmt.Sprintf("puts a chunk at %d that ends past the mdat (%d to %d)", at, lo, hi)
+				}
+				sample += per
+				continue
+			}
+			for k := 0; k < per; k++ {
+				s := size(sample)
+				if s > room {
+					return 0, false, fmt.Sprintf("puts a chunk at %d that ends past the mdat (%d to %d)", at, lo, hi)
+				}
+				room -= s
+				sample++
 			}
 		}
 	}
@@ -7902,6 +8197,11 @@ func stub(rd reader) (bool, error) {
 		return headerBegins(mh, []string{"moov"}, maxFirstMoov), nil
 	}
 	size := int64(binary.BigEndian.Uint32(mh))
+	// Only a header the recorder could have written is read on from, so
+	// that what is read is less than maxFirstMoov.
+	if string(mh[4:8]) != "moov" || size < 8 || size > maxFirstMoov {
+		return false, nil
+	}
 	if at+size <= rd.size {
 		return false, nil // the first moov is complete: not a stub
 	}
@@ -9714,11 +10014,11 @@ git commit -m "Record browser seeking in segments the recorder finalised"
 set -o pipefail
 test -z "$(gofmt -l .)" && go vet ./... && go test ./... -count=1 -v 2>&1 | tee /tmp/p2a-test.log | grep -E '^(ok|FAIL|---)' | grep -v -- '--- PASS'
 echo "go test exit=${PIPESTATUS[0]}"
-grep -c -- '--- SKIP' /tmp/p2a-test.log
+grep -c -- '--- SKIP' /tmp/p2a-test.log || true   # grep exits 1 when it counts 0
 go test -list '.*' ./... | grep -cE '^(Test|Example)'
 ```
 
-Expected: an `ok` line for each of the 11 packages and no `FAIL`; `go test exit=0`; `0` skipped; `182` tests listed (101 before this plan).
+Expected: an `ok` line for each of the 11 packages and no `FAIL`; `go test exit=0`; `0` skipped; `189` tests listed (101 before this plan).
 
 - [ ] **Step 2: The race detector**
 
@@ -9749,6 +10049,7 @@ Report to the owner: the outputs of Steps 1 to 3; the table of Task 10; that pus
 - **agy panel, round 1, 2026-12-02:** 17 findings (`F1` to `F17`). Each was checked by measurement before it was folded: the panics in `F9` were reproduced (shortened `mvhd`, `mdhd`, `stco`), five of eight lookalike files in `F16` were classified as closed before the fix, and every new test was shown to fail on a copy of the code with its fix taken out (mutation). Folded as listed under "Stand-downs" where not.
   - `F1` (material): the code finalised a file closed by a write error whose partial fragment had been taken out, where spec 6.8 said such a file is `damaged`. The owner chose to change the spec (commit `320151e`): that file is whole and is finalised; only a file whose partial fragment could not be taken out is `damaged`. Pinned by `TestRunRecoversFromAWriteThatFailsMidRun`.
   - `F2` to `F17`: folded into Tasks 1, 5 to 11 and the prerequisites, except the items under "Stand-downs".
+- **agy panel, round 2, 2026-12-02** (seats: Fold Auditor, Boundary Smuggler, Literal Executor, Spec Tracer): 12 findings, all confirmed by measurement and folded. Two round-1 stand-downs were wrong and are withdrawn: a first `stsc` entry that starts after chunk 1 left a chunk outside the `mdat` unchecked, and a large `ftyp` was read whole, up to the file's size. The others: sample sizes added up past 2^63 in a small file; boxes nested 200,000 deep in a finished `moov` overflowed the stack and ended the process; rule 2 read most of a large file whose first `moov` size field was huge; a box grown so that the file ends exactly after a child, where nothing more fits, was deleted or cut; a `trun` too small for one sample, in a fragment cut short, was deleted or cut; a decode time near 2^64 wrapped round when converted to the movie timescale; an `mvhd` with a 64-bit size passed as version 0; Task 11's `grep -c` exits 1 on 0 skips; the zero creation and modification times and the keyframe table when every picture is one were untested; a finished `mdat` of size field 0 was untested. Every check kept was shown to be needed: the suite fails on a copy of the code without it. Three checks written for these findings were dropped because the suite passed without them and no input could need them: an 8-byte `ftyp` header (the size cap already refuses any 64-bit `ftyp`), the size field in `isHeader` (rule 1's 8-byte headers and the open-file grammar both refuse a 64-bit `mvhd`), and a check that the last sample ends inside the 64-bit range (a decode time that high is refused first, as a gap or a start offset over 32 bits). A three-minute fuzz of `classify`, seeded with an open and a finished file, found nothing.
 - **Licence, 2026-12-02:** the owner moved wardreel's own code to the PolyForm Noncommercial License 1.0.0 (commit `269cca7`), which is now this plan's base.
 
 ### Stand-downs
@@ -9756,9 +10057,7 @@ Report to the owner: the outputs of Steps 1 to 3; the table of Task 10; that pus
 Findings, or parts of them, that were checked and not folded, with the reason:
 
 - **The writer making the head before it creates the file** (`F4`, part): rejected. When the head cannot be made, the writer removes the file it created, and when it cannot remove it, reports it as damaged; plan 1's `TestUnusableParametersLeaveNoFile` pins that report. Only an empty dated folder is left, which is harmless.
-- **The first `stsc` entry must start at chunk 1** (`F10`, part): dropped. A table that starts later describes chunks with no samples, which are never read; no test could make the clause matter on its own (a mutant without it survived every test).
 - **A ceiling of three quarters of the file on what `seekcheck` sends** (`F16`, part): rejected by measurement. In the prototype's runs Firefox fetched 104 % and 100 % of the control file and passed correctly; a ceiling would fail a good file.
-- **The allocation for an `ftyp` of any size** (`F9`, part): not a defect. `classify.go` reads an `ftyp` only when its size lies within the file, so the read is bounded by the file's own size.
 
 ---
 
