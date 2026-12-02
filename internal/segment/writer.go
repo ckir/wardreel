@@ -1,4 +1,5 @@
-// Package segment writes keyframe groups to fragmented MP4 files.
+// Package segment writes keyframe groups to segment files and turns each
+// finished segment into an ordinary MP4 (spec section 6.8).
 package segment
 
 import (
@@ -11,7 +12,9 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4"
+	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4/seekablebuffer"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/mp4/codecs"
 
 	"github.com/ckir/wardreel/internal/media"
@@ -31,6 +34,60 @@ const MaxStep = time.Minute
 // maxStep is MaxStep in clock ticks.
 const maxStep = int64(MaxStep/time.Second) * media.ClockRate
 
+// The slot reserved for the final index (spec section 6.8): by default 2 KiB
+// for each second of the configured segment length, at least MinSlot,
+// rounded up to 4 KiB. A configured size must lie within MinSlot and MaxSlot.
+// These sizes have not been measured against real cameras; an index that
+// does not fit is handled by rewriting the file.
+const (
+	MinSlot       = 64 << 10
+	MaxSlot       = 16 << 20
+	slotPerSecond = 2 << 10
+)
+
+// DefaultSlot is the slot size for a configured segment length, before the
+// padding that aligns the box after it.
+func DefaultSlot(segment time.Duration) int64 {
+	s := int64(slotPerSecond) * int64((segment+time.Second-1)/time.Second)
+	s = (s + 4095) / 4096 * 4096
+	return min(max(s, MinSlot), MaxSlot)
+}
+
+// slotSize pads a slot so that it ends on a multiple of 16 bytes from the
+// start of the file, where the 16-byte box after it begins.
+func slotSize(ftyp, base int64) int64 { return base + (16-(ftyp+base)%16)%16 }
+
+// State is where a segment is in its life (spec section 6.3).
+type State int
+
+// The states of a segment.
+const (
+	// Open: being written, or written and waiting to be finalised. The file
+	// is in the open layout.
+	Open State = iota
+	// Closed: finalised; the file is an ordinary MP4.
+	Closed
+	// Unfinalised: finalising could not complete (no space, an I/O error).
+	// The file is intact in the open layout and is tried again later.
+	Unfinalised
+	// Damaged: a write failed, or the file's contents are not understood.
+	Damaged
+)
+
+func (s State) String() string {
+	switch s {
+	case Open:
+		return "open"
+	case Closed:
+		return "closed"
+	case Unfinalised:
+		return "unfinalised"
+	case Damaged:
+		return "damaged"
+	}
+	return "unknown"
+}
+
 // Info describes a segment file.
 type Info struct {
 	Path     string
@@ -40,6 +97,14 @@ type Info struct {
 	Fallback bool
 	Damaged  bool  // a write or close failed; the file may end in a broken fragment
 	Err      error // what failed, when Damaged is set
+
+	// Record describes everything written to the file. It is set for a
+	// file that is not damaged and is what finalising works from.
+	Record *Record
+
+	// State is Open or Damaged when the writer closes the file; finalising
+	// moves it on.
+	State State
 }
 
 // remove deletes a file. Tests replace it to make a deletion fail.
@@ -69,6 +134,10 @@ type Writer struct {
 	OnClose  func(Info) // called after each file is closed; may be nil
 	Fallback bool       // mark files opened from now on as fallback footage
 
+	// Slot is the size reserved for the final index before padding, from
+	// MinSlot to MaxSlot. Zero means DefaultSlot(MaxLen).
+	Slot int64
+
 	f            file
 	info         Info
 	params       media.Params
@@ -78,6 +147,7 @@ type Writer struct {
 	seq          uint32
 	damaged      bool
 	failure      error // what set damaged
+	rec          *Record
 }
 
 // WriteGOP appends one keyframe group as one fragment. nextDTS is the decode
@@ -148,17 +218,17 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 
 	samples := make([]*fmp4.Sample, len(units))
 	for i, u := range units {
-		var s *fmp4.Sample
-		var err error
-		if p.Codec == media.H265 {
-			s, err = fmp4.NewSampleH265(int32(u.PTS-u.DTS), u.NALUs)
-		} else {
-			s, err = fmp4.NewSampleH264(int32(u.PTS-u.DTS), u.NALUs)
-		}
+		payload, err := h264.AVCC(u.NALUs).Marshal() // length-prefixed NAL units, for both codecs
 		if err != nil {
 			return fmt.Errorf("segment: %w", err)
 		}
-		samples[i] = s
+		// Whether a picture is a keyframe is decided from the picture, by the
+		// rule recovery applies when it rebuilds the index.
+		samples[i] = &fmp4.Sample{
+			PTSOffset:       int32(u.PTS - u.DTS),
+			IsNonSyncSample: !media.IsKeyframe(p.Codec, u.NALUs),
+			Payload:         payload,
+		}
 	}
 	// A picture lasts until the next one decodes.
 	for i := range samples {
@@ -184,7 +254,18 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 		BaseTime: uint64(units[0].DTS - w.startDTS),
 		Samples:  samples,
 	}}}
-	if err = part.Marshal(w.f); err != nil {
+	// The fragment is built in memory and written in one call, so that the
+	// recorder knows where its samples lie without reading the file back.
+	var buf seekablebuffer.Buffer
+	if err = part.Marshal(&buf); err != nil {
+		return fmt.Errorf("segment: %w", err)
+	}
+	frag := buf.Bytes()
+	moof, err := readBox(frag, 0, 0, int64(len(frag)))
+	if err != nil || moof.typ != "moof" {
+		return fmt.Errorf("segment: the fragment does not start with a moof")
+	}
+	if _, err = w.f.Write(frag); err != nil {
 		// Remove the partial fragment so the file still ends on a whole one.
 		if terr := w.f.Truncate(offset); terr != nil {
 			w.damaged, w.failure = true, errors.Join(err, terr)
@@ -195,6 +276,14 @@ func (w *Writer) WriteGOP(p media.Params, units []media.Unit, nextDTS int64, has
 	}
 	w.seq++
 	w.endDTS = units[last].DTS + int64(samples[last].Duration)
+	run := Run{BaseTime: part.Tracks[0].BaseTime, Offset: offset + moof.size + 8}
+	for _, s := range samples {
+		run.Samples = append(run.Samples, Sample{
+			Size: uint32(len(s.Payload)), Duration: s.Duration, PTSOffset: s.PTSOffset, Sync: !s.IsNonSyncSample,
+		})
+	}
+	w.rec.Tracks[0].Runs = append(w.rec.Tracks[0].Runs, run)
+	w.rec.End = offset + int64(len(frag))
 	return nil
 }
 
@@ -225,11 +314,15 @@ func (w *Writer) open(p media.Params, first media.Unit) error {
 		codec = &codecs.H264{SPS: p.SPS, PPS: p.PPS}
 	}
 	init := fmp4.Init{Tracks: []*fmp4.InitTrack{{ID: 1, TimeScale: media.ClockRate, Codec: codec}}}
-	if err = init.Marshal(f); err != nil {
+	rec, head, err := w.head(&init)
+	if err == nil {
+		_, err = f.Write(head)
+	}
+	if err != nil {
 		f.Close()
 		if rerr := remove(path); rerr != nil && w.OnClose != nil {
 			// The file could not be taken away again: it exists, so it is reported.
-			w.OnClose(Info{Path: path, Start: start, Fallback: w.Fallback, Damaged: true, Err: errors.Join(err, rerr)})
+			w.OnClose(Info{Path: path, Start: start, Fallback: w.Fallback, Damaged: true, Err: errors.Join(err, rerr), State: Damaged})
 		}
 		return fmt.Errorf("segment: %w", err)
 	}
@@ -237,7 +330,50 @@ func (w *Writer) open(p media.Params, first media.Unit) error {
 	w.startArrival = first.Arrival
 	w.startDTS, w.endDTS = first.DTS, first.DTS
 	w.info = Info{Path: path, Start: start, Fallback: w.Fallback}
+	w.rec = rec
 	return nil
+}
+
+// head lays out the start of a new file (spec section 6.8, "While open"):
+// ftyp, the slot (a free box of zero bytes), a free box of 16 bytes, and the
+// first moov. It returns the bytes and the record they begin.
+func (w *Writer) head(init *fmp4.Init) (*Record, []byte, error) {
+	var buf seekablebuffer.Buffer
+	if err := init.Marshal(&buf); err != nil {
+		return nil, nil, err
+	}
+	b := buf.Bytes()
+	ftyp, err := readBox(b, 0, 0, int64(len(b)))
+	if err != nil || ftyp.typ != "ftyp" {
+		return nil, nil, fmt.Errorf("segment: the header does not start with ftyp")
+	}
+	moov := b[ftyp.size:]
+	if mb, err := readBox(moov, 0, 0, int64(len(moov))); err != nil || mb.typ != "moov" || mb.size != int64(len(moov)) {
+		return nil, nil, fmt.Errorf("segment: the header is not ftyp followed by moov")
+	}
+	base := w.Slot
+	if base == 0 {
+		base = DefaultSlot(w.MaxLen)
+	}
+	if base < MinSlot || base > MaxSlot {
+		return nil, nil, fmt.Errorf("segment: slot of %d bytes is outside %d to %d", base, MinSlot, MaxSlot)
+	}
+	slot := slotSize(ftyp.size, base)
+	out := make([]byte, 0, ftyp.size+slot+16+int64(len(moov)))
+	out = append(out, b[:ftyp.size]...)
+	out = append(out, freeHeader(slot)...)
+	out = append(out, make([]byte, slot-8)...)
+	out = append(out, freeHeader(16)...)
+	out = append(out, make([]byte, 8)...)
+	out = append(out, moov...)
+	rec := &Record{
+		FtypSize: ftyp.size,
+		SlotSize: slot,
+		Moov:     append([]byte(nil), moov...),
+		Tracks:   []Track{{ID: 1}},
+		End:      int64(len(out)),
+	}
+	return rec, out, nil
 }
 
 // Close finishes the current file, if any. A file that holds no video is
@@ -254,7 +390,7 @@ func (w *Writer) Close() error {
 	cerr := f.Close()
 	if empty {
 		if rerr := remove(w.info.Path); rerr != nil {
-			w.info.Bytes, w.info.Damaged, w.info.Err = size, true, rerr
+			w.info.Bytes, w.info.Damaged, w.info.Err, w.info.State = size, true, rerr, Damaged
 			if w.OnClose != nil {
 				w.OnClose(w.info)
 			}
@@ -266,6 +402,12 @@ func (w *Writer) Close() error {
 	w.info.Duration = ticks(w.endDTS - w.startDTS)
 	w.info.Damaged = w.damaged || serr != nil || cerr != nil
 	w.info.Err = errors.Join(w.failure, serr, cerr)
+	if w.info.Damaged {
+		w.info.State = Damaged
+	} else {
+		w.info.Record, w.info.State = w.rec, Open
+	}
+	w.rec = nil
 	if w.OnClose != nil {
 		w.OnClose(w.info)
 	}
