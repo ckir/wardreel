@@ -2,14 +2,71 @@ package framesource
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func helperEnv(mode, dataDir string) []string {
+	base := os.Environ()
+	env := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "WARDREEL_PROC_HELPER=") || strings.HasPrefix(kv, "WARDREEL_PROC_DATA_DIR=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "WARDREEL_PROC_HELPER="+mode)
+	if dataDir != "" {
+		env = append(env, "WARDREEL_PROC_DATA_DIR="+dataDir)
+	}
+	return env
+}
+
+func runParentHelper() {
+	// Keep the spawning OS thread alive until the process dies so Linux
+	// PR_SET_PDEATHSIG triggers only on actual parent process death.
+	runtime.LockOSThread()
+
+	guard, err := NewChildGuard(os.Getenv("WARDREEL_PROC_DATA_DIR"))
+	if err != nil {
+		os.Exit(3)
+	}
+	defer func() { _ = guard.Close() }()
+
+	child := exec.Command(os.Args[0], "-test.run=^TestProcHelperProcess$")
+	child.Env = helperEnv("sleep", "")
+	childStdout, err := child.StdoutPipe()
+	if err != nil {
+		os.Exit(4)
+	}
+
+	guard.Prepare(child)
+	if err := child.Start(); err != nil {
+		os.Exit(5)
+	}
+	if err := guard.Track(child); err != nil {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+		os.Exit(6)
+	}
+
+	line, err := bufio.NewReader(childStdout).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "READY" {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+		os.Exit(7)
+	}
+
+	_, _ = fmt.Fprintf(os.Stdout, "READY %d\n", child.Process.Pid)
+	time.Sleep(60 * time.Second)
+}
 
 // TestProcHelperProcess is not a real test; it is invoked as a subprocess by
 // the child process lifecycle tests in this file.
@@ -27,6 +84,8 @@ func TestProcHelperProcess(t *testing.T) {
 	case "exit_on_eof":
 		_, _ = os.Stdout.WriteString("READY\n")
 		_, _ = io.Copy(io.Discard, os.Stdin)
+	case "parent":
+		runParentHelper()
 	default:
 		os.Exit(2)
 	}
@@ -37,7 +96,7 @@ func startHelperProcess(t *testing.T, mode string, guard *ChildGuard) (*exec.Cmd
 	t.Helper()
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestProcHelperProcess$")
-	cmd.Env = append(os.Environ(), "WARDREEL_PROC_HELPER="+mode)
+	cmd.Env = helperEnv(mode, "")
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -85,59 +144,162 @@ func startHelperProcess(t *testing.T, mode string, guard *ChildGuard) (*exec.Cmd
 	return cmd, stdin
 }
 
+func startParentHelperProcess(t *testing.T, dataDir string) (*exec.Cmd, int) {
+	t.Helper()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestProcHelperProcess$")
+	cmd.Env = helperEnv("parent", dataDir)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start parent helper: %v", err)
+	}
+
+	readyCh := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(stdout).ReadString('\n')
+		readyCh <- strings.TrimSpace(line)
+	}()
+
+	var line string
+	select {
+	case line = <-readyCh:
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("timed out waiting for parent helper to become ready")
+	}
+
+	pidStr, ok := strings.CutPrefix(line, "READY ")
+	if !ok {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("parent helper unexpected readiness line: %q", line)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(pidStr))
+	if err != nil || pid <= 0 {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("parent helper invalid grandchild pid %q: %v", pidStr, err)
+	}
+	return cmd, pid
+}
+
 func TestChildKilledWhenParentDies(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skipf("parent-death kernel signal not supported on %s; covered by CleanupOrphanedChildren", runtime.GOOS)
+	}
+
+	parentCmd, grandchildPID := startParentHelperProcess(t, t.TempDir())
+	parentReaped := false
+	t.Cleanup(func() {
+		if !parentReaped {
+			_ = parentCmd.Process.Kill()
+			_ = parentCmd.Wait()
+		}
+	})
+
+	waitDead := watchProcessExit(t, grandchildPID)
+
+	start := time.Now()
+	if err := parentCmd.Process.Kill(); err != nil {
+		t.Fatalf("Kill parent helper: %v", err)
+	}
+	_ = parentCmd.Wait()
+	parentReaped = true
+
+	if err := waitDead(2 * time.Second); err != nil {
+		t.Fatalf("grandchild survived parent death: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("grandchild exited too slowly after parent death: %v", elapsed)
+	}
+}
+
+func TestChildGuardCloseTerminatesChildren(t *testing.T) {
 	guard, err := NewChildGuard(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewChildGuard: %v", err)
 	}
 
-	cmd, stdin := startHelperProcess(t, "sleep", guard)
-	defer func() { _ = stdin.Close() }()
-
-	if runtime.GOOS == "windows" {
-		waitCh := make(chan error, 1)
-		go func() {
-			waitCh <- cmd.Wait()
-		}()
-
-		// Closing the Job Object handle simulates wardreel dying or exiting.
+	if runtime.GOOS == "linux" {
+		// On Linux, ChildGuard.Close is a no-op (Pdeathsig + StopProcess handle child termination).
 		if err := guard.Close(); err != nil {
 			t.Fatalf("guard.Close: %v", err)
 		}
-		// Close must be idempotent.
 		if err := guard.Close(); err != nil {
 			t.Fatalf("second guard.Close: %v", err)
-		}
-
-		start := time.Now()
-		select {
-		case <-waitCh:
-			// On Windows, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE terminates job
-			// members with exit code 0, so cmd.Wait() returns nil. The proof
-			// that the kernel killed the 60s-sleeping child is that it exited
-			// promptly after guard.Close().
-			if elapsed := time.Since(start); elapsed >= 2*time.Second {
-				t.Fatalf("child exited too slowly after Job Object close: %v", elapsed)
-			}
-		case <-time.After(2 * time.Second):
-			_ = cmd.Process.Kill()
-			<-waitCh
-			t.Fatalf("child process did not terminate after Job Object close")
 		}
 		return
 	}
 
-	// On Linux/macOS/other, verify Untrack and Close work cleanly.
-	guard.Untrack(cmd.Process.Pid)
-	if err := cmd.Process.Kill(); err != nil {
-		t.Fatalf("Kill helper: %v", err)
-	}
-	_ = cmd.Wait()
+	cmd, stdin := startHelperProcess(t, "sleep", guard)
+	defer func() { _ = stdin.Close() }()
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	start := time.Now()
 	if err := guard.Close(); err != nil {
 		t.Fatalf("guard.Close: %v", err)
 	}
+	// Close must be idempotent.
 	if err := guard.Close(); err != nil {
 		t.Fatalf("second guard.Close: %v", err)
+	}
+
+	select {
+	case <-waitCh:
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			t.Fatalf("child exited too slowly after guard.Close: %v", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		_ = cmd.Process.Kill()
+		<-waitCh
+		t.Fatalf("child process did not terminate after guard.Close")
+	}
+}
+
+type trackingCloser struct {
+	closed bool
+}
+
+func (c *trackingCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestStopProcessNilCmd(t *testing.T) {
+	if err := StopProcess(nil, nil, nil, 0); err != nil {
+		t.Fatalf("StopProcess(nil, nil, nil, 0) = %v, want nil", err)
+	}
+
+	stdin := &trackingCloser{}
+	if err := StopProcess(nil, stdin, nil, 0); err != nil {
+		t.Fatalf("StopProcess(nil, stdin, nil, 0) = %v, want nil", err)
+	}
+	if !stdin.closed {
+		t.Fatalf("StopProcess(nil, stdin, nil, 0) did not close stdin")
+	}
+}
+
+func TestStopProcessDefaultTimeout(t *testing.T) {
+	cmd, stdin := startHelperProcess(t, "sleep", nil)
+
+	start := time.Now()
+	err := StopProcess(cmd, stdin, nil, 0)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatalf("expected non-nil error when hung child is killed after DefaultStopTimeout")
+	}
+	if elapsed < 1800*time.Millisecond || elapsed >= 3500*time.Millisecond {
+		t.Fatalf("StopProcess with timeout<=0 took %v, expected ~%v", elapsed, DefaultStopTimeout)
 	}
 }
 

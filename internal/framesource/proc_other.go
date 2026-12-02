@@ -18,14 +18,50 @@ import (
 
 const pidFileName = "ffmpeg-pids.json"
 
+type trackedPID struct {
+	PID       int    `json:"pid"`
+	StartTime string `json:"start_time,omitempty"`
+}
+
+var (
+	inspectProcess = defaultInspectProcess
+	killPID        = defaultKillPID
+)
+
+func defaultInspectProcess(pid int) (comm, startTime string, ok bool) {
+	pidStr := strconv.Itoa(pid)
+	commOut, err := exec.Command("ps", "-p", pidStr, "-o", "comm=").Output()
+	if err != nil {
+		return "", "", false
+	}
+	comm = strings.TrimSpace(string(commOut))
+	if comm == "" {
+		return "", "", false
+	}
+	startOut, err := exec.Command("ps", "-p", pidStr, "-o", "lstart=").Output()
+	if err == nil {
+		startTime = strings.TrimSpace(string(startOut))
+	}
+	return comm, startTime, true
+}
+
+func defaultKillPID(pid int) error {
+	return syscall.Kill(pid, syscall.SIGKILL)
+}
+
+func isFFmpegComm(comm string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(comm)))
+	return strings.Contains(base, "ffmpeg")
+}
+
 // ChildGuard tracks spawned child PIDs on platforms without a kernel-enforced
-// parent-death guarantee (such as macOS), persisting active PIDs to
-// <dataDir>/ffmpeg-pids.json so CleanupOrphanedChildren can reap any survivors
-// on the next startup.
+// parent-death guarantee (such as macOS), persisting active PIDs and process
+// start times to <dataDir>/ffmpeg-pids.json so Close() and
+// CleanupOrphanedChildren can safely terminate survivors without PID reuse bugs.
 type ChildGuard struct {
 	mu      sync.Mutex
 	pidFile string
-	pids    map[int]struct{}
+	pids    map[int]trackedPID
 	closed  bool
 }
 
@@ -38,18 +74,28 @@ func NewChildGuard(dataDir string) (*ChildGuard, error) {
 	}
 	return &ChildGuard{
 		pidFile: pidFile,
-		pids:    make(map[int]struct{}),
+		pids:    make(map[int]trackedPID),
 	}, nil
 }
 
 // Prepare is a no-op on non-Linux Unix platforms.
 func (g *ChildGuard) Prepare(_ *exec.Cmd) {}
 
-// Track records cmd's PID in memory and atomically updates the PID file.
+// Track records cmd's PID and start time in memory and atomically updates the PID file.
 func (g *ChildGuard) Track(cmd *exec.Cmd) error {
 	if g == nil || cmd == nil || cmd.Process == nil {
 		return nil
 	}
+
+	g.mu.Lock()
+	closed := g.closed
+	g.mu.Unlock()
+	if closed {
+		return errors.New("child guard is closed")
+	}
+
+	pid := cmd.Process.Pid
+	_, startTime, _ := inspectProcess(pid)
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -58,7 +104,7 @@ func (g *ChildGuard) Track(cmd *exec.Cmd) error {
 		return errors.New("child guard is closed")
 	}
 
-	g.pids[cmd.Process.Pid] = struct{}{}
+	g.pids[pid] = trackedPID{PID: pid, StartTime: startTime}
 	return g.saveLocked()
 }
 
@@ -78,7 +124,9 @@ func (g *ChildGuard) Untrack(pid int) {
 	_ = g.saveLocked()
 }
 
-// Close clears tracked PIDs and removes the PID file. Close is idempotent.
+// Close kills any live tracked children (verifying process start time or ffmpeg
+// identity to avoid PID reuse), clears tracked PIDs, and removes the PID file.
+// Close is idempotent.
 func (g *ChildGuard) Close() error {
 	if g == nil {
 		return nil
@@ -87,8 +135,31 @@ func (g *ChildGuard) Close() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	if g.closed {
+		return nil
+	}
 	g.closed = true
-	g.pids = make(map[int]struct{})
+
+	entries := g.sortedEntriesLocked()
+	for _, entry := range entries {
+		if entry.PID <= 0 {
+			continue
+		}
+		comm, liveStart, ok := inspectProcess(entry.PID)
+		if !ok {
+			continue
+		}
+		if entry.StartTime != "" {
+			if liveStart != entry.StartTime {
+				continue
+			}
+		} else if !isFFmpegComm(comm) {
+			continue
+		}
+		_ = killPID(entry.PID)
+	}
+
+	g.pids = make(map[int]trackedPID)
 	if g.pidFile == "" {
 		return nil
 	}
@@ -96,6 +167,17 @@ func (g *ChildGuard) Close() error {
 		return fmt.Errorf("remove pid file: %w", err)
 	}
 	return nil
+}
+
+func (g *ChildGuard) sortedEntriesLocked() []trackedPID {
+	list := make([]trackedPID, 0, len(g.pids))
+	for _, entry := range g.pids {
+		list = append(list, entry)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].PID < list[j].PID
+	})
+	return list
 }
 
 func (g *ChildGuard) saveLocked() error {
@@ -114,12 +196,7 @@ func (g *ChildGuard) saveLocked() error {
 		return fmt.Errorf("create pid file directory: %w", err)
 	}
 
-	list := make([]int, 0, len(g.pids))
-	for pid := range g.pids {
-		list = append(list, pid)
-	}
-	sort.Ints(list)
-
+	list := g.sortedEntriesLocked()
 	data, err := json.Marshal(list)
 	if err != nil {
 		return fmt.Errorf("marshal pids: %w", err)
@@ -146,9 +223,29 @@ func (g *ChildGuard) saveLocked() error {
 	return nil
 }
 
+func parsePIDFile(data []byte) ([]trackedPID, error) {
+	var entries []trackedPID
+	err := json.Unmarshal(data, &entries)
+	if err == nil {
+		return entries, nil
+	}
+
+	var legacy []int
+	if legacyErr := json.Unmarshal(data, &legacy); legacyErr == nil {
+		entries = make([]trackedPID, 0, len(legacy))
+		for _, pid := range legacy {
+			entries = append(entries, trackedPID{PID: pid})
+		}
+		return entries, nil
+	}
+
+	return nil, err
+}
+
 // CleanupOrphanedChildren reads any stale <dataDir>/ffmpeg-pids.json left by a
 // previous crashed wardreel process, verifies each still-running PID is an
-// ffmpeg process via ps before killing it, and removes the stale PID file.
+// ffmpeg process with a matching start time (when recorded) via ps before
+// killing it, and removes the stale PID file.
 func CleanupOrphanedChildren(dataDir string) error {
 	if dataDir == "" {
 		return nil
@@ -163,25 +260,27 @@ func CleanupOrphanedChildren(dataDir string) error {
 		return fmt.Errorf("read pid file: %w", err)
 	}
 
-	var pids []int
-	if err := json.Unmarshal(data, &pids); err != nil {
+	entries, err := parsePIDFile(data)
+	if err != nil {
 		_ = os.Remove(pidFile)
 		return fmt.Errorf("parse pid file: %w", err)
 	}
 
-	for _, pid := range pids {
-		if pid <= 0 {
+	for _, entry := range entries {
+		if entry.PID <= 0 {
 			continue
 		}
-		out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
-		if err != nil {
+		comm, liveStart, ok := inspectProcess(entry.PID)
+		if !ok {
 			continue
 		}
-		comm := strings.ToLower(strings.TrimSpace(string(out)))
-		if !strings.Contains(filepath.Base(comm), "ffmpeg") {
+		if !isFFmpegComm(comm) {
 			continue
 		}
-		_ = syscall.Kill(pid, syscall.SIGKILL)
+		if entry.StartTime != "" && liveStart != entry.StartTime {
+			continue
+		}
+		_ = killPID(entry.PID)
 	}
 
 	if err := os.Remove(pidFile); err != nil && !errors.Is(err, os.ErrNotExist) {
