@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,6 +59,23 @@ func openTestEnv(t *testing.T, withMarker bool) (*store.Store, string, string) {
 	}
 
 	return st, storageDir, marker
+}
+
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func discardLogger() *slog.Logger {
@@ -123,22 +141,25 @@ func TestManagerRecordsMultipleCameras(t *testing.T) {
 	}
 	defer srv2.Close()
 
+	const secretPass = "SuperSecretCamPass99!"
 	st, storageDir, _ := openTestEnv(t, true)
 	for _, tc := range []struct {
-		id  string
-		url string
+		id   string
+		url  string
+		user string
+		pass string
 	}{
-		{"cam1", srv1.URL()},
-		{"cam2", srv2.URL()},
+		{"cam1", srv1.URL(), "admin", secretPass},
+		{"cam2", srv2.URL(), "", ""},
 	} {
 		if err := st.CreateCamera(store.Camera{ID: tc.id, Name: tc.id, Enabled: true}, []store.Stream{
-			{Role: "main", RTSPURL: tc.url, Transport: "tcp"},
+			{Role: "main", RTSPURL: tc.url, Username: tc.user, Password: tc.pass, Transport: "tcp"},
 		}); err != nil {
 			t.Fatalf("CreateCamera(%q): %v", tc.id, err)
 		}
 	}
 
-	var logBuf bytes.Buffer
+	var logBuf safeBuffer
 	mgr, err := New(Options{
 		Store:               st,
 		Log:                 slog.New(slog.NewTextHandler(&logBuf, nil)),
@@ -158,9 +179,14 @@ func TestManagerRecordsMultipleCameras(t *testing.T) {
 		return len(closedSegments(t, st, "cam1")) >= 1 && len(closedSegments(t, st, "cam2")) >= 1
 	})
 
+	mgr.log.Info("redaction check", "secret", secretPass)
 	mgr.Stop()
 	// Stop must be idempotent.
 	mgr.Stop()
+
+	if strings.Contains(logBuf.String(), secretPass) {
+		t.Fatalf("camera password leaked into manager logs")
+	}
 
 	status, err := mgr.Status()
 	if err != nil {
@@ -529,6 +555,64 @@ func TestManagerRemoveCameraKeepOrDelete(t *testing.T) {
 		files := listMP4Files(t, storageDir)
 		if len(files) != 0 {
 			t.Fatalf("mp4 files on disc = %d after delete-remove, want 0 (%v)", len(files), files)
+		}
+	})
+
+	t.Run("delete_recordings_refused_when_storage_missing", func(t *testing.T) {
+		srv, err := rtsptest.Start(clip, media.H264, 10)
+		if err != nil {
+			t.Fatalf("rtsptest: %v", err)
+		}
+		defer srv.Close()
+
+		st, storageDir, _ := openTestEnv(t, true)
+		if err := st.CreateCamera(store.Camera{ID: "cam1", Name: "cam1", Enabled: true}, []store.Stream{
+			{Role: "main", RTSPURL: srv.URL(), Transport: "tcp"},
+		}); err != nil {
+			t.Fatalf("CreateCamera: %v", err)
+		}
+
+		mgr, err := New(Options{
+			Store:               st,
+			Log:                 discardLogger(),
+			StoragePollInterval: 50 * time.Millisecond,
+			RetryMin:            100 * time.Millisecond,
+			RetryMax:            500 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := mgr.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer mgr.Stop()
+
+		waitFor(t, 15*time.Second, "closed segment before missing-storage remove", func() bool {
+			return len(closedSegments(t, st, "cam1")) >= 1
+		})
+
+		if err := os.Remove(filepath.Join(storageDir, storage.MarkerFile)); err != nil {
+			t.Fatalf("Remove marker: %v", err)
+		}
+
+		err = mgr.RemoveCamera(context.Background(), "cam1", true)
+		if !errors.Is(err, storage.ErrMissing) {
+			t.Fatalf("RemoveCamera(delete) with missing storage = %v, want storage.ErrMissing", err)
+		}
+
+		if _, _, err := st.GetCamera("cam1"); err != nil {
+			t.Fatalf("GetCamera after refused delete-remove: %v (want camera preserved)", err)
+		}
+		segs, err := st.ListSegmentsByCamera("cam1")
+		if err != nil {
+			t.Fatalf("ListSegmentsByCamera: %v", err)
+		}
+		if len(segs) == 0 {
+			t.Fatalf("expected segment rows to remain intact when delete is refused, got 0")
+		}
+		files := listMP4Files(t, storageDir)
+		if len(files) == 0 {
+			t.Fatalf("expected mp4 files to remain intact when delete is refused, got 0")
 		}
 	})
 }

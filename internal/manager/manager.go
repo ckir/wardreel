@@ -68,6 +68,8 @@ type Manager struct {
 	storageOK     bool
 	storageErr    string
 
+	opMu sync.Mutex // serializes Start, Stop, EditCamera, and RemoveCamera
+
 	mu         sync.Mutex
 	started    bool
 	stopped    bool
@@ -138,6 +140,9 @@ func (m *Manager) Queue() *finalise.Queue {
 // reconciles storage if available (or starts paused if missing), launches the
 // storage watch loop, and starts all enabled cameras.
 func (m *Manager) Start(ctx context.Context) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
 	if m.started {
 		m.mu.Unlock()
@@ -180,7 +185,8 @@ func (m *Manager) Start(ctx context.Context) error {
 		FreeSpace: m.opts.FreeSpace,
 		Log:       m.log,
 		CheckStorage: func() error {
-			err := storage.CheckMarker(cfg.StorageDir, cfg.StorageMarker)
+			dir, marker := m.storageConfig()
+			err := storage.CheckMarker(dir, marker)
 			if err != nil {
 				m.markStorageMissing(err)
 			}
@@ -242,6 +248,9 @@ func (m *Manager) Start(ctx context.Context) error {
 // Stop stops the storage watch loop, all camera runners (closing open
 // segments), and drains the shared finalisation queue. It is idempotent.
 func (m *Manager) Stop() {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
 	if !m.started || m.stopped {
 		m.mu.Unlock()
@@ -301,6 +310,9 @@ func (m *Manager) Status() (SystemStatus, error) {
 // secret registry, stops any running worker for cam.ID, and restarts it if the
 // camera is enabled, not removed, and has a main stream.
 func (m *Manager) EditCamera(_ context.Context, cam store.Camera, streams []store.Stream) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	if err := m.store.UpdateCamera(cam, streams); err != nil {
 		return err
 	}
@@ -333,6 +345,9 @@ func (m *Manager) EditCamera(_ context.Context, cam store.Camera, streams []stor
 // (keeping recordings) or deletes all of its recordings and hard-deletes the
 // camera row.
 func (m *Manager) RemoveCamera(ctx context.Context, id string, deleteRecordings bool) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.stopRunner(id)
 
 	if !deleteRecordings {
@@ -348,6 +363,21 @@ func (m *Manager) RemoveCamera(ctx context.Context, id string, deleteRecordings 
 		return fmt.Errorf("manager: list segments for camera %q: %w", id, err)
 	}
 
+	if len(segs) > 0 {
+		dir, marker := m.storageConfig()
+		if dir == "" && marker == "" {
+			cfg, serr := m.store.GetSettings()
+			if serr != nil {
+				return fmt.Errorf("manager: load settings for delete: %w", serr)
+			}
+			dir, marker = cfg.StorageDir, cfg.StorageMarker
+		}
+		if err := storage.CheckMarker(dir, marker); err != nil {
+			m.markStorageMissing(err)
+			return fmt.Errorf("manager: cannot delete recordings for camera %q while storage is unavailable: %w", id, err)
+		}
+	}
+
 	q := m.Queue()
 	for _, seg := range segs {
 		if q != nil {
@@ -357,7 +387,6 @@ func (m *Manager) RemoveCamera(ctx context.Context, id string, deleteRecordings 
 		if err != nil {
 			return fmt.Errorf("manager: begin delete %q: %w", seg.Path, err)
 		}
-		m.leases.ClearRecovery(seg.Path)
 		if err := os.Remove(seg.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			release()
 			return fmt.Errorf("manager: remove segment file %q: %w", seg.Path, err)
@@ -366,6 +395,7 @@ func (m *Manager) RemoveCamera(ctx context.Context, id string, deleteRecordings 
 			release()
 			return fmt.Errorf("manager: delete segment row %q: %w", seg.Path, err)
 		}
+		m.leases.ClearRecovery(seg.Path)
 		release()
 	}
 
@@ -422,10 +452,13 @@ func (m *Manager) storageWatchLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			dir, marker := m.storageConfig()
 			if m.storageAvailable() {
+				if err := storage.CheckMarker(dir, marker); err != nil {
+					m.markStorageMissing(err)
+				}
 				continue
 			}
-			dir, marker := m.storageConfig()
 			if err := storage.CheckMarker(dir, marker); err != nil {
 				m.setStorageState(false, err.Error())
 				continue
@@ -448,6 +481,7 @@ func (m *Manager) storageWatchLoop(ctx context.Context) {
 func (m *Manager) refreshSecrets() {
 	_, streamMap, err := m.store.ListCameras(true)
 	if err != nil {
+		m.log.Warn("failed to refresh secret registry", "err", err)
 		return
 	}
 	var secrets []string
@@ -472,6 +506,9 @@ func (m *Manager) stopRunner(id string) {
 }
 
 func (m *Manager) startRunnerLocked(cam store.Camera, main store.Stream) {
+	if _, exists := m.runners[cam.ID]; exists {
+		return
+	}
 	ctx, cancel := context.WithCancel(m.runCtx)
 	r := &cameraRunner{
 		mgr:        m,
