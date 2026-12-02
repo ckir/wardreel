@@ -202,6 +202,22 @@ func TestReconcileDeletesTmpAndReconcilesDisc(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// 5. Existing damaged segment row whose file exists -> NOT queued for reclassification.
+	existingDamagedPath := makeSegmentPath(t, storageDir, "cam1", base.Add(5*time.Minute), "11112222", false, false)
+	if err := os.WriteFile(existingDamagedPath, []byte("previously damaged"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.InsertSegment(store.Segment{
+		CameraID:      "cam1",
+		Path:          existingDamagedPath,
+		Start:         base.Add(5 * time.Minute),
+		DurationKnown: false,
+		Bytes:         int64(len("previously damaged")),
+		State:         segment.Damaged,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	// Verify missing marker returns storage.ErrMissing and changes nothing.
 	if _, err := Reconcile(context.Background(), st, storageDir, "00000000000000000000000000000000", nil, nil, testLogger()); !errors.Is(err, storage.ErrMissing) {
 		t.Fatalf("Reconcile with wrong marker err = %v, want storage.ErrMissing", err)
@@ -278,12 +294,19 @@ func TestReconcileDeletesTmpAndReconcilesDisc(t *testing.T) {
 		t.Fatalf("expected non-zero known duration, got known=%v dur=%v", got.DurationKnown, got.Duration)
 	}
 
-	// Verify existing closed segment was never classified.
+	// Verify existing closed and damaged segments were never classified.
 	classifiedMu.Lock()
 	closedCount := classified[filepath.Clean(closedInfo.Path)]
+	damagedCount := classified[filepath.Clean(existingDamagedPath)]
 	classifiedMu.Unlock()
 	if closedCount != 0 {
 		t.Fatalf("existing closed segment was classified %d times, want 0", closedCount)
+	}
+	if damagedCount != 0 {
+		t.Fatalf("existing damaged segment was classified %d times, want 0", damagedCount)
+	}
+	if leases.IsOnRecoveryList(existingDamagedPath) {
+		t.Fatal("existing damaged segment should not be marked on recovery list")
 	}
 }
 
@@ -642,5 +665,141 @@ func TestReindexReclassifiesDamagedAndPreservesFallback(t *testing.T) {
 	}
 	if gotOrphan.State != segment.Closed || !gotOrphan.Fallback || !gotOrphan.DurationKnown || gotOrphan.Duration <= 0 {
 		t.Fatalf("unexpected orphan segment: %+v", gotOrphan)
+	}
+}
+
+func writeBigOpenSegment(t *testing.T, storageDir, camera string, start time.Time) segment.Info {
+	t.Helper()
+	var closed segment.Info
+	w := &segment.Writer{
+		Dir:     storageDir,
+		Camera:  camera,
+		MaxLen:  time.Hour,
+		Slot:    segment.MinSlot,
+		Wall:    func(arrival time.Duration) time.Time { return start.Add(arrival) },
+		OnClose: func(info segment.Info) { closed = info },
+	}
+	params := testParams(t)
+	dts := int64(0)
+	for i := range 20 {
+		if err := w.WriteGOP(params, testGOP(dts, 900), 0, false); err != nil {
+			t.Fatalf("WriteGOP(%d): %v", i, err)
+		}
+		dts += 900 * (media.ClockRate / 10)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	return closed
+}
+
+func TestReindexDamagedStubRepairFailureAndMarker(t *testing.T) {
+	st, storageDir, marker := setupTestEnv(t)
+	base := time.Date(2026, 11, 29, 19, 0, 0, 0, time.UTC)
+
+	// Damaged file on disc.
+	dmgPath := makeSegmentPath(t, storageDir, "cam1", base, "11111111", false, false)
+	dmgBytes := []byte("corrupt non-mp4 payload")
+	if err := os.WriteFile(dmgPath, dmgBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Creation stub (empty file) on disc.
+	stubPath := makeSegmentPath(t, storageDir, "cam1", base.Add(time.Minute), "22222222", false, false)
+	if err := os.WriteFile(stubPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Big open segment whose index exceeds MinSlot, forcing Rewrite (which checks free space).
+	bigInfo := writeBigOpenSegment(t, storageDir, "cam1", base.Add(2*time.Minute))
+
+	// Wrong marker must fail with storage.ErrMissing and touch nothing.
+	if _, err := Reindex(context.Background(), st, storageDir, "00000000000000000000000000000000", nil, testLogger()); !errors.Is(err, storage.ErrMissing) {
+		t.Fatalf("Reindex with wrong marker err = %v, want storage.ErrMissing", err)
+	}
+	if _, err := os.Stat(stubPath); err != nil {
+		t.Fatalf("stubPath should remain untouched on marker failure: %v", err)
+	}
+
+	noSpace := func(string) (uint64, error) { return 0, nil }
+	report, err := Reindex(context.Background(), st, storageDir, marker, noSpace, testLogger())
+	if err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	if report.Damaged != 1 {
+		t.Fatalf("Damaged = %d, want 1", report.Damaged)
+	}
+	if report.Deleted != 1 {
+		t.Fatalf("Deleted = %d, want 1", report.Deleted)
+	}
+	if report.Unfinalised != 1 {
+		t.Fatalf("Unfinalised = %d, want 1", report.Unfinalised)
+	}
+
+	// Damaged file untouched and marked damaged in DB.
+	gotDmgBytes, err := os.ReadFile(dmgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotDmgBytes, dmgBytes) {
+		t.Fatal("damaged file bytes were modified during Reindex")
+	}
+	dmgRow, err := st.GetSegmentByPath(filepath.Clean(dmgPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dmgRow.State != segment.Damaged || dmgRow.DurationKnown {
+		t.Fatalf("unexpected damaged row: %+v", dmgRow)
+	}
+
+	// Stub file and row deleted.
+	if _, err := os.Stat(stubPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stubPath should be deleted, err = %v", err)
+	}
+	if _, err := st.GetSegmentByPath(filepath.Clean(stubPath)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("stub row should be deleted, err = %v", err)
+	}
+
+	// Big open segment failed rewrite due to no space -> unfinalised, NotClassified=false.
+	bigRow, err := st.GetSegmentByPath(filepath.Clean(bigInfo.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bigRow.State != segment.Unfinalised || bigRow.NotClassified {
+		t.Fatalf("unexpected unfinalised row: %+v", bigRow)
+	}
+}
+
+func TestReindexDeadlineExceededDuringRepair(t *testing.T) {
+	st, storageDir, marker := setupTestEnv(t)
+	base := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
+
+	bigInfo := writeBigOpenSegment(t, storageDir, "cam1", base)
+
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(40*time.Millisecond))
+	defer cancel()
+
+	// Wait for the deadline to expire inside Repair's free-space check so Rewrite
+	// returns context.DeadlineExceeded.
+	waitForDeadline := func(string) (uint64, error) {
+		<-ctx.Done()
+		return 1 << 40, nil
+	}
+
+	report, err := Reindex(ctx, st, storageDir, marker, waitForDeadline, testLogger())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Reindex err = %v, want context.DeadlineExceeded", err)
+	}
+	if report.Unfinalised != 0 {
+		t.Fatalf("Unfinalised = %d, want 0 on deadline exceeded", report.Unfinalised)
+	}
+
+	// Segment should remain Open (not marked Unfinalised) when interrupted by deadline.
+	row, err := st.GetSegmentByPath(filepath.Clean(bigInfo.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.State != segment.Open {
+		t.Fatalf("state = %s, want open", row.State)
 	}
 }

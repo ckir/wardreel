@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -42,6 +43,67 @@ type discFile struct {
 	size int64
 }
 
+type scanResult struct {
+	disc               map[string]discFile
+	existing           map[string]store.Segment
+	knownCams          map[string]struct{}
+	tempDeleted        int
+	missingRowsRemoved int
+}
+
+// scanAndPrune checks the storage marker, walks storageDir (deleting leftover
+// matching .tmp files), removes DB rows whose files are missing on disc, and
+// loads known camera IDs.
+func scanAndPrune(
+	ctx context.Context,
+	st *store.Store,
+	storageDir, marker string,
+	log *slog.Logger,
+) (scanResult, error) {
+	var res scanResult
+
+	if err := storage.CheckMarker(storageDir, marker); err != nil {
+		return res, err
+	}
+
+	disc, tempDeleted, err := walkStorage(ctx, storageDir, log)
+	if err != nil {
+		return res, err
+	}
+	res.disc = disc
+	res.tempDeleted = tempDeleted
+
+	rows, err := st.ListAllSegments()
+	if err != nil {
+		return res, fmt.Errorf("recovery: list segments: %w", err)
+	}
+
+	existing := make(map[string]store.Segment, len(rows))
+	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		key := filepath.Clean(row.Path)
+		if _, ok := disc[key]; !ok {
+			if err := st.DeleteSegmentByPath(row.Path); err != nil {
+				return res, fmt.Errorf("recovery: delete missing segment row %q: %w", row.Path, err)
+			}
+			res.missingRowsRemoved++
+			log.Info("removed segment row with missing file", "path", row.Path)
+			continue
+		}
+		existing[key] = row
+	}
+	res.existing = existing
+
+	knownCams, err := loadKnownCameras(st)
+	if err != nil {
+		return res, err
+	}
+	res.knownCams = knownCams
+	return res, nil
+}
+
 // Reconcile runs start-up / storage-return reconciliation against storageDir
 // (spec sections 6.3 and 6.8). It verifies the storage marker first, deletes
 // leftover matching .tmp files, removes DB rows whose files are missing on
@@ -61,54 +123,24 @@ func Reconcile(
 		log = slog.Default()
 	}
 
-	if err := storage.CheckMarker(storageDir, marker); err != nil {
-		return summary, err
-	}
-
-	disc, tempDeleted, err := walkStorage(ctx, storageDir, log)
+	scan, err := scanAndPrune(ctx, st, storageDir, marker, log)
 	if err != nil {
 		return summary, err
 	}
-	summary.TempDeleted = tempDeleted
-
-	rows, err := st.ListAllSegments()
-	if err != nil {
-		return summary, fmt.Errorf("recovery: list segments: %w", err)
-	}
-
-	existing := make(map[string]store.Segment, len(rows))
-	for _, row := range rows {
-		if err := ctx.Err(); err != nil {
-			return summary, err
-		}
-		key := filepath.Clean(row.Path)
-		if _, ok := disc[key]; !ok {
-			if err := st.DeleteSegmentByPath(row.Path); err != nil {
-				return summary, fmt.Errorf("recovery: delete missing segment row %q: %w", row.Path, err)
-			}
-			summary.MissingRowsRemoved++
-			log.Info("removed segment row with missing file", "path", row.Path)
-			continue
-		}
-		existing[key] = row
-	}
-
-	knownCams, err := loadKnownCameras(st)
-	if err != nil {
-		return summary, err
-	}
+	summary.TempDeleted = scan.tempDeleted
+	summary.MissingRowsRemoved = scan.missingRowsRemoved
 
 	var recoveryPaths []string
 
 	// Existing open or unfinalised rows: refresh size from disc and queue.
-	for key, row := range existing {
+	for key, row := range scan.existing {
 		if err := ctx.Err(); err != nil {
 			return summary, err
 		}
 		if row.State != segment.Open && row.State != segment.Unfinalised {
 			continue
 		}
-		df := disc[key]
+		df := scan.disc[key]
 		if err := st.UpdateSegmentBytes(row.Path, df.size); err != nil {
 			return summary, fmt.Errorf("recovery: update segment bytes %q: %w", row.Path, err)
 		}
@@ -116,14 +148,14 @@ func Reconcile(
 	}
 
 	// Untracked files on disc: insert as open rows so retention sees them immediately.
-	for _, df := range sortedDiscFiles(disc) {
+	for _, df := range sortedDiscFiles(scan.disc) {
 		if err := ctx.Err(); err != nil {
 			return summary, err
 		}
-		if _, ok := existing[df.path]; ok {
+		if _, ok := scan.existing[df.path]; ok {
 			continue
 		}
-		if err := ensureCamera(st, knownCams, df.info.Camera, df.path, log); err != nil {
+		if err := ensureCamera(st, scan.knownCams, df.info.Camera, df.path, log); err != nil {
 			return summary, err
 		}
 		if _, err := st.InsertSegment(store.Segment{
@@ -143,16 +175,16 @@ func Reconcile(
 
 	slices.Sort(recoveryPaths)
 
-	if leases != nil {
-		for _, p := range recoveryPaths {
-			leases.MarkRecovery(p)
-		}
-	}
 	if q != nil && len(recoveryPaths) > 0 {
+		if leases != nil {
+			for _, p := range recoveryPaths {
+				leases.MarkRecovery(p)
+			}
+		}
 		q.EnqueueRecovery(recoveryPaths)
+		summary.RecoveryQueued = len(recoveryPaths)
 	}
 
-	summary.RecoveryQueued = len(recoveryPaths)
 	return summary, nil
 }
 
@@ -174,62 +206,25 @@ func Reindex(
 		free = segment.DiskFree
 	}
 
-	if err := storage.CheckMarker(storageDir, marker); err != nil {
-		return report, err
-	}
-
-	disc, tempDeleted, err := walkStorage(ctx, storageDir, log)
+	scan, err := scanAndPrune(ctx, st, storageDir, marker, log)
 	if err != nil {
 		return report, err
 	}
-	report.TempDeleted = tempDeleted
+	report.TempDeleted = scan.tempDeleted
+	report.MissingRowsRemoved = scan.missingRowsRemoved
 
-	rows, err := st.ListAllSegments()
-	if err != nil {
-		return report, fmt.Errorf("recovery: list segments: %w", err)
-	}
-
-	existing := make(map[string]store.Segment, len(rows))
-	for _, row := range rows {
-		if err := ctx.Err(); err != nil {
-			return report, err
-		}
-		key := filepath.Clean(row.Path)
-		if _, ok := disc[key]; !ok {
-			if err := st.DeleteSegmentByPath(row.Path); err != nil {
-				return report, fmt.Errorf("recovery: delete missing segment row %q: %w", row.Path, err)
-			}
-			report.MissingRowsRemoved++
-			log.Info("removed segment row with missing file", "path", row.Path)
-			continue
-		}
-		existing[key] = row
-	}
-
-	knownCams, err := loadKnownCameras(st)
-	if err != nil {
-		return report, err
-	}
-
-	files := sortedDiscFiles(disc)
-	for _, df := range files {
-		if err := ctx.Err(); err != nil {
-			return report, err
-		}
-		if err := ensureCamera(st, knownCams, df.info.Camera, df.path, log); err != nil {
-			return report, err
-		}
-	}
-
-	for _, df := range files {
+	for _, df := range sortedDiscFiles(scan.disc) {
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
 
 		dbPath := df.path
-		if row, ok := existing[df.path]; ok {
+		if row, ok := scan.existing[df.path]; ok {
 			dbPath = row.Path
 		} else {
+			if err := ensureCamera(st, scan.knownCams, df.info.Camera, df.path, log); err != nil {
+				return report, err
+			}
 			if _, err := st.InsertSegment(store.Segment{
 				CameraID:      df.info.Camera,
 				Path:          df.path,
@@ -260,7 +255,7 @@ func Reindex(
 
 		outcome, rerr := segment.Repair(ctx, df.path, c, free)
 		if rerr != nil {
-			if errors.Is(rerr, context.Canceled) && ctx.Err() != nil {
+			if ctx.Err() != nil && errors.Is(rerr, ctx.Err()) {
 				return report, ctx.Err()
 			}
 			if outcome == segment.Cut {
@@ -390,13 +385,7 @@ func sortedDiscFiles(disc map[string]discFile) []discFile {
 		files = append(files, df)
 	}
 	slices.SortFunc(files, func(a, b discFile) int {
-		if a.path < b.path {
-			return -1
-		}
-		if a.path > b.path {
-			return 1
-		}
-		return 0
+		return cmp.Compare(a.path, b.path)
 	})
 	return files
 }
