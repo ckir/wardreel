@@ -123,6 +123,9 @@ func runY4MEchoHelper(w, h int) {
 func runY4MGatedTraceHelper(w, h int) {
 	unblockPath := os.Getenv("WARDREEL_HELPER_UNBLOCK")
 	tracePath := os.Getenv("WARDREEL_HELPER_TRACE")
+	markerPath := os.Getenv("WARDREEL_HELPER_MARKER_PATH")
+	markerSeqVal, markerSeqErr := strconv.ParseUint(os.Getenv("WARDREEL_HELPER_MARKER_SEQ"), 10, 32)
+	wantMarker := markerPath != "" && markerSeqErr == nil
 
 	for unblockPath != "" {
 		if _, err := os.Stat(unblockPath); err == nil {
@@ -131,9 +134,32 @@ func runY4MGatedTraceHelper(w, h int) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	raw, err := io.ReadAll(os.Stdin)
-	if err != nil {
-		os.Exit(5)
+	var raw []byte
+	buf := make([]byte, 32*1024)
+	markerWritten := false
+	for {
+		n, err := os.Stdin.Read(buf)
+		if n > 0 {
+			raw = append(raw, buf[:n]...)
+			if wantMarker && !markerWritten {
+				for _, nalu := range splitAnnexBNALUs(raw) {
+					if len(nalu) >= 5 && (nalu[0] == 0x65 || nalu[0] == 0x41) &&
+						binary.BigEndian.Uint32(nalu[1:5]) == uint32(markerSeqVal) {
+						if werr := os.WriteFile(markerPath, []byte("ok"), 0o600); werr != nil {
+							os.Exit(8)
+						}
+						markerWritten = true
+						break
+					}
+				}
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			os.Exit(5)
+		}
 	}
 	if tracePath != "" {
 		if werr := os.WriteFile(tracePath, raw, 0o600); werr != nil {
@@ -806,6 +832,7 @@ func TestFFmpegSourceKeyframeOnlyAndRingbufDrop(t *testing.T) {
 		dir := t.TempDir()
 		unblockPath := filepath.Join(dir, "unblock")
 		tracePath := filepath.Join(dir, "drop_stdin.bin")
+		markerPath := filepath.Join(dir, "seq77.seen")
 
 		src, err := NewFFmpegSource(FFmpegOptions{
 			Buffer:         buf,
@@ -816,6 +843,8 @@ func TestFFmpegSourceKeyframeOnlyAndRingbufDrop(t *testing.T) {
 				return helperCmd("y4m_gated_trace",
 					"WARDREEL_HELPER_UNBLOCK="+unblockPath,
 					"WARDREEL_HELPER_TRACE="+tracePath,
+					"WARDREEL_HELPER_MARKER_PATH="+markerPath,
+					"WARDREEL_HELPER_MARKER_SEQ=77",
 					fmt.Sprintf("WARDREEL_HELPER_W=%d", w),
 					fmt.Sprintf("WARDREEL_HELPER_H=%d", h),
 				)
@@ -846,7 +875,7 @@ func TestFFmpegSourceKeyframeOnlyAndRingbufDrop(t *testing.T) {
 		}
 
 		waitForCondition(t, 2*time.Second, "FFmpegSource observes ringbuf drop", func() bool {
-			return src.Status().FramesDropped > 0
+			return src.Status().FramesDropped >= 70
 		})
 
 		// Post-drop non-keyframe seq 76 must be discarded; post-drop keyframe seq 77 must resume with SPS/PPS.
@@ -856,8 +885,9 @@ func TestFFmpegSourceKeyframeOnlyAndRingbufDrop(t *testing.T) {
 		if err := os.WriteFile(unblockPath, []byte("go"), 0o600); err != nil {
 			t.Fatalf("write unblock: %v", err)
 		}
-		waitForCondition(t, 3*time.Second, "resumed keyframe 77 fed after ringbuf drop", func() bool {
-			return src.Status().FramesFed >= 2
+		waitForCondition(t, 3*time.Second, "child receives resumed keyframe 77 after ringbuf drop", func() bool {
+			_, err := os.Stat(markerPath)
+			return err == nil
 		})
 		if err := src.Close(); err != nil {
 			t.Fatalf("Close: %v", err)

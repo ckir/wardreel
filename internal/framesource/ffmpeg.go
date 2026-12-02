@@ -383,6 +383,12 @@ func (s *FFmpegSource) run() {
 	)
 
 	for {
+		select {
+		case <-s.stopCh:
+			return
+		default:
+		}
+
 		var activeParams media.Params
 		if hasLastParams {
 			if p, ok := s.queue.peekReadyParams(); ok {
@@ -637,6 +643,11 @@ func (s *FFmpegSource) runChild(activeParams media.Params) (childOutcome, bool) 
 			_ = StopProcess(cmd, stdinCloser, waitCh, s.stopTimeout)
 			stdinCloser.Wait()
 			ioWG.Wait()
+			select {
+			case <-s.stopCh:
+				return runStopped, false
+			default:
+			}
 			return runParamChange, true
 
 		case err := <-waitCh:
