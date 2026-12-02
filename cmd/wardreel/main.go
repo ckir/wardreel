@@ -57,14 +57,15 @@ func options(args []string, stderr io.Writer) (o record.Options, ok bool) {
 	return record.Options{URL: *url, UDP: *udp, Dir: *out, Camera: *camera, SegmentLen: *seg}, true
 }
 
-// report logs a segment file that has been closed.
+// report logs a segment file once its state is settled: closed (an ordinary
+// MP4), unfinalised, left open at shutdown, or damaged.
 func report(log *slog.Logger, camera string, i segment.Info) {
 	if i.Damaged {
 		log.Error("segment closed with errors; it may be incomplete", "camera", camera, "path", i.Path,
-			"duration", i.Duration, "bytes", i.Bytes, "err", i.Err)
+			"state", i.State, "duration", i.Duration, "bytes", i.Bytes, "err", i.Err)
 		return
 	}
-	log.Info("segment closed", "camera", camera, "path", i.Path, "duration", i.Duration, "bytes", i.Bytes)
+	log.Info("segment closed", "camera", camera, "path", i.Path, "state", i.State, "duration", i.Duration, "bytes", i.Bytes)
 }
 
 // run is main without the process-wide parts, so it can be tested.

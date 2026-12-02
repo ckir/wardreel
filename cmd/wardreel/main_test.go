@@ -76,17 +76,17 @@ func TestOptionsComeFromTheCommandLine(t *testing.T) {
 func TestReportSaysWhatHappenedToASegment(t *testing.T) {
 	var out bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&out, nil))
-	report(log, "yard", segment.Info{Path: "a.mp4", Duration: 5 * time.Second, Bytes: 1234})
+	report(log, "yard", segment.Info{Path: "a.mp4", State: segment.Closed, Duration: 5 * time.Second, Bytes: 1234})
 	good := out.String()
-	for _, want := range []string{"level=INFO", "segment closed", "camera=yard", "path=a.mp4", "duration=5s", "bytes=1234"} {
+	for _, want := range []string{"level=INFO", "segment closed", "camera=yard", "path=a.mp4", "state=closed", "duration=5s", "bytes=1234"} {
 		if !strings.Contains(good, want) {
 			t.Errorf("good segment: %q not in %s", want, good)
 		}
 	}
 	out.Reset()
-	report(log, "yard", segment.Info{Path: "b.mp4", Duration: 3 * time.Second, Bytes: 99, Damaged: true, Err: errors.New("disc gone")})
+	report(log, "yard", segment.Info{Path: "b.mp4", State: segment.Damaged, Duration: 3 * time.Second, Bytes: 99, Damaged: true, Err: errors.New("disc gone")})
 	bad := out.String()
-	for _, want := range []string{"level=ERROR", "camera=yard", "path=b.mp4", "duration=3s", "bytes=99", "disc gone"} {
+	for _, want := range []string{"level=ERROR", "camera=yard", "path=b.mp4", "state=damaged", "duration=3s", "bytes=99", "disc gone"} {
 		if !strings.Contains(bad, want) {
 			t.Errorf("damaged segment: %q not in %s", want, bad)
 		}
@@ -108,7 +108,9 @@ func TestRecordingLogsItsClosedSegments(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code %d; stderr: %s", code, stderr.String())
 	}
-	if got := stderr.String(); !strings.Contains(got, "segment closed") || !strings.Contains(got, "camera=yard") || !strings.Contains(got, ".mp4") {
-		t.Fatalf("no closed segment in the log: %s", got)
+	// The file open at the stop is finalised within the shutdown limit.
+	if got := stderr.String(); !strings.Contains(got, "segment closed") || !strings.Contains(got, "camera=yard") ||
+		!strings.Contains(got, ".mp4") || !strings.Contains(got, "state=closed") {
+		t.Fatalf("no finalised segment in the log: %s", got)
 	}
 }

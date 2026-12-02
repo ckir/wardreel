@@ -27,7 +27,7 @@ type Options struct {
 	BufferSpan  time.Duration      // default 15 s
 	BufferBytes int                // default 64 MiB
 	Log         *slog.Logger       // default slog.Default()
-	OnSegment   func(segment.Info) // called after each file is closed; may be nil
+	OnSegment   func(segment.Info) // called once each file's state is settled, one call at a time; may be nil
 	RetryMin    time.Duration      // first reconnect delay, default 1 s
 	RetryMax    time.Duration      // largest reconnect delay, default 60 s
 }
@@ -38,6 +38,12 @@ var cameraName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 // becomes a folder, and a storage folder may be moved between systems, so
 // they are refused everywhere.
 var deviceName = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9]|lpt[0-9])$`)
+
+// writeGroup writes one keyframe group. Tests replace it to make a write
+// fail inside Run.
+var writeGroup = func(w *segment.Writer, g ringbuf.GOP) error {
+	return w.WriteGOP(g.Params, g.Units, g.NextDTS, g.HasNext)
+}
 
 // stableAfter is how long video must have been arriving for the reconnect
 // delay to start again from RetryMin.
@@ -138,27 +144,40 @@ func Run(ctx context.Context, o Options) error {
 	clock := func() time.Duration { return time.Since(start) }
 	buf := ringbuf.New(o.BufferSpan, o.BufferBytes)
 	gops, cancelSub := buf.Subscribe(16)
-	w := &segment.Writer{Dir: o.Dir, Camera: o.Camera, MaxLen: o.SegmentLen, OnClose: o.OnSegment,
+	// One camera: at most twice that many segments wait to be finalised.
+	fin := newFinaliser(2, o.OnSegment, log)
+	w := &segment.Writer{Dir: o.Dir, Camera: o.Camera, MaxLen: o.SegmentLen, OnClose: fin.add,
 		Wall: wallClock(time.Now, clock)}
 
+	// failure is the most recent write or close that failed, kept until a
+	// later group is written. What is left of it when the recorder stops is
+	// Run's error: the end of the recording was lost. The file a failure
+	// closes is reported through OnSegment like any other: finalised when the
+	// writer took the failed fragment out, damaged when it could not (spec
+	// section 6.8). A failure followed by groups written normally is not
+	// Run's error.
+	var failure error
 	write := func(g ringbuf.GOP) {
-		if err := w.WriteGOP(g.Params, g.Units, g.NextDTS, g.HasNext); err != nil {
+		if err := writeGroup(w, g); err != nil {
 			log.Error("segment write failed; closing the file", "err", err)
-			if cerr := w.Close(); cerr != nil {
+			cerr := w.Close()
+			if cerr != nil {
 				log.Error("segment close failed", "err", cerr)
 			}
+			failure = errors.Join(err, cerr)
+			return
 		}
+		failure = nil
 	}
 
 	rotate := make(chan chan struct{})
 	writerDone := make(chan error, 1)
 	go func() {
-		var lastClose error // result of the most recent end-of-session close
 		for {
 			select {
 			case g, ok := <-gops:
 				if !ok {
-					writerDone <- errors.Join(lastClose, w.Close())
+					writerDone <- errors.Join(failure, w.Close())
 					return
 				}
 				write(g)
@@ -177,8 +196,9 @@ func Run(ctx context.Context, o Options) error {
 						break drain
 					}
 				}
-				if lastClose = w.Close(); lastClose != nil {
-					log.Error("segment close failed", "err", lastClose)
+				if err := w.Close(); err != nil {
+					log.Error("segment close failed", "err", err)
+					failure = err
 				}
 				close(ack)
 			}
@@ -220,6 +240,7 @@ func Run(ctx context.Context, o Options) error {
 
 	cancelSub()
 	err := <-writerDone
+	fin.stop(shutdownLimit)
 	if st := buf.Stats(); st.Dropped > 0 || st.Aborted > 0 {
 		log.Warn("video was lost in the buffer", "groups_writer_missed", st.Dropped, "groups_over_byte_cap", st.Aborted)
 	}

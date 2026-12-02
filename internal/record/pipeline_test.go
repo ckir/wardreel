@@ -5,6 +5,8 @@ import (
 	"io"
 	"log/slog"
 	"os/exec"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -84,3 +86,111 @@ func checkRecording(t *testing.T, codec media.Codec, wantCodec string) {
 
 func TestRecordsH264(t *testing.T) { checkRecording(t, media.H264, "h264") }
 func TestRecordsH265(t *testing.T) { checkRecording(t, media.H265, "hevc") }
+
+// checkBFrames records a camera that sends B-frames and reads the finished
+// files with FFmpeg, which is the judge of what they hold, not our own writer.
+func checkBFrames(t *testing.T, codec media.Codec) {
+	clip := testclip.MakeCoded(t, codec, testclip.CodedOptions{Seconds: 6, FPS: 10, GOP: 10, BFrames: 2})
+	pts := make([]int64, len(clip.Times))
+	for i, x := range clip.Times {
+		pts[i] = x.PTS
+	}
+	srv, err := rtsptest.StartWith(rtsptest.Options{
+		Addr: "127.0.0.1:0", Path: clip.Path, Codec: codec, FPS: 10, PTS: pts,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	add, get := collectSegments()
+	closed := func() (out []segment.Info) {
+		for _, i := range get() {
+			if i.State == segment.Closed {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Options{
+			URL: srv.URL(), Dir: t.TempDir(), Camera: "cam1", SegmentLen: 2 * time.Second,
+			Log: slog.New(slog.NewTextHandler(io.Discard, nil)), OnSegment: add,
+		})
+	}()
+	waitFor(t, 30*time.Second, "two closed files", func() bool { return len(closed()) >= 2 })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	for n, i := range closed() {
+		c, err := segment.Classify(i.Path)
+		if err != nil || c.Class != segment.ClassClosed {
+			t.Errorf("file %d: Classify = %+v, %v; want ClassClosed", n, c, err)
+		}
+		nums := testclip.Numbers(t, i.Path)
+		first := testclip.FirstInDecodeOrder(t, i.Path)
+		if len(nums) == 0 {
+			t.Errorf("file %d holds no pictures", n)
+			continue
+		}
+		// The clip is numbered from 0 and the test camera plays it in a loop, so
+		// a file may begin on any number and the numbers return to 0 after the
+		// clip's last picture. What the file must do is keep every picture, in
+		// order, once.
+		loop := len(clip.Times)
+		for k, got := range nums {
+			if got != (nums[0]+k)%loop {
+				head := nums
+				if len(head) > 20 {
+					head = head[:20]
+				}
+				t.Errorf("file %d: picture %d carries number %d, want %d (first in decode order %d); first numbers %v",
+					n, k, got, (nums[0]+k)%loop, first, head)
+				break
+			}
+		}
+		if nums[0] != first {
+			t.Errorf("file %d: first picture shown is %d but first in decode order is %d", n, nums[0], first)
+		}
+		out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0",
+			"-show_entries", "packet=pts,dts", "-of", "csv=p=0", i.Path).Output()
+		if err != nil {
+			t.Fatalf("ffprobe: %v", err)
+		}
+		reordered := false
+		for _, line := range strings.Split(strings.ReplaceAll(string(out), "\r", ""), "\n") {
+			p, d, ok := strings.Cut(strings.TrimSpace(line), ",")
+			pv, e1 := strconv.ParseInt(p, 10, 64)
+			dv, e2 := strconv.ParseInt(strings.TrimRight(d, ","), 10, 64) // ffprobe may end the line with a comma
+			if ok && e1 == nil && e2 == nil && pv != dv {
+				reordered = true
+			}
+		}
+		if !reordered {
+			t.Errorf("file %d: every packet has pts == dts; the B-frame order was not kept", n)
+		}
+		// With B-frames the first picture is shown a little after it is
+		// decoded; the edit list makes the presentation start with it, at 0
+		// (spec section 6.8). Without one, players start at the offset or show
+		// nothing for the first moment.
+		out, err = exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
+			"-show_entries", "frame=pts_time", "-of", "csv=p=0", i.Path).Output()
+		if err != nil {
+			t.Fatalf("ffprobe: %v", err)
+		}
+		// ffprobe may end the line with a comma for fields it has no value for.
+		if got := strings.TrimRight(strings.TrimSpace(strings.ReplaceAll(string(out), "\r", "")), ","); got != "0.000000" {
+			t.Errorf("file %d: first picture presented at %q, want 0.000000", n, got)
+		}
+	}
+}
+
+func TestBFramesReachTheFinishedFile(t *testing.T) {
+	t.Run("h264", func(t *testing.T) { checkBFrames(t, media.H264) })
+	t.Run("h265", func(t *testing.T) { checkBFrames(t, media.H265) })
+}
