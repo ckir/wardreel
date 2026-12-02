@@ -260,6 +260,70 @@ None of the three browsers can play H.265 on this machine, from either layout.
 That is the limitation spec section 4 already accepts, and it says nothing
 about seeking. H.265 seeking is therefore **not determined**.
 
+## Results: files the recorder finalised (plan 2a)
+
+Measured on 2026-12-02 on Windows 11 after Tasks 1 to 9 of plan 2a (commit
+`e1ad534`). Browsers: Chrome 158.0.8127.91, Edge 158.0.4370.45, Firefox 161.0.
+Each run used `seekcheck` capped at 2 MB/s with a 5,000 ms seek ceiling and
+picture-number verification on all 4 seeks (frames 312, 66, 522, 162 at 10 fps),
+each browser started in a fresh throwaway profile.
+
+The recorder recorded two 200-second runs from `testcam` at 1920x1080, 10 fps,
+4 Mbit/s, keyframe every second, 60-second segments: `cam200.mp4` (no B-frames)
+producing `rec1`–`rec3` (600 frames each) plus a 196-frame final segment, and
+`cam200b.mp4` (2 B-frames) producing `recb1` (609 frames, 60.9 s) and
+`recb2`–`recb3` (600 frames each) plus a 188-frame final segment. Every segment
+closed cleanly (`state=closed`, `start=0.000000`).
+
+First picture numbers (decode order, edit list ignored): `coded60-control`,
+`coded60-elst2`, `coded60-emptystss`: `0`; `rec1`: `10`; `rec2`: `610`;
+`rec3`: `1210`; `recb1`: `10`; `recb2`: `620`; `recb3`: `1220`.
+
+| File | First | Browser | Result | Longest seek (ms) | `why` |
+|---|---|---|---|---|---|
+| `coded60-control` (control) | 0 | Chrome | Pass | 534 | all 4 seeks showed the right picture within 5000 ms |
+| `coded60-control` (control) | 0 | Edge | Pass | 364 | all 4 seeks showed the right picture within 5000 ms |
+| `coded60-control` (control) | 0 | Firefox | Pass | 575 | all 4 seeks showed the right picture within 5000 ms |
+| `coded60-elst2` (neg. control) | 0 | Chrome | Fail | — | the first picture carries number 2, expected 0 |
+| `coded60-elst2` (neg. control) | 0 | Edge | Fail | — | the first picture carries number 2, expected 0 |
+| `coded60-elst2` (neg. control) | 0 | Firefox | Fail | — | the first picture carries number 2, expected 0 |
+| `coded60-emptystss` (neg. control) | 0 | Chrome | Fail | 7004 | seek 1: asked for picture 312 (number 312), took 7004 ms, over the 5000 ms ceiling |
+| `coded60-emptystss` (neg. control) | 0 | Edge | Fail | 8236 | seek 1: asked for picture 312 (number 312), took 8236 ms, over the 5000 ms ceiling |
+| `coded60-emptystss` (neg. control) | 0 | Firefox | Fail | — | no picture number could be read on the first picture |
+| `rec1` (no B-frames) | 10 | Chrome | Pass | 346 | all 4 seeks showed the right picture within 5000 ms |
+| `rec1` (no B-frames) | 10 | Edge | Pass | 305 | all 4 seeks showed the right picture within 5000 ms |
+| `rec1` (no B-frames) | 10 | Firefox | Pass | 617 | all 4 seeks showed the right picture within 5000 ms |
+| `rec2` (no B-frames) | 610 | Chrome | Pass | 393 | all 4 seeks showed the right picture within 5000 ms |
+| `rec2` (no B-frames) | 610 | Edge | Pass | 319 | all 4 seeks showed the right picture within 5000 ms |
+| `rec2` (no B-frames) | 610 | Firefox | Pass | 730 | all 4 seeks showed the right picture within 5000 ms |
+| `rec3` (no B-frames) | 1210 | Chrome | Pass | 322 | all 4 seeks showed the right picture within 5000 ms |
+| `rec3` (no B-frames) | 1210 | Edge | Pass | 349 | all 4 seeks showed the right picture within 5000 ms |
+| `rec3` (no B-frames) | 1210 | Firefox | Pass | 776 | all 4 seeks showed the right picture within 5000 ms |
+| `recb1` (B-frames, first segment) | 10 | Chrome | Pass | 427 | all 4 seeks showed the right picture within 5000 ms |
+| `recb1` (B-frames, first segment) | 10 | Edge | Pass | 363 | all 4 seeks showed the right picture within 5000 ms |
+| `recb1` (B-frames, first segment) | 10 | Firefox | Pass | 847 | all 4 seeks showed the right picture within 5000 ms |
+| `recb2` (B-frames) | 620 | Chrome | Pass | 334 | all 4 seeks showed the right picture within 5000 ms |
+| `recb2` (B-frames) | 620 | Edge | Pass | 397 | all 4 seeks showed the right picture within 5000 ms |
+| `recb2` (B-frames) | 620 | Firefox | Pass | 737 | all 4 seeks showed the right picture within 5000 ms |
+| `recb3` (B-frames) | 1220 | Chrome | Pass | 394 | all 4 seeks showed the right picture within 5000 ms |
+| `recb3` (B-frames) | 1220 | Edge | Pass | 336 | all 4 seeks showed the right picture within 5000 ms |
+| `recb3` (B-frames) | 1220 | Firefox | Pass | 779 | all 4 seeks showed the right picture within 5000 ms |
+
+Both negative controls (`coded60-elst2` and `coded60-emptystss`) failed in all
+three browsers as required, and all six recorder-finalised segments (`rec1`–`rec3`
+and `recb1`–`recb3`) passed in Chrome, Edge and Firefox (longest seek 847 ms).
+
+On `recb1` (the first segment of the B-frame camera session), all three browsers
+passed the 4 seeks in this run; `ffprobe` still shows the squeezed decode-time
+lead from `gortsplib` at the start of the session (`pts=0, dts=-90`, then sample
+durations `90, 8955, 8985, 8970` at the first reorder, 609 frames / 60.9 s),
+which caused a one-picture mis-seek at a group boundary in Chrome and Edge in
+earlier prototype runs when the first picture started with `dts == pts`. Giving
+the first pictures of a B-frame session a normal decode-time lead remains
+carried to plan 2b.
+
+H.265 seeking and Safari remain untested.
+
 ## Not tested
 
 - **Safari.** No macOS machine was available. Spec section 6.7 names Safari.
