@@ -3,27 +3,42 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
+	"github.com/ckir/wardreel/internal/lock"
 	"github.com/ckir/wardreel/internal/record"
+	"github.com/ckir/wardreel/internal/recovery"
 	"github.com/ckir/wardreel/internal/segment"
+	"github.com/ckir/wardreel/internal/storage"
+	"github.com/ckir/wardreel/internal/store"
 )
 
 const usage = `usage: wardreel record --url <rtsp address> --out <folder> [options]
+       wardreel reindex --data <folder> [--new-database --storage <folder>]
+       wardreel reset-admin --data <folder>
 
-Records one camera to fragmented MP4 files until interrupted.
+Commands:
+  record       Records one camera to fragmented MP4 files until interrupted.
+    --camera <name>     camera name, used as a folder name (default "camera")
+    --segment <length>  length of each file (default 1m0s)
+    --udp               use UDP instead of TCP for the stream
 
-options:
-  --camera <name>     camera name, used as a folder name (default "camera")
-  --segment <length>  length of each file (default 1m0s)
-  --udp               use UDP instead of TCP for the stream
+  reindex      Rebuilds the segment index from recordings on disc.
+    --data <folder>     data folder containing wardreel.db (required)
+    --new-database      move existing database aside and build a fresh one
+    --storage <folder>  recordings folder to adopt (requires --new-database)
+
+  reset-admin  Clears the administrator password and all active sessions.
+    --data <folder>     data folder containing wardreel.db (required)
 `
 
 func main() {
@@ -70,6 +85,24 @@ func report(log *slog.Logger, camera string, i segment.Info) {
 
 // run is main without the process-wide parts, so it can be tested.
 func run(ctx context.Context, args []string, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	switch args[0] {
+	case "record":
+		return runRecord(ctx, args, stderr)
+	case "reindex":
+		return runReindex(ctx, args[1:], stderr)
+	case "reset-admin":
+		return runResetAdmin(args[1:], stderr)
+	default:
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+}
+
+func runRecord(ctx context.Context, args []string, stderr io.Writer) int {
 	o, ok := options(args, stderr)
 	if !ok {
 		return 2
@@ -77,10 +110,146 @@ func run(ctx context.Context, args []string, stderr io.Writer) int {
 	log := slog.New(slog.NewTextHandler(stderr, nil))
 	o.Log = log
 	o.OnSegment = func(i segment.Info) { report(log, o.Camera, i) }
-	err := record.Run(ctx, o)
+	if err := record.Run(ctx, o); err != nil {
+		fmt.Fprintln(stderr, "wardreel:", err)
+		return 1
+	}
+	return 0
+}
+
+func runReindex(ctx context.Context, args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("reindex", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprint(stderr, usage) }
+	data := fs.String("data", "", "")
+	newDB := fs.Bool("new-database", false, "")
+	storageDir := fs.String("storage", "", "")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *data == "" || fs.NArg() != 0 || (*newDB && *storageDir == "") || (!*newDB && *storageDir != "") {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+
+	lk, err := lock.Acquire(*data)
 	if err != nil {
 		fmt.Fprintln(stderr, "wardreel:", err)
 		return 1
 	}
+	defer lk.Release()
+
+	dbPath := filepath.Join(*data, "wardreel.db")
+	log := slog.New(slog.NewTextHandler(stderr, nil))
+
+	var (
+		st            *store.Store
+		targetStorage string
+		marker        string
+	)
+	if *newDB {
+		marker, err = storage.ReadMarker(*storageDir)
+		if err != nil {
+			fmt.Fprintln(stderr, "wardreel:", err)
+			return 1
+		}
+		if err := backupDatabaseFiles(dbPath); err != nil {
+			fmt.Fprintln(stderr, "wardreel:", err)
+			return 1
+		}
+		st, err = store.Open(dbPath)
+		if err != nil {
+			fmt.Fprintln(stderr, "wardreel:", err)
+			return 1
+		}
+		defer st.Close()
+		if err := st.SetStorage(*storageDir, marker); err != nil {
+			fmt.Fprintln(stderr, "wardreel:", err)
+			return 1
+		}
+		targetStorage = *storageDir
+	} else {
+		st, err = store.Open(dbPath)
+		if err != nil {
+			fmt.Fprintln(stderr, "wardreel:", err)
+			return 1
+		}
+		defer st.Close()
+		settings, err := st.GetSettings()
+		if err != nil {
+			fmt.Fprintln(stderr, "wardreel:", err)
+			return 1
+		}
+		if settings.StorageDir == "" || settings.StorageMarker == "" {
+			fmt.Fprintln(stderr, "wardreel: storage folder is not configured in database")
+			return 1
+		}
+		targetStorage = settings.StorageDir
+		marker = settings.StorageMarker
+	}
+
+	rep, err := recovery.Reindex(ctx, st, targetStorage, marker, segment.DiskFree, log)
+	if err != nil {
+		fmt.Fprintln(stderr, "wardreel:", err)
+		return 1
+	}
+
+	log.Info("reindex complete",
+		"closed", rep.Closed,
+		"unfinalised", rep.Unfinalised,
+		"damaged", rep.Damaged,
+		"deleted", rep.Deleted,
+		"temp_deleted", rep.TempDeleted,
+		"missing_rows_removed", rep.MissingRowsRemoved,
+		"mismatches", rep.Mismatches,
+	)
+	return 0
+}
+
+func backupDatabaseFiles(dbPath string) error {
+	backupBase := dbPath + ".bak-" + time.Now().UTC().Format("20060102T150405Z")
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		src := dbPath + suffix
+		if err := os.Rename(src, backupBase+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("move %s aside: %w", src, err)
+		}
+	}
+	return nil
+}
+
+func runResetAdmin(args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("reset-admin", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprint(stderr, usage) }
+	data := fs.String("data", "", "")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *data == "" || fs.NArg() != 0 {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+
+	lk, err := lock.Acquire(*data)
+	if err != nil {
+		fmt.Fprintln(stderr, "wardreel:", err)
+		return 1
+	}
+	defer lk.Release()
+
+	st, err := store.Open(filepath.Join(*data, "wardreel.db"))
+	if err != nil {
+		fmt.Fprintln(stderr, "wardreel:", err)
+		return 1
+	}
+	defer st.Close()
+
+	if err := st.ResetAdmin(); err != nil {
+		fmt.Fprintln(stderr, "wardreel:", err)
+		return 1
+	}
+
+	log := slog.New(slog.NewTextHandler(stderr, nil))
+	log.Info("administrator password and sessions cleared")
 	return 0
 }
