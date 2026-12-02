@@ -10,29 +10,46 @@ import (
 )
 
 func TestStoreOpensInWALModeAndMigrates(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "data", "wardreel.db")
+	dbPath := filepath.Join(t.TempDir(), "data dir #1", "wardreel.db")
 
 	s, err := Open(dbPath)
 	if err != nil {
 		t.Fatalf("Open(%q) failed: %v", dbPath, err)
 	}
+	t.Cleanup(func() { _ = s.Close() })
 
 	// Verify WAL mode.
 	var journalMode string
 	if err := s.DB().QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
 		t.Fatalf("PRAGMA journal_mode: %v", err)
 	}
-	if strings.ToLower(journalMode) != "wal" {
+	if !strings.EqualFold(journalMode, "wal") {
 		t.Fatalf("journal_mode = %q, want %q", journalMode, "wal")
 	}
 
-	// Verify foreign_keys is enabled.
+	// Verify per-connection PRAGMAs applied via DSN.
+	var busyTimeout int
+	if err := s.DB().QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		t.Fatalf("PRAGMA busy_timeout: %v", err)
+	}
+	if busyTimeout != 5000 {
+		t.Fatalf("busy_timeout = %d, want 5000", busyTimeout)
+	}
+
 	var foreignKeys int
 	if err := s.DB().QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
 		t.Fatalf("PRAGMA foreign_keys: %v", err)
 	}
 	if foreignKeys != 1 {
 		t.Fatalf("foreign_keys = %d, want 1", foreignKeys)
+	}
+
+	var synchronous int
+	if err := s.DB().QueryRow("PRAGMA synchronous").Scan(&synchronous); err != nil {
+		t.Fatalf("PRAGMA synchronous: %v", err)
+	}
+	if synchronous != 1 {
+		t.Fatalf("synchronous = %d, want 1 (NORMAL)", synchronous)
 	}
 
 	// Verify schema_version.
@@ -96,11 +113,7 @@ func TestStoreOpensInWALModeAndMigrates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen Open(%q) failed: %v", dbPath, err)
 	}
-	defer func() {
-		if err := s2.Close(); err != nil {
-			t.Errorf("reopen Close: %v", err)
-		}
-	}()
+	t.Cleanup(func() { _ = s2.Close() })
 
 	var gotDir string
 	if err := s2.DB().QueryRow("SELECT schema_version, storage_dir FROM settings WHERE id = 1").Scan(&schemaVersion, &gotDir); err != nil {
@@ -149,6 +162,8 @@ func TestStoreRefusesDamagedDatabaseWithoutDeleting(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
+		t.Cleanup(func() { _ = s.Close() })
+
 		if _, err := s.DB().Exec(
 			"INSERT INTO cameras (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
 			"cam1", "Front Door", "2026-12-02T00:00:00Z", "2026-12-02T00:00:00Z",
@@ -199,6 +214,19 @@ func TestStoreRefusesDamagedDatabaseWithoutDeleting(t *testing.T) {
 	})
 }
 
+func TestStoreOpenDirectoryIsNotErrDamaged(t *testing.T) {
+	dirPath := t.TempDir()
+
+	s, err := Open(dirPath)
+	if err == nil {
+		_ = s.Close()
+		t.Fatalf("Open(%q) succeeded on directory path, want error", dirPath)
+	}
+	if errors.Is(err, ErrDamaged) {
+		t.Fatalf("Open(%q) returned ErrDamaged (%v), want non-damage open error", dirPath, err)
+	}
+}
+
 func TestStoreRefusesFutureSchemaVersion(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "wardreel.db")
 
@@ -206,6 +234,8 @@ func TestStoreRefusesFutureSchemaVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	t.Cleanup(func() { _ = s.Close() })
+
 	if _, err := s.DB().Exec("UPDATE settings SET schema_version = ? WHERE id = 1", CurrentSchemaVersion+1); err != nil {
 		t.Fatalf("UPDATE schema_version: %v", err)
 	}

@@ -4,8 +4,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -37,11 +39,16 @@ type Store struct {
 // single serialized writer, checks its integrity before modifying it, and
 // applies any pending forward-only schema migrations.
 func Open(path string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("store: create parent directory: %w", err)
 	}
 
-	db, err := sql.Open("sqlite", path)
+	dsn, err := buildDSN(path)
+	if err != nil {
+		return nil, fmt.Errorf("store: build dsn: %w", err)
+	}
+
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open sqlite: %w", err)
 	}
@@ -63,26 +70,45 @@ func Open(path string) (*Store, error) {
 	return &Store{db: db, path: path}, nil
 }
 
+// buildDSN builds a SQLite file: URI carrying per-connection PRAGMAs so they
+// are reapplied automatically if database/sql ever replaces the pooled
+// connection. journal_mode=WAL is intentionally omitted here so that
+// PRAGMA quick_check(1) runs before any write to a potentially damaged file.
+func buildDSN(path string) (string, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	slashed := filepath.ToSlash(absPath)
+
+	u := url.URL{
+		Scheme:   "file",
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(1)",
+	}
+	if strings.HasPrefix(slashed, "//") {
+		// Windows UNC path: //server/share/path -> file://server/share/path
+		rest := strings.TrimPrefix(slashed, "//")
+		host, sharePath, _ := strings.Cut(rest, "/")
+		u.Host = host
+		u.Path = "/" + sharePath
+	} else {
+		if !strings.HasPrefix(slashed, "/") {
+			slashed = "/" + slashed
+		}
+		u.Path = slashed
+	}
+	return u.String(), nil
+}
+
 func configureAndCheck(db *sql.DB) error {
-	if _, err := db.Exec("PRAGMA busy_timeout = 5000"); err != nil {
-		if isSQLiteDamage(err) {
-			return damagedError(err)
-		}
-		return fmt.Errorf("store: set busy_timeout: %w", err)
-	}
-
-	if _, err := db.Exec("PRAGMA foreign_keys = ON"); err != nil {
-		if isSQLiteDamage(err) {
-			return damagedError(err)
-		}
-		return fmt.Errorf("store: enable foreign_keys: %w", err)
-	}
-
 	// Run integrity check before enabling WAL mode so a damaged file is never
 	// modified or deleted.
 	var checkResult string
 	if err := db.QueryRow("PRAGMA quick_check(1)").Scan(&checkResult); err != nil {
-		return damagedError(err)
+		if isSQLiteDamage(err) {
+			return damagedError(err)
+		}
+		return fmt.Errorf("store: quick_check: %w", err)
 	}
 	if checkResult != "ok" {
 		return fmt.Errorf(
@@ -92,12 +118,12 @@ func configureAndCheck(db *sql.DB) error {
 		)
 	}
 
-	if _, err := db.Exec("PRAGMA journal_mode = WAL"); err != nil {
+	var journalMode string
+	if err := db.QueryRow("PRAGMA journal_mode = WAL").Scan(&journalMode); err != nil {
 		return fmt.Errorf("store: enable WAL mode: %w", err)
 	}
-
-	if _, err := db.Exec("PRAGMA synchronous = NORMAL"); err != nil {
-		return fmt.Errorf("store: set synchronous=NORMAL: %w", err)
+	if !strings.EqualFold(journalMode, "wal") {
+		return fmt.Errorf("store: expected WAL journal mode, got %q", journalMode)
 	}
 
 	return nil

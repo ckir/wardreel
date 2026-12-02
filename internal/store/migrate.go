@@ -138,6 +138,9 @@ func readSchemaVersion(db *sql.DB) (int, error) {
 	if err := db.QueryRow("SELECT schema_version FROM settings WHERE id = 1").Scan(&version); err != nil {
 		return 0, fmt.Errorf("store: read schema_version: %w", err)
 	}
+	if version < 1 {
+		return 0, fmt.Errorf("store: invalid schema_version %d", version)
+	}
 	return version, nil
 }
 
@@ -146,16 +149,15 @@ func applyMigration(db *sql.DB, m migration) error {
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
+	defer func() { _ = tx.Rollback() }()
 
 	for i, stmt := range m.statements {
 		if _, err := tx.Exec(stmt); err != nil {
-			_ = tx.Rollback()
 			return fmt.Errorf("statement %d: %w", i, err)
 		}
 	}
 
 	if _, err := tx.Exec("UPDATE settings SET schema_version = ? WHERE id = 1", m.version); err != nil {
-		_ = tx.Rollback()
 		return fmt.Errorf("update schema_version: %w", err)
 	}
 
