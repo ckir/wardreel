@@ -1,9 +1,11 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"regexp"
 	"strings"
@@ -56,6 +58,23 @@ type Stream struct {
 	Transport string // "tcp" or "udp"
 }
 
+// LogValue implements slog.LogValuer so logging a Stream never exposes its
+// password.
+func (st Stream) LogValue() slog.Value {
+	pw := ""
+	if st.Password != "" {
+		pw = "***"
+	}
+	return slog.GroupValue(
+		slog.String("camera_id", st.CameraID),
+		slog.String("role", st.Role),
+		slog.String("rtsp_url", st.RTSPURL),
+		slog.String("username", st.Username),
+		slog.String("password", pw),
+		slog.String("transport", st.Transport),
+	)
+}
+
 // Zone mirrors a row in the zones table.
 type Zone struct {
 	ID         int64
@@ -91,7 +110,11 @@ func SplitRTSPCredentials(raw string) (cleanURL, username, password string, err 
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", "", "", fmt.Errorf("store: invalid RTSP URL: %w", err)
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			return "", "", "", fmt.Errorf("store: invalid RTSP URL: %w", ue.Err)
+		}
+		return "", "", "", errors.New("store: invalid RTSP URL")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "rtsp" && scheme != "rtsps" {
@@ -207,7 +230,7 @@ func (s *Store) ResetAdmin() error {
 	return nil
 }
 
-func applyCameraDefaults(cam *Camera) {
+func applyCameraModeDefaults(cam *Camera) {
 	if cam.Name == "" {
 		cam.Name = cam.ID
 	}
@@ -217,11 +240,15 @@ func applyCameraDefaults(cam *Camera) {
 	if cam.FallbackMode == "" {
 		cam.FallbackMode = "continuous"
 	}
-	if cam.FallbackMaxAgeSec == 0 {
-		cam.FallbackMaxAgeSec = 86400
-	}
 	if cam.MotionMode == "" {
 		cam.MotionMode = "full"
+	}
+}
+
+func applyCameraCreateDefaults(cam *Camera) {
+	applyCameraModeDefaults(cam)
+	if cam.FallbackMaxAgeSec == 0 {
+		cam.FallbackMaxAgeSec = 86400
 	}
 	if cam.MotionPixelThreshold == 0 {
 		cam.MotionPixelThreshold = 25
@@ -258,10 +285,8 @@ func prepareStreams(cameraID string, streams []Stream) ([]Stream, error) {
 		}
 		st.CameraID = cameraID
 		st.RTSPURL = cleanURL
-		if st.Username == "" {
+		if st.Username == "" && st.Password == "" {
 			st.Username = urlUser
-		}
-		if st.Password == "" {
 			st.Password = urlPass
 		}
 		if st.Transport == "" {
@@ -296,7 +321,7 @@ func (s *Store) CreateCamera(cam Camera, streams []Stream) error {
 	if err := ValidCameraID(cam.ID); err != nil {
 		return err
 	}
-	applyCameraDefaults(&cam)
+	applyCameraCreateDefaults(&cam)
 	cleanStreams, err := prepareStreams(cam.ID, streams)
 	if err != nil {
 		return fmt.Errorf("store: create camera %q: %w", cam.ID, err)
@@ -356,7 +381,7 @@ func (s *Store) UpdateCamera(cam Camera, streams []Stream) error {
 	if err := ValidCameraID(cam.ID); err != nil {
 		return err
 	}
-	applyCameraDefaults(&cam)
+	applyCameraModeDefaults(&cam)
 	cleanStreams, err := prepareStreams(cam.ID, streams)
 	if err != nil {
 		return fmt.Errorf("store: update camera %q: %w", cam.ID, err)
@@ -476,7 +501,13 @@ func scanCamera(sc rowScanner) (Camera, error) {
 
 // GetCamera returns the camera and its configured streams, or ErrNotFound.
 func (s *Store) GetCamera(id string) (Camera, []Stream, error) {
-	cam, err := scanCamera(s.db.QueryRow(`SELECT `+cameraSelectCols+` FROM cameras WHERE id = ?`, id))
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return Camera{}, nil, fmt.Errorf("store: get camera begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cam, err := scanCamera(tx.QueryRow(`SELECT `+cameraSelectCols+` FROM cameras WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Camera{}, nil, ErrNotFound
 	}
@@ -484,7 +515,7 @@ func (s *Store) GetCamera(id string) (Camera, []Stream, error) {
 		return Camera{}, nil, fmt.Errorf("store: get camera %q: %w", id, err)
 	}
 
-	rows, err := s.db.Query(`
+	rows, err := tx.Query(`
 		SELECT camera_id, role, rtsp_url, username, password, transport
 		FROM streams
 		WHERE camera_id = ?
@@ -511,13 +542,19 @@ func (s *Store) GetCamera(id string) (Camera, []Stream, error) {
 // ListCameras returns all cameras ordered by id, optionally including
 // soft-removed cameras, along with a map of camera ID to streams.
 func (s *Store) ListCameras(includeRemoved bool) ([]Camera, map[string][]Stream, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, fmt.Errorf("store: list cameras begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	query := `SELECT ` + cameraSelectCols + ` FROM cameras`
 	if !includeRemoved {
 		query += ` WHERE removed = 0`
 	}
 	query += ` ORDER BY id`
 
-	rows, err := s.db.Query(query)
+	rows, err := tx.Query(query)
 	if err != nil {
 		return nil, nil, fmt.Errorf("store: list cameras: %w", err)
 	}
@@ -538,7 +575,7 @@ func (s *Store) ListCameras(includeRemoved bool) ([]Camera, map[string][]Stream,
 	}
 
 	streamMap := make(map[string][]Stream, len(cams))
-	sRows, err := s.db.Query(`
+	sRows, err := tx.Query(`
 		SELECT camera_id, role, rtsp_url, username, password, transport
 		FROM streams
 		ORDER BY camera_id, role`)

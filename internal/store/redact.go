@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -147,14 +148,34 @@ func (h *RedactHandler) scrubAttr(a slog.Attr) slog.Attr {
 		}
 		return slog.Attr{Key: a.Key, Value: slog.GroupValue(out...)}
 	case slog.KindAny:
-		switch val := v.Any().(type) {
+		val := v.Any()
+		if isTypedNil(val) {
+			return slog.Attr{Key: a.Key, Value: slog.AnyValue(nil)}
+		}
+		switch x := val.(type) {
 		case error:
-			return slog.Any(a.Key, redactedError(h.scrub(val.Error())))
+			return slog.Any(a.Key, redactedError(h.scrub(x.Error())))
 		case fmt.Stringer:
-			return slog.String(a.Key, h.scrub(val.String()))
+			return slog.String(a.Key, h.scrub(x.String()))
 		case string:
-			return slog.String(a.Key, h.scrub(val))
+			return slog.String(a.Key, h.scrub(x))
+		case []byte:
+			return slog.String(a.Key, h.scrub(string(x)))
+		default:
+			return slog.String(a.Key, h.scrub(fmt.Sprint(x)))
 		}
 	}
 	return slog.Attr{Key: a.Key, Value: v}
+}
+
+func isTypedNil(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	}
+	return false
 }

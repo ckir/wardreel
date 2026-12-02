@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"log/slog"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -105,6 +106,15 @@ func TestSplitRTSPCredentialsRejectsOtherSchemes(t *testing.T) {
 			t.Errorf("SplitRTSPCredentials(%q) expected error, got nil", raw)
 		}
 	}
+
+	// Ensure parse errors never echo embedded passwords.
+	_, _, _, err := SplitRTSPCredentials("rtsp://admin:DontLeakThisPass@10.0.0.1:badport/stream\x7f")
+	if err == nil {
+		t.Fatal("expected parse error for malformed URL, got nil")
+	}
+	if strings.Contains(err.Error(), "DontLeakThisPass") {
+		t.Errorf("SplitRTSPCredentials error leaked password: %v", err)
+	}
 }
 
 func TestRedactHandlerRemovesCredentialsFromLogs(t *testing.T) {
@@ -135,6 +145,26 @@ func TestRedactHandlerRemovesCredentialsFromLogs(t *testing.T) {
 	// Also verify WithGroup preserves redaction.
 	logger.WithGroup("grp").Info("group secret SuperSecretPass!", slog.String("u", "rtsp://u:p@10.0.0.6/s"))
 
+	// Verify KindAny fallback (bytes, slices, maps, structs), typed-nil safety,
+	// and Stream.LogValue() masking.
+	var nilErr *url.Error
+	var nilStringer *bytes.Buffer
+	logger.Info("complex attrs",
+		slog.Any("raw_bytes", []byte("rtsp://byteu:bytep@10.0.0.7/s SuperSecretPass!")),
+		slog.Any("str_slice", []string{"ok", "rtsp://sliceu:slicep@10.0.0.8/s", "TokenValue99"}),
+		slog.Any("meta_map", map[string]any{"k": "SuperSecretPass!"}),
+		slog.Any("typed_nil_err", nilErr),
+		slog.Any("typed_nil_str", nilStringer),
+		slog.Any("stream_obj", Stream{
+			CameraID:  "cam1",
+			Role:      "main",
+			RTSPURL:   "rtsp://stuser:stpass@10.0.0.9/main",
+			Username:  "stuser",
+			Password:  "StreamStructPass99",
+			Transport: "tcp",
+		}),
+	)
+
 	out := buf.String()
 	forbidden := []string{
 		"camuser", "campass",
@@ -144,6 +174,9 @@ func TestRedactHandlerRemovesCredentialsFromLogs(t *testing.T) {
 		"eve_user", "secret123",
 		"nested_user", "pw@",
 		"u:p@",
+		"byteu", "bytep",
+		"sliceu", "slicep",
+		"stpass", "StreamStructPass99",
 	}
 	for _, secret := range forbidden {
 		if strings.Contains(out, secret) {
@@ -158,6 +191,9 @@ func TestRedactHandlerRemovesCredentialsFromLogs(t *testing.T) {
 		"rtsp://***@10.0.0.4/stream",
 		"rtsp://***@10.0.0.5/live",
 		"rtsp://***@10.0.0.6/s",
+		"rtsp://***@10.0.0.7/s",
+		"rtsp://***@10.0.0.8/s",
+		"rtsp://***@10.0.0.9/main",
 		"prefix-***-suffix",
 	}
 	for _, want := range expected {
@@ -247,11 +283,17 @@ func TestCameraCRUDAndSoftRemovePurge(t *testing.T) {
 		t.Errorf("unexpected zones: %+v", gotZones)
 	}
 
-	// Update camera & stream.
+	// Update camera & stream, verifying intentional 0 values are preserved and
+	// explicit Username without Password does not inherit URL-embedded Password.
 	gotCam.Name = "Front Porch"
 	gotCam.RecordMode = "motion"
+	gotCam.PreTriggerSec = 0
+	gotCam.PostTriggerSec = 0
+	gotCam.MotionStartDelayMs = 0
+	gotCam.FallbackMaxAgeSec = 0
 	if err := st.UpdateCamera(gotCam, []Stream{
 		{Role: "main", RTSPURL: "rtsp://newu:newp@192.168.1.51:554/h264", Transport: "tcp"},
+		{Role: "sub", RTSPURL: "rtsp://urluser:urlpass@192.168.1.51:554/sub", Username: "onlyuser", Transport: "tcp"},
 	}); err != nil {
 		t.Fatalf("UpdateCamera: %v", err)
 	}
@@ -262,8 +304,14 @@ func TestCameraCRUDAndSoftRemovePurge(t *testing.T) {
 	if updatedCam.Name != "Front Porch" || updatedCam.RecordMode != "motion" {
 		t.Errorf("camera not updated: %+v", updatedCam)
 	}
-	if len(updatedStreams) != 1 || updatedStreams[0].RTSPURL != "rtsp://192.168.1.51:554/h264" || updatedStreams[0].Username != "newu" {
+	if updatedCam.PreTriggerSec != 0 || updatedCam.PostTriggerSec != 0 || updatedCam.MotionStartDelayMs != 0 || updatedCam.FallbackMaxAgeSec != 0 {
+		t.Errorf("UpdateCamera overwrote intentional 0 values: %+v", updatedCam)
+	}
+	if len(updatedStreams) != 2 || updatedStreams[0].RTSPURL != "rtsp://192.168.1.51:554/h264" || updatedStreams[0].Username != "newu" {
 		t.Errorf("streams not updated: %+v", updatedStreams)
+	}
+	if updatedStreams[1].Username != "onlyuser" || updatedStreams[1].Password != "" {
+		t.Errorf("sub stream mixed explicit username with URL password: %+v", updatedStreams[1])
 	}
 
 	// Placeholder camera.
@@ -292,20 +340,26 @@ func TestCameraCRUDAndSoftRemovePurge(t *testing.T) {
 		t.Fatalf("MarkCameraRemoved: %v", err)
 	}
 
-	// ListCameras(false) excludes removed; ListCameras(true) includes it.
-	active, _, err := st.ListCameras(false)
+	// ListCameras(false) excludes removed; ListCameras(true) includes it and its streams.
+	active, activeStreams, err := st.ListCameras(false)
 	if err != nil {
 		t.Fatalf("ListCameras(false): %v", err)
 	}
 	if len(active) != 1 || active[0].ID != "legacy_cam" {
 		t.Errorf("ListCameras(false) = %+v, want only legacy_cam", active)
 	}
-	allCams, _, err := st.ListCameras(true)
+	if _, hasRemoved := activeStreams["front_door"]; hasRemoved {
+		t.Errorf("ListCameras(false) streamMap should not include removed camera front_door")
+	}
+	allCams, allStreams, err := st.ListCameras(true)
 	if err != nil {
 		t.Fatalf("ListCameras(true): %v", err)
 	}
 	if len(allCams) != 2 {
 		t.Errorf("ListCameras(true) len = %d, want 2", len(allCams))
+	}
+	if len(allStreams["front_door"]) != 2 {
+		t.Errorf("ListCameras(true) front_door streams = %d, want 2", len(allStreams["front_door"]))
 	}
 
 	// PurgeRemovedCameras keeps front_door while segment exists.
