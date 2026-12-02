@@ -60,7 +60,7 @@ func start(t *testing.T) (*server, *httptest.Server, *log) {
 		t.Fatal(err)
 	}
 	out := &log{}
-	s, err := newServer(file, 60, out)
+	s, err := newServer(file, 60, 10, -1, out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,6 +101,17 @@ func TestPageNamesTheVideoAndItsLength(t *testing.T) {
 	}
 	if !strings.Contains(string(body), "const EXPECT = 60;") {
 		t.Fatal("the page does not carry the file's length")
+	}
+	// The page works out which picture each seek must show from the frame
+	// rate, and fails a seek that takes longer than the ceiling.
+	if !strings.Contains(string(body), "const FPS = 10;") {
+		t.Fatal("the page does not carry the frame rate")
+	}
+	if !strings.Contains(string(body), "const SEEK_CEILING = 5000;") {
+		t.Fatal("the page does not carry the seek time ceiling")
+	}
+	if !strings.Contains(string(body), "const FIRST = -1;") {
+		t.Fatal("with no first number given, the page does not say so")
 	}
 	if status, _ = get(t, ts.URL+"/something-else", ""); status != http.StatusNotFound {
 		t.Fatalf("an unknown address returned %d, want 404", status)
@@ -161,7 +172,42 @@ func TestMarkAcceptsOnlyPost(t *testing.T) {
 }
 
 func TestMissingFileIsAnError(t *testing.T) {
-	if _, err := newServer(filepath.Join(t.TempDir(), "absent.mp4"), 60, io.Discard); err == nil {
+	if _, err := newServer(filepath.Join(t.TempDir(), "absent.mp4"), 60, 10, -1, io.Discard); err == nil {
 		t.Fatal("no error for a file that does not exist")
+	}
+}
+
+// When the number on the first picture is known from elsewhere, the page
+// checks it, so that a file shown a fixed number of pictures late fails.
+func TestPageCarriesTheFirstNumberWhenGiven(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "segment.mp4")
+	if err := os.WriteFile(file, content(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := newServer(file, 60, 10, 412, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+	_, body := get(t, ts.URL+"/", "")
+	if !strings.Contains(string(body), "const FIRST = 412;") {
+		t.Fatal("the page does not carry the first picture's number")
+	}
+}
+
+// Video is sent no faster than the cap, so a browser cannot hold the whole
+// file before its first seek and has to use the index to jump.
+func TestVideoIsSentNoFasterThanTheRate(t *testing.T) {
+	s, ts, _ := start(t)
+	s.rate = 2000 // bytes per second: the 1000-byte file takes half a second
+	began := time.Now()
+	status, body := get(t, ts.URL+s.videoPath(), "")
+	took := time.Since(began)
+	if status != http.StatusOK || len(body) != 1000 {
+		t.Fatalf("status %d, %d bytes", status, len(body))
+	}
+	if took < 450*time.Millisecond {
+		t.Fatalf("1000 bytes at 2000 per second arrived in %v", took)
 	}
 }

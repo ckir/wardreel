@@ -2,15 +2,31 @@
 // a browser can seek inside it, and logs what the browser asked for. It
 // answers an open question of the design and is not part of the product.
 //
-//	go run ./internal/tools/seekcheck <file.mp4> <seconds>
+//	go run ./internal/tools/seekcheck <file.mp4> <seconds> <pictures per second> [first number]
 //
-// <seconds> is how long the file lasts. The page seeks to four fixed places
-// in it, forwards and backwards, and records where the browser actually
-// lands. The places come from <seconds>, not from the length the browser
-// reports, because a browser that cannot index the file may report a length
-// of a second or two, or an infinite one. Each seek is given 20 seconds, so a
-// browser that can get there only by downloading everything before that
-// point has the chance to, and the log shows how much it downloaded.
+// The file must be made from a test clip whose pictures carry their own
+// numbers (testclip.MakeCoded). The page seeks to four fixed places in it,
+// forwards and backwards, reads back the number of the picture the browser
+// shows, and passes a seek only if it is the right picture and the seek took
+// no longer than a ceiling. The places come from <seconds>, not from the
+// length the browser reports, because a browser that cannot index the file
+// may report a length of a second or two, or an infinite one.
+//
+// A recording starts wherever the test camera's loop was, so the page reads
+// the number on the file's first picture and expects each later picture to
+// carry that number plus its place. Give [first number] whenever it is known
+// from elsewhere (for a recorder's file: the number on the first picture in
+// decode order, read by FFmpeg with the edit list ignored); without it a
+// file shown a fixed number of pictures late would pass.
+//
+// A browser that lands on the wrong picture, or one that takes seconds to
+// get there because it decodes from the start, used to pass this check: the
+// position the browser reports is not evidence of what it shows.
+//
+// Chrome and Edge do not load video in a window they consider hidden or
+// covered. Start them with --disable-backgrounding-occluded-windows,
+// --disable-renderer-backgrounding and --disable-background-media-suspend,
+// or keep the window in front.
 //
 // Use a file of realistic size: tens of megabytes. A browser that already
 // holds the whole file can seek inside it without any index, so a small file
@@ -34,7 +50,15 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+// defaultRate is how fast video is sent: 2 MB/s, about four times the bit
+// rate of the 1080p test clips. A browser on the same machine otherwise
+// fetches the whole file in seconds and seeks inside what it already holds,
+// which shows nothing about the file's index. Capped, it can reach a seek
+// point quickly only by asking for that part of the file.
+const defaultRate = 2 << 20
 
 const page = `<!doctype html>
 <meta charset="utf-8">
@@ -43,13 +67,42 @@ const page = `<!doctype html>
 <pre id="out">running...</pre>
 <script>
 const EXPECT = EXPECT_SECONDS;
+const FPS = FRAME_RATE;
+const FIRST = FIRST_NUMBER;   // number the first picture must carry; -1 when not given
 // Fractions of the file's real length to seek to, in this order: forwards
-// and backwards. They are chosen so that no two land on the same picture of
-// a short clip played in a loop.
+// and backwards.
 const TARGETS = [0.52, 0.11, 0.87, 0.27];
-const SEEK_LIMIT = 20000; // milliseconds allowed for one seek
+const SEEK_LIMIT = 20000;   // milliseconds a seek is waited for
+// A seek that takes longer than this fails even if it lands. Measured on
+// 60-second 1080p files (decision 0001): seeks in files with a keyframe
+// table took at most 2,246 ms; with an empty table, which makes the browser
+// decode from the start, Chrome and Edge took 7,959 ms or more.
+const SEEK_CEILING = 5000;
 const v = document.getElementById('v'), out = document.getElementById('out');
 const r = {userAgent: navigator.userAgent, seeks: []};
+
+// Every picture of a test clip carries its own number in a strip across the
+// top ninth of the picture: 16 cells of equal width, cell 0 always white,
+// cell 15 always black, cells 1 to 14 the bits of the number, lowest first.
+// The page reads the picture the browser is showing back from a canvas.
+const CELL = 8, canvas = document.createElement('canvas');
+canvas.width = 16 * CELL; canvas.height = CELL;
+const g = canvas.getContext('2d', {willReadFrequently: true});
+function shownPicture() {
+  g.drawImage(v, 0, 0, v.videoWidth, Math.floor(v.videoHeight / 9), 0, 0, canvas.width, canvas.height);
+  const d = g.getImageData(0, 0, canvas.width, canvas.height).data;
+  const cell = i => {   // mean brightness of the middle of cell i
+    let sum = 0, n = 0;
+    for (let y = 2; y < CELL - 2; y++) for (let x = i * CELL + 2; x < (i + 1) * CELL - 2; x++) {
+      const p = (y * canvas.width + x) * 4; sum += (d[p] + d[p + 1] + d[p + 2]) / 3; n++;
+    }
+    return sum / n;
+  };
+  if (!(cell(0) > 128 && cell(15) < 128)) return -1;   // no strip: not a test clip, or no picture
+  let n = 0;
+  for (let i = 1; i <= 14; i++) if (cell(i) > 128) n += 1 << (i - 1);
+  return n;
+}
 
 // mark tells the server what the page is about to do. The server prints it
 // with the amount of video sent so far. Each mark is awaited, so the server
@@ -87,28 +140,54 @@ async function run() {
   r.duration = String(v.duration);
   r.seekableEnd = String(seekableEnd());
   await mark('metadata: duration ' + v.duration + ' s, seekable to ' + seekableEnd() + ' s');
+  const last = Math.round(EXPECT * FPS) - 1;
+  // A recording starts wherever the test camera's loop happened to be, so
+  // the number on its first picture is read first and every later picture
+  // is expected to carry that number plus its place in the file. A file
+  // that contains the loop's restart fails, which is the right outcome:
+  // its numbers no longer say which picture is which.
+  v.currentTime = 0.5 / FPS;
+  if (!(await Promise.race([once('seeked').then(() => true), sleep(SEEK_LIMIT).then(() => false)]))) {
+    return done(false, 'the seek to the first picture did not finish');
+  }
+  const base = shownPicture();
+  r.base = base;
+  if (base < 0) return done(false, 'no picture number could be read on the first picture');
+  // Reading the base from the file alone would excuse a file whose every
+  // picture is shown a fixed number of places late (a wrong edit list). When
+  // the number the first picture must carry is known from elsewhere, it is
+  // checked.
+  if (FIRST >= 0 && base !== FIRST) {
+    return done(false, 'the first picture carries number ' + base + ', expected ' + FIRST);
+  }
+  await mark('first picture carries number ' + base);
   for (let i = 0; i < TARGETS.length; i++) {
     if (finished) return;
-    const want = EXPECT * TARGETS[i];
-    await mark('seek ' + (i + 1) + ': to ' + want.toFixed(1) + ' s');
+    // Aim at the middle of a picture, so that rounding cannot make the
+    // neighbouring picture the right answer.
+    const frame = Math.min(last, Math.max(0, Math.round(EXPECT * TARGETS[i] * FPS)));
+    const want = (frame + 0.5) / FPS;
+    await mark('seek ' + (i + 1) + ': to ' + want.toFixed(2) + ' s, picture ' + frame);
     const began = performance.now();
     v.currentTime = want;
     const finishedSeek = await Promise.race([once('seeked').then(() => true), sleep(SEEK_LIMIT).then(() => false)]);
     if (finished) return;
-    const s = {want: +want.toFixed(1), got: +v.currentTime.toFixed(1), readyState: v.readyState,
-               ms: Math.round(performance.now() - began), finished: finishedSeek};
-    // readyState 2 or more means the picture at the new position is available.
-    s.ok = finishedSeek && Math.abs(v.currentTime - want) < 1.5 && v.readyState >= 2;
+    const ms = Math.round(performance.now() - began);
+    const shown = finishedSeek ? shownPicture() : -1;
+    const s = {frame: frame, want: +want.toFixed(2), expected: base + frame, shown: shown, ms: ms, finished: finishedSeek, readyState: v.readyState};
+    s.ok = finishedSeek && shown === base + frame && ms <= SEEK_CEILING;
     r.seeks.push(s);
-    await mark('seeked ' + (i + 1) + ': ' + (finishedSeek ? 'at ' : 'NOT FINISHED after ' + SEEK_LIMIT / 1000 + ' s, at ') +
-               s.got + ' s, readyState ' + s.readyState + ', after ' + s.ms + ' ms');
+    await mark('seeked ' + (i + 1) + ': ' + (finishedSeek ? 'showing picture ' + shown : 'NOT FINISHED after ' + SEEK_LIMIT / 1000 + ' s') +
+               ', after ' + ms + ' ms');
     if (!s.ok) {
-      return done(false, 'seek ' + (i + 1) + ': asked for ' + s.want + ' s, ' +
-                  (finishedSeek ? 'landed at ' + s.got + ' s' : 'did not finish in ' + SEEK_LIMIT / 1000 + ' s') +
-                  ', readyState ' + s.readyState);
+      let why = 'did not finish in ' + SEEK_LIMIT / 1000 + ' s';
+      if (finishedSeek && shown < 0) why = 'no picture number could be read';
+      else if (finishedSeek && shown !== base + frame) why = 'showed number ' + shown;
+      else if (finishedSeek) why = 'took ' + ms + ' ms, over the ' + SEEK_CEILING + ' ms ceiling';
+      return done(false, 'seek ' + (i + 1) + ': asked for picture ' + frame + ' (number ' + (base + frame) + '), ' + why);
     }
   }
-  done(true, 'all ' + TARGETS.length + ' seeks landed and showed a picture');
+  done(true, 'all ' + TARGETS.length + ' seeks showed the right picture within ' + SEEK_CEILING + ' ms');
 }
 run();
 </script>
@@ -119,13 +198,19 @@ type server struct {
 	file   string
 	size   int64
 	expect float64 // the file's length in seconds
+	fps    float64 // pictures per second
+	first  int     // number the first picture must carry, or -1
 	token  string  // makes the video's address unique to this start
 	out    io.Writer
 	mu     sync.Mutex   // serialises lines written to out
 	sent   atomic.Int64 // video bytes written to browsers so far
+
+	// rate caps how fast each response sends video, in bytes per second;
+	// 0 means no cap. See defaultRate.
+	rate int64
 }
 
-func newServer(file string, expect float64, out io.Writer) (*server, error) {
+func newServer(file string, expect, fps float64, first int, out io.Writer) (*server, error) {
 	st, err := os.Stat(file)
 	if err != nil {
 		return nil, err
@@ -137,7 +222,7 @@ func newServer(file string, expect float64, out io.Writer) (*server, error) {
 	if _, err = rand.Read(b[:]); err != nil {
 		return nil, err
 	}
-	return &server{file: file, size: st.Size(), expect: expect, token: hex.EncodeToString(b[:]), out: out}, nil
+	return &server{file: file, size: st.Size(), expect: expect, fps: fps, first: first, token: hex.EncodeToString(b[:]), out: out}, nil
 }
 
 // videoPath is the address the video is served at for this start only.
@@ -157,6 +242,8 @@ type countingWriter struct {
 	total  *atomic.Int64
 	n      int64
 	status int
+	rate   int64 // bytes per second; 0 for no cap
+	began  time.Time
 }
 
 func (c *countingWriter) WriteHeader(status int) {
@@ -165,10 +252,30 @@ func (c *countingWriter) WriteHeader(status int) {
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
-	n, err := c.ResponseWriter.Write(p)
-	c.n += int64(n)
-	c.total.Add(int64(n))
-	return n, err
+	if c.rate <= 0 {
+		n, err := c.ResponseWriter.Write(p)
+		c.n += int64(n)
+		c.total.Add(int64(n))
+		return n, err
+	}
+	// Send in pieces of a twentieth of a second each, waiting whenever the
+	// response is ahead of the rate.
+	written := 0
+	for len(p) > 0 {
+		piece := min(int64(len(p)), max(c.rate/20, 1))
+		n, err := c.ResponseWriter.Write(p[:piece])
+		c.n += int64(n)
+		c.total.Add(int64(n))
+		written += n
+		if err != nil {
+			return written, err
+		}
+		p = p[piece:]
+		if ahead := time.Duration(c.n)*time.Second/time.Duration(c.rate) - time.Since(c.began); ahead > 0 {
+			time.Sleep(ahead)
+		}
+	}
+	return written, nil
 }
 
 func (s *server) handler() http.Handler {
@@ -182,11 +289,13 @@ func (s *server) handler() http.Handler {
 		html := strings.NewReplacer(
 			"VIDEO_URL", s.videoPath(),
 			"EXPECT_SECONDS", strconv.FormatFloat(s.expect, 'f', -1, 64),
+			"FRAME_RATE", strconv.FormatFloat(s.fps, 'f', -1, 64),
+			"FIRST_NUMBER", strconv.Itoa(s.first),
 		).Replace(page)
 		_, _ = io.WriteString(w, html)
 	})
 	mux.HandleFunc(s.videoPath(), func(w http.ResponseWriter, req *http.Request) {
-		cw := &countingWriter{ResponseWriter: w, total: &s.sent, status: http.StatusOK}
+		cw := &countingWriter{ResponseWriter: w, total: &s.sent, status: http.StatusOK, rate: s.rate, began: time.Now()}
 		http.ServeFile(cw, req, s.file) // ServeFile handles range requests
 		asked := req.Header.Get("Range")
 		if asked == "" {
@@ -208,25 +317,39 @@ func (s *server) handler() http.Handler {
 }
 
 func main() {
-	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: seekcheck <file.mp4> <seconds>")
+	const usage = "usage: seekcheck <file.mp4> <seconds> <pictures per second> [number on the first picture]"
+	if len(os.Args) != 4 && len(os.Args) != 5 {
+		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
 	}
 	expect, err := strconv.ParseFloat(os.Args[2], 64)
 	if err != nil || expect <= 0 {
-		fmt.Fprintln(os.Stderr, "usage: seekcheck <file.mp4> <seconds>   (seconds is how long the file lasts)")
+		fmt.Fprintln(os.Stderr, usage+"   (seconds is how long the file lasts)")
 		os.Exit(2)
+	}
+	fps, err := strconv.ParseFloat(os.Args[3], 64)
+	if err != nil || fps <= 0 {
+		fmt.Fprintln(os.Stderr, usage+"   (the frame rate of the test clip)")
+		os.Exit(2)
+	}
+	first := -1
+	if len(os.Args) == 5 {
+		if first, err = strconv.Atoi(os.Args[4]); err != nil || first < 0 {
+			fmt.Fprintln(os.Stderr, usage+"   (the number the file's first picture carries)")
+			os.Exit(2)
+		}
 	}
 	file, err := filepath.Abs(os.Args[1])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	s, err := newServer(file, expect, os.Stdout)
+	s, err := newServer(file, expect, fps, first, os.Stdout)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	s.rate = defaultRate
 	const addr = "127.0.0.1:8711"
 	fmt.Printf("serving %s (%d bytes)\n", file, s.size)
 	fmt.Println("open http://" + addr + "/ in each browser; the page title ends in PASS or FAIL, and the result is printed here")

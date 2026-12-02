@@ -739,6 +739,7 @@ lives; the table is what proves coverage.
 - Embedded libraries confirmed MIT on 2026-11-29: `bluenviron/gortsplib`, `bluenviron/mediacommon`,
   `pion/webrtc`. Every further dependency's licence is checked before it is added and recorded in the
   repository. Permissive licences (MIT, BSD, Apache-2.0, ISC) are acceptable; copyleft licences are not.
+- `abema/go-mp4` v1.7.4: MIT, checked on 2026-12-02. Used by tests only, as a second MP4 parser.
 - FFmpeg is a separate program the user installs. wardreel does not link, bundle or download it.
 - The name "wardreel" was checked against GitHub accounts, repository names and a web search on 2026-11-29.
   Trademark registers, domain names and package registries were not checked and should be before the first
