@@ -888,4 +888,12 @@ func TestWriterOpenPathAndCloseDiscard(t *testing.T) {
 	if _, err := os.Stat(discardPath); err != nil {
 		t.Fatalf("CloseDiscard deleted file (caller must delete): %v", err)
 	}
+
+	// Verify the writer can be cleanly reused after CloseDiscard.
+	w.Fallback = false
+	put(t, w, testParams(t), gop(media.ClockRate, 10))
+	closeWriter(t, w)
+	if len(*infos) != 1 || (*infos)[0].Fallback || (*infos)[0].Damaged {
+		t.Fatalf("post-CloseDiscard reuse info = %+v", *infos)
+	}
 }

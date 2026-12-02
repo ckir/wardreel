@@ -43,8 +43,10 @@ type Config struct {
 	PreTrigger   time.Duration
 	PostTrigger  time.Duration
 	LagBound     time.Duration
-	Writer       *segment.Writer
-	Now          func() time.Time
+	// Writer is required. Writer.OnClose must be configured before calling
+	// NewMachine because NewMachine wraps it to track open-segment state.
+	Writer *segment.Writer
+	Now    func() time.Time
 }
 
 // Status is a snapshot of a Machine's current recording state and metadata.
@@ -90,11 +92,14 @@ type Machine struct {
 	activeZones        map[string]bool
 	hasPostDeadline    bool
 	postDeadline       time.Duration
+	hasStaleDeadline   bool
+	staleDeadline      time.Duration
 	hasLastWritten     bool
 	lastWrittenArrival time.Duration
 }
 
 // NewMachine constructs and validates a per-camera recording Machine.
+// cfg.Writer.OnClose must already be set before calling NewMachine.
 func NewMachine(cfg Config) (*Machine, error) {
 	if cfg.Writer == nil {
 		return nil, fmt.Errorf("recorder: Writer is required")
@@ -149,6 +154,8 @@ func NewMachine(cfg Config) (*Machine, error) {
 		m.mu.Lock()
 		m.openPath = ""
 		m.openFallback = false
+		m.hasStaleDeadline = false
+		m.staleDeadline = 0
 		m.mu.Unlock()
 		if origOnClose != nil {
 			origOnClose(info)
@@ -169,11 +176,28 @@ func (m *Machine) OnMotionStart(zone string, eventStart time.Duration, buf *ring
 		m.mu.Unlock()
 		return nil
 	}
-	wasPostDeadline := m.hasPostDeadline
-	oldDeadline := m.postDeadline
+	var hasCheckDeadline bool
+	var checkDeadline time.Duration
+	switch {
+	case m.hasStaleDeadline && m.hasPostDeadline:
+		hasCheckDeadline = true
+		checkDeadline = min(m.staleDeadline, m.postDeadline)
+	case m.hasStaleDeadline:
+		hasCheckDeadline = true
+		checkDeadline = m.staleDeadline
+	case m.hasPostDeadline:
+		hasCheckDeadline = true
+		checkDeadline = m.postDeadline
+	}
 	m.activeZones[zone] = true
 	m.hasPostDeadline = false
+	m.hasStaleDeadline = false
+	m.staleDeadline = 0
 	if m.storagePaused || buf == nil {
+		if hasCheckDeadline && m.openPath != "" {
+			m.hasStaleDeadline = true
+			m.staleDeadline = checkDeadline
+		}
 		m.mu.Unlock()
 		return nil
 	}
@@ -195,14 +219,14 @@ func (m *Machine) OnMotionStart(zone string, eventStart time.Duration, buf *ring
 		if len(g.Units) > 0 && hasLast && g.Start() <= lastArrival {
 			continue
 		}
-		if wasPostDeadline {
+		if hasCheckDeadline {
 			// If OnMotionStart races ahead of OnGOP after post-trigger expired,
 			// close the stale segment before starting the new motion event.
-			if len(g.Units) > 0 && g.Start() >= oldDeadline {
+			if len(g.Units) > 0 && g.Start() >= checkDeadline {
 				closeErr = errors.Join(closeErr, m.writer.Close())
 				m.syncOpenState(false)
 			}
-			wasPostDeadline = false
+			hasCheckDeadline = false
 		}
 		if err := m.writeGOP(g, false); err != nil {
 			return errors.Join(closeErr, err)
@@ -211,6 +235,16 @@ func (m *Machine) OnMotionStart(zone string, eventStart time.Duration, buf *ring
 			lastArrival = g.Start()
 			hasLast = true
 		}
+	}
+	if hasCheckDeadline {
+		// No unwritten closed GOP was available yet; preserve the deadline so
+		// the next unwritten GOP arriving at OnGOP splits cleanly if expired.
+		m.mu.Lock()
+		if m.openPath != "" {
+			m.hasStaleDeadline = true
+			m.staleDeadline = checkDeadline
+		}
+		m.mu.Unlock()
 	}
 	return closeErr
 }
@@ -254,6 +288,14 @@ func (m *Machine) OnGOP(g ringbuf.GOP) error {
 	active := len(m.activeZones) > 0
 	hasPost := m.hasPostDeadline
 	postDeadline := m.postDeadline
+	wasStale := false
+	var staleDeadline time.Duration
+	if mode == ModeMotion && motionAvail && m.hasStaleDeadline {
+		wasStale = true
+		staleDeadline = m.staleDeadline
+		m.hasStaleDeadline = false
+		m.staleDeadline = 0
+	}
 	m.mu.Unlock()
 
 	if storagePaused {
@@ -305,6 +347,9 @@ func (m *Machine) OnGOP(g ringbuf.GOP) error {
 		closeErr = m.writer.Close()
 		m.writer.Fallback = false
 		m.syncOpenState(false)
+	} else if wasStale && len(g.Units) > 0 && g.Start() >= staleDeadline {
+		closeErr = m.writer.Close()
+		m.syncOpenState(false)
 	}
 	shouldRecord := active || (hasPost && len(g.Units) > 0 && g.Start() < postDeadline)
 	if shouldRecord {
@@ -344,6 +389,10 @@ func (m *Machine) syncOpenState(fallback bool) {
 	m.mu.Lock()
 	m.openPath = openPath
 	m.openFallback = open && fallback
+	if !open {
+		m.hasStaleDeadline = false
+		m.staleDeadline = 0
+	}
 	m.mu.Unlock()
 }
 
@@ -479,6 +528,9 @@ func (m *Machine) IsRecordingNormally() bool {
 
 // IsOpenSegment reports whether path matches the currently open segment file.
 func (m *Machine) IsOpenSegment(path string) bool {
+	if path == "" {
+		return false
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.openPath != "" && filepath.Clean(m.openPath) == filepath.Clean(path)

@@ -906,4 +906,67 @@ func TestRecorderSetLagBoundAndWriteErrorRecovery(t *testing.T) {
 	if got := closedSegmentGOPStarts(t, (*infos)[0]); !slices.Equal(got, []time.Duration{2 * time.Second, 4 * time.Second, 6 * time.Second, 8 * time.Second}) {
 		t.Fatalf("written GOPs before error = %v", got)
 	}
+	if m.IsOpenSegment("") {
+		t.Fatal("IsOpenSegment(\"\") should always be false")
+	}
+}
+
+func TestRecorderOnMotionStartPreservesStaleDeadline(t *testing.T) {
+	p := testParams(t)
+	buf := ringbuf.New(60*time.Second, 10<<20)
+	buf.SetParams(p)
+	// Push 0..10s: 0..8s are closed in buf, 10s is open in buf.
+	for sec := 0; sec <= 10; sec += 2 {
+		pushGOPUnits(buf, p, sec)
+	}
+	w, infos := newTestWriter(t)
+	m, err := NewMachine(Config{
+		Mode:        ModeMotion,
+		PreTrigger:  2 * time.Second,
+		PostTrigger: 5 * time.Second,
+		LagBound:    1 * time.Second,
+		Writer:      w,
+	})
+	if err != nil {
+		t.Fatalf("NewMachine failed: %v", err)
+	}
+	if m.IsOpenSegment("") {
+		t.Fatal("IsOpenSegment(\"\") = true when closed")
+	}
+
+	// Event A writes 0s..8s and stops at 5s -> postDeadline = 10s.
+	if err := m.OnMotionStart("zoneA", 4*time.Second, buf); err != nil {
+		t.Fatalf("OnMotionStart(eventA): %v", err)
+	}
+	m.OnMotionStop("zoneA", 5*time.Second)
+
+	// Event B triggers at 12s while GOP 10s is still open in buf.
+	// buf.Since(9s) only returns closed GOP 8s (already written), so no
+	// unwritten closed GOPs exist yet; Event A stays open with staleDeadline = 10s.
+	if err := m.OnMotionStart("zoneA", 12*time.Second, buf); err != nil {
+		t.Fatalf("OnMotionStart(eventB): %v", err)
+	}
+	if len(*infos) != 0 {
+		t.Fatalf("expected Event A segment to remain open until next GOP, got %d closed", len(*infos))
+	}
+
+	// Now GOP 10s closes and arrives at OnGOP: 10s >= 10s splits Event A and Event B.
+	if err := m.OnGOP(makeGOP(p, 10)); err != nil {
+		t.Fatalf("OnGOP(10s): %v", err)
+	}
+	if len(*infos) != 1 {
+		t.Fatalf("expected Event A segment closed at OnGOP(10s), got %d closed", len(*infos))
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(*infos) != 2 {
+		t.Fatalf("expected 2 separate segments, got %d", len(*infos))
+	}
+	if got := closedSegmentGOPStarts(t, (*infos)[0]); !slices.Equal(got, []time.Duration{0, 2 * time.Second, 4 * time.Second, 6 * time.Second, 8 * time.Second}) {
+		t.Fatalf("Event A GOPs = %v", got)
+	}
+	if got := closedSegmentGOPStarts(t, (*infos)[1]); !slices.Equal(got, []time.Duration{10 * time.Second}) {
+		t.Fatalf("Event B GOPs = %v", got)
+	}
 }
