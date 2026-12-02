@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/ckir/wardreel/internal/store"
 )
@@ -31,7 +32,7 @@ func validCoord(v float64) bool {
 // ParsePolygon parses a polygon from JSON in either [[x, y], ...] format or
 // fallback [{"x": ..., "y": ...}, ...] format.
 func ParsePolygon(pointsJSON string) ([]Point, error) {
-	var pairs [][]float64
+	var pairs [][]*float64
 	if err := json.Unmarshal([]byte(pointsJSON), &pairs); err == nil {
 		if len(pairs) < 3 {
 			return nil, fmt.Errorf("motion: polygon has %d vertices, want at least 3", len(pairs))
@@ -41,10 +42,13 @@ func ParsePolygon(pointsJSON string) ([]Point, error) {
 			if len(pair) != 2 {
 				return nil, fmt.Errorf("motion: vertex %d has %d coordinates, want 2", i, len(pair))
 			}
-			if !validCoord(pair[0]) || !validCoord(pair[1]) {
+			if pair[0] == nil || pair[1] == nil {
+				return nil, fmt.Errorf("motion: vertex %d missing x or y coordinate", i)
+			}
+			if !validCoord(*pair[0]) || !validCoord(*pair[1]) {
 				return nil, fmt.Errorf("motion: vertex %d has non-finite coordinate", i)
 			}
-			pts[i] = Point{X: pair[0], Y: pair[1]}
+			pts[i] = Point{X: *pair[0], Y: *pair[1]}
 		}
 		return pts, nil
 	}
@@ -101,6 +105,7 @@ type parsedIncludeZone struct {
 func validateAndParseZones(zones []store.Zone) ([]parsedIncludeZone, [][]Point, error) {
 	var includes []parsedIncludeZone
 	var excludes [][]Point
+	seenInclude := make(map[string]struct{})
 	for _, z := range zones {
 		switch z.Mode {
 		case "include", "exclude":
@@ -112,6 +117,13 @@ func validateAndParseZones(zones []store.Zone) ([]parsedIncludeZone, [][]Point, 
 			return nil, nil, fmt.Errorf("motion: zone %q: %w", z.Name, err)
 		}
 		if z.Mode == "include" {
+			if strings.TrimSpace(z.Name) == "" {
+				return nil, nil, errors.New("motion: include zone name must not be empty")
+			}
+			if _, dup := seenInclude[z.Name]; dup {
+				return nil, nil, fmt.Errorf("motion: duplicate include zone name %q", z.Name)
+			}
+			seenInclude[z.Name] = struct{}{}
 			includes = append(includes, parsedIncludeZone{name: z.Name, poly: poly})
 		} else {
 			excludes = append(excludes, poly)
@@ -124,8 +136,8 @@ func validateAndParseZones(zones []store.Zone) ([]parsedIncludeZone, [][]Point, 
 // for a width x height frame. If no include zones exist, a synthetic "all"
 // zone covering all non-excluded pixels is returned.
 func CompileZones(width, height int, zones []store.Zone) ([]CompiledZone, error) {
-	if width <= 0 || height <= 0 {
-		return nil, errors.New("motion: frame width and height must be positive")
+	if width <= 0 || height <= 0 || width > math.MaxInt/height {
+		return nil, errors.New("motion: invalid frame dimensions")
 	}
 	includes, excludes, err := validateAndParseZones(zones)
 	if err != nil {

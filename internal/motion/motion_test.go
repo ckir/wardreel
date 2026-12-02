@@ -1,7 +1,9 @@
 package motion
 
 import (
+	"math"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -102,17 +104,86 @@ func TestZoneMaskIncludeExcludeAndEmpty(t *testing.T) {
 		}
 	})
 
-	t.Run("invalid dimensions modes and polygons return error", func(t *testing.T) {
+	t.Run("diagonal triangle and concave L-shape polygons", func(t *testing.T) {
+		// Diagonal triangle: pixels where (x+0.5)/10 + (y+0.5)/10 < 1.0 (avoiding exact edge ambiguity via 0.95)
+		// Actually with [[0.0,0.0],[0.95,0.0],[0.0,0.95]], pixel centers are inside iff px/0.95 + py/0.95 < 1, i.e., px + py < 0.95.
+		triZones := []store.Zone{
+			{Name: "tri", PointsJSON: "[[0,0],[0.95,0],[0,0.95]]", Mode: "include"},
+		}
+		compiledTri, err := CompileZones(10, 10, triZones)
+		if err != nil {
+			t.Fatalf("CompileZones(tri) error: %v", err)
+		}
+		wantTri := make(map[int]bool)
+		for y := 0; y < 10; y++ {
+			py := (float64(y) + 0.5) / 10.0
+			for x := 0; x < 10; x++ {
+				px := (float64(x) + 0.5) / 10.0
+				if px+py < 0.95 {
+					wantTri[y*10+x] = true
+				}
+			}
+		}
+		if len(compiledTri[0].Pixels) != len(wantTri) {
+			t.Fatalf("tri len(Pixels) = %d, want %d", len(compiledTri[0].Pixels), len(wantTri))
+		}
+		for _, pix := range compiledTri[0].Pixels {
+			if !wantTri[pix] {
+				t.Fatalf("tri unexpectedly included pixel %d", pix)
+			}
+		}
+
+		// Concave L-shape: top bar x in [0,0.8), y in [0,0.4) plus left leg x in [0,0.4), y in [0.4,0.8).
+		lZones := []store.Zone{
+			{Name: "lshape", PointsJSON: "[[0,0],[0.8,0],[0.8,0.4],[0.4,0.4],[0.4,0.8],[0,0.8]]", Mode: "include"},
+		}
+		compiledL, err := CompileZones(10, 10, lZones)
+		if err != nil {
+			t.Fatalf("CompileZones(lshape) error: %v", err)
+		}
+		wantL := make(map[int]bool)
+		for y := 0; y < 10; y++ {
+			for x := 0; x < 10; x++ {
+				if (x < 8 && y < 4) || (x < 4 && y >= 4 && y < 8) {
+					wantL[y*10+x] = true
+				}
+			}
+		}
+		if len(compiledL[0].Pixels) != len(wantL) {
+			t.Fatalf("lshape len(Pixels) = %d, want %d", len(compiledL[0].Pixels), len(wantL))
+		}
+		for _, pix := range compiledL[0].Pixels {
+			if !wantL[pix] {
+				t.Fatalf("lshape unexpectedly included pixel %d (x=%d,y=%d)", pix, pix%10, pix/10)
+			}
+		}
+	})
+
+	t.Run("invalid dimensions modes names and polygons return error", func(t *testing.T) {
 		if _, err := CompileZones(0, 10, nil); err == nil {
 			t.Error("expected error for width=0")
 		}
 		if _, err := CompileZones(10, -5, nil); err == nil {
 			t.Error("expected error for height=-5")
 		}
+		if _, err := CompileZones(math.MaxInt, 2, nil); err == nil {
+			t.Error("expected error for integer overflow dimensions")
+		}
 		if _, err := CompileZones(10, 10, []store.Zone{
 			{Name: "bad_mode", PointsJSON: "[[0,0],[1,0],[1,1]]", Mode: "ignore"},
 		}); err == nil {
 			t.Error("expected error for invalid zone mode")
+		}
+		if _, err := CompileZones(10, 10, []store.Zone{
+			{Name: "", PointsJSON: "[[0,0],[1,0],[1,1]]", Mode: "include"},
+		}); err == nil {
+			t.Error("expected error for empty include zone name")
+		}
+		if _, err := CompileZones(10, 10, []store.Zone{
+			{Name: "dup", PointsJSON: "[[0,0],[0.5,0],[0.5,0.5]]", Mode: "include"},
+			{Name: "dup", PointsJSON: "[[0.5,0.5],[1,0.5],[1,1]]", Mode: "include"},
+		}); err == nil {
+			t.Error("expected error for duplicate include zone name")
 		}
 
 		badPolys := []string{
@@ -121,8 +192,10 @@ func TestZoneMaskIncludeExcludeAndEmpty(t *testing.T) {
 			"{not json",
 			"[[0,0],[1,0]]",
 			"[[0,0],[1,0],[1,1,2]]",
+			"[[0,0],[1,0],[1,null]]",
 			`[{"x":0,"y":0},{"x":1,"y":0}]`,
 			`[{"x":0,"y":0},{"x":1,"y":0},{"x":1}]`,
+			`[{"x":0,"y":0},{"x":1,"y":0},{"x":1,"y":null}]`,
 		}
 		for _, raw := range badPolys {
 			if _, err := ParsePolygon(raw); err == nil {
@@ -313,6 +386,61 @@ func TestDetectorGlobalChangeReset(t *testing.T) {
 			t.Fatalf("post-reset LastLevels[roi] = %v, want 0", lvl)
 		}
 	}
+
+	// Verify pendingSince was cleared by global reset using a fresh detector:
+	// prePending at t0+100ms, flash at t0+200ms, then local roi motion at t0+350ms,
+	// t0+500ms (<200ms after t0+350ms), and t0+550ms (>=200ms after t0+350ms).
+	det2, err := NewDetector(Config{
+		CameraID: "cam_global_pending",
+		Zones: []store.Zone{
+			{
+				Name:       "roi",
+				PointsJSON: "[[0,0],[0.5,0],[0.5,0.5],[0,0.5]]",
+				Mode:       "include",
+			},
+		},
+		StartDelay:         200 * time.Millisecond,
+		GlobalResetPercent: 80.0,
+	})
+	if err != nil {
+		t.Fatalf("NewDetector(det2): %v", err)
+	}
+	det2.Process(makeGrayFrame(10, 10, 20, t0))
+	pre2 := makeGrayFrame(10, 10, 20, t0.Add(100*time.Millisecond))
+	setRect(pre2, 0, 0, 2, 2, 180)
+	if evs := det2.Process(pre2); len(evs) != 0 {
+		t.Fatalf("pre2 emitted events: %+v", evs)
+	}
+	flash2 := makeGrayFrame(10, 10, 20, t0.Add(200*time.Millisecond))
+	setRect(flash2, 0, 0, 10, 9, 200) // 90% global reset
+	if evs := det2.Process(flash2); len(evs) != 0 {
+		t.Fatalf("flash2 emitted events: %+v", evs)
+	}
+
+	// Local roi motion relative to new background (200 -> 50 inside 2x2 of roi).
+	// If pendingSince had NOT been cleared, t0+350ms would be 250ms >= StartDelay.
+	tPost1 := t0.Add(350 * time.Millisecond)
+	post1 := makeGrayFrame(10, 10, 20, tPost1)
+	setRect(post1, 0, 0, 10, 9, 200)
+	setRect(post1, 0, 0, 2, 2, 50)
+	if evs := det2.Process(post1); len(evs) != 0 {
+		t.Fatalf("post1 at 150ms after flash should not emit (pending must reset on flash), got %+v", evs)
+	}
+
+	post2 := makeGrayFrame(10, 10, 20, t0.Add(500*time.Millisecond))
+	setRect(post2, 0, 0, 10, 9, 200)
+	setRect(post2, 0, 0, 2, 2, 50)
+	if evs := det2.Process(post2); len(evs) != 0 {
+		t.Fatalf("post2 at 150ms into new pending window should not emit, got %+v", evs)
+	}
+
+	post3 := makeGrayFrame(10, 10, 20, t0.Add(550*time.Millisecond))
+	setRect(post3, 0, 0, 10, 9, 200)
+	setRect(post3, 0, 0, 2, 2, 50)
+	evs := det2.Process(post3)
+	if len(evs) != 1 || evs[0].Kind != EventStart || !evs[0].Time.Equal(tPost1) {
+		t.Fatalf("expected EventStart stamped %v after full new StartDelay, got %+v", tPost1, evs)
+	}
 }
 
 func TestDetectorKeyframeOnlyImmediateStart(t *testing.T) {
@@ -436,6 +564,10 @@ func TestDetectorMultiZone(t *testing.T) {
 	if got := det.ActiveZones(); len(got) != 0 {
 		t.Errorf("ActiveZones() after Flush = %v, want empty", got)
 	}
+	flushedLevels := det.LastLevels()
+	if flushedLevels["left"] != 0 || flushedLevels["right"] != 0 {
+		t.Errorf("LastLevels() after Flush = %+v, want 0 for all zones", flushedLevels)
+	}
 	if again := det.Flush(tFlush.Add(time.Second)); len(again) != 0 {
 		t.Errorf("second Flush = %+v, want nil", again)
 	}
@@ -484,4 +616,128 @@ func TestDetectorDimensionChangeAndEmptyIncludeZone(t *testing.T) {
 	if evs := det.Process(makeGrayFrame(20, 20, 100, tResize.Add(time.Second))); len(evs) != 0 {
 		t.Fatalf("steady frame after resize emitted events: %+v", evs)
 	}
+}
+
+func TestDetectorConfigNaNInfAndBoundaries(t *testing.T) {
+	// Duplicate and empty include zone names fail fast in NewDetector.
+	if _, err := NewDetector(Config{
+		CameraID: "cam_dup",
+		Zones: []store.Zone{
+			{Name: "a", PointsJSON: "[[0,0],[0.5,0],[0.5,0.5]]", Mode: "include"},
+			{Name: "a", PointsJSON: "[[0.5,0.5],[1,0.5],[1,1]]", Mode: "include"},
+		},
+	}); err == nil {
+		t.Fatal("NewDetector expected error for duplicate include zone name")
+	}
+	if _, err := NewDetector(Config{
+		CameraID: "cam_empty_name",
+		Zones: []store.Zone{
+			{Name: " ", PointsJSON: "[[0,0],[0.5,0],[0.5,0.5]]", Mode: "include"},
+		},
+	}); err == nil {
+		t.Fatal("NewDetector expected error for empty include zone name")
+	}
+
+	// NaN and Inf float fields fall back to sane defaults instead of disabling detection.
+	detNaN, err := NewDetector(Config{
+		CameraID:           "cam_nan",
+		PixelThreshold:     25,
+		ZonePercent:        math.NaN(),
+		BGWeight:           math.NaN(),
+		GlobalResetPercent: math.Inf(1),
+		KeyframeOnly:       true,
+	})
+	if err != nil {
+		t.Fatalf("NewDetector(NaN/Inf): %v", err)
+	}
+	t0 := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	detNaN.Process(makeGrayFrame(10, 10, 50, t0))
+
+	// Exact PixelThreshold boundary (diff == 25) must NOT trigger; diff == 26 MUST trigger.
+	exactThresh := makeGrayFrame(10, 10, 50, t0.Add(100*time.Millisecond))
+	setRect(exactThresh, 0, 0, 10, 2, 75) // 20% at diff == 25
+	if evs := detNaN.Process(exactThresh); len(evs) != 0 {
+		t.Fatalf("diff == PixelThreshold should not trigger, got %+v", evs)
+	}
+	overThresh := makeGrayFrame(10, 10, 50, t0.Add(200*time.Millisecond))
+	setRect(overThresh, 0, 2, 10, 4, 76) // fresh region still at bg=50 -> diff == 26 > 25
+	if evs := detNaN.Process(overThresh); len(evs) != 1 || evs[0].Kind != EventStart {
+		t.Fatalf("diff == PixelThreshold+1 should trigger EventStart, got %+v", evs)
+	}
+
+	// GlobalResetPercent boundary: exact 80.0% does NOT reset (emits EventStart); 81.0% (>80.0%) resets.
+	detBound, err := NewDetector(Config{
+		CameraID:           "cam_bound",
+		PixelThreshold:     25,
+		ZonePercent:        1.0,
+		BGWeight:           math.Inf(-1),
+		GlobalResetPercent: 80.0,
+		KeyframeOnly:       true,
+	})
+	if err != nil {
+		t.Fatalf("NewDetector(boundary): %v", err)
+	}
+	detBound.Process(makeGrayFrame(10, 10, 30, t0))
+	exactGlobal := makeGrayFrame(10, 10, 30, t0.Add(100*time.Millisecond))
+	setRect(exactGlobal, 0, 0, 10, 8, 120) // 80/100 = 80.0%, NOT > 80.0
+	if evs := detBound.Process(exactGlobal); len(evs) != 1 || evs[0].Kind != EventStart {
+		t.Fatalf("exact 80.0%% should not trigger global reset, got %+v", evs)
+	}
+	detBound.Flush(t0.Add(200 * time.Millisecond))
+
+	detOver, err := NewDetector(Config{
+		CameraID:           "cam_over",
+		PixelThreshold:     25,
+		ZonePercent:        1.0,
+		GlobalResetPercent: 80.0,
+		KeyframeOnly:       true,
+	})
+	if err != nil {
+		t.Fatalf("NewDetector(over): %v", err)
+	}
+	detOver.Process(makeGrayFrame(10, 10, 30, t0))
+	overGlobal := makeGrayFrame(10, 10, 30, t0.Add(100*time.Millisecond))
+	setRect(overGlobal, 0, 0, 10, 8, 120)
+	overGlobal.Gray[80] = 120 // 81/100 = 81.0% > 80.0
+	if evs := detOver.Process(overGlobal); len(evs) != 0 {
+		t.Fatalf("81.0%% (>80.0%%) should trigger global reset with no events, got %+v", evs)
+	}
+}
+
+func TestDetectorConcurrentRace(t *testing.T) {
+	det, err := NewDetector(Config{
+		CameraID: "cam_race",
+		Zones: []store.Zone{
+			{Name: "z1", PointsJSON: "[[0,0],[0.5,0],[0.5,1],[0,1]]", Mode: "include"},
+			{Name: "z2", PointsJSON: "[[0.5,0],[1,0],[1,1],[0.5,1]]", Mode: "include"},
+		},
+		StartDelay: 50 * time.Millisecond,
+		StopQuiet:  100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewDetector: %v", err)
+	}
+
+	t0 := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				ts := t0.Add(time.Duration(i*30) * time.Millisecond)
+				f := makeGrayFrame(16, 16, 40, ts)
+				if (i+id)%3 == 0 {
+					setRect(f, 0, 0, 6, 8, 180)
+				}
+				det.Process(f)
+				_ = det.ActiveZones()
+				_ = det.LastLevels()
+				if i%15 == 0 {
+					det.Flush(ts)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }

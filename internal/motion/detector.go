@@ -79,6 +79,15 @@ type Detector struct {
 	lastLevels map[string]float64
 }
 
+const (
+	defaultPixelThreshold     = 25
+	defaultZonePercent        = 1.0
+	defaultBGWeight           = 0.05
+	defaultGlobalResetPercent = 80.0
+	defaultStartDelay         = 500 * time.Millisecond
+	defaultStopQuiet          = 5 * time.Second
+)
+
 // NewDetector validates zone configuration, applies defaults to zero-valued
 // fields, and returns an initialized Detector.
 func NewDetector(cfg Config) (*Detector, error) {
@@ -87,24 +96,24 @@ func NewDetector(cfg Config) (*Detector, error) {
 	}
 	cfg.Zones = slices.Clone(cfg.Zones)
 	if cfg.PixelThreshold <= 0 {
-		cfg.PixelThreshold = 25
+		cfg.PixelThreshold = defaultPixelThreshold
 	} else if cfg.PixelThreshold > 255 {
 		cfg.PixelThreshold = 255
 	}
-	if cfg.ZonePercent <= 0 {
-		cfg.ZonePercent = 1.0
+	if !(cfg.ZonePercent > 0) || math.IsInf(cfg.ZonePercent, 0) {
+		cfg.ZonePercent = defaultZonePercent
 	}
-	if cfg.BGWeight <= 0 || cfg.BGWeight > 1 {
-		cfg.BGWeight = 0.05
+	if !(cfg.BGWeight > 0 && cfg.BGWeight <= 1) {
+		cfg.BGWeight = defaultBGWeight
 	}
-	if cfg.GlobalResetPercent <= 0 {
-		cfg.GlobalResetPercent = 80.0
+	if !(cfg.GlobalResetPercent > 0) || math.IsInf(cfg.GlobalResetPercent, 0) {
+		cfg.GlobalResetPercent = defaultGlobalResetPercent
 	}
 	if cfg.StartDelay <= 0 {
-		cfg.StartDelay = 500 * time.Millisecond
+		cfg.StartDelay = defaultStartDelay
 	}
 	if cfg.StopQuiet <= 0 {
-		cfg.StopQuiet = 5 * time.Second
+		cfg.StopQuiet = defaultStopQuiet
 	}
 
 	return &Detector{
@@ -116,7 +125,7 @@ func NewDetector(cfg Config) (*Detector, error) {
 // Process analyzes one decoded greyscale frame and returns any motion start/stop
 // events triggered by it.
 func (d *Detector) Process(frame framesource.Frame) []Event {
-	if frame.Width <= 0 || frame.Height <= 0 {
+	if frame.Width <= 0 || frame.Height <= 0 || frame.Width > math.MaxInt/frame.Height {
 		return nil
 	}
 	totalPixels := frame.Width * frame.Height
@@ -128,28 +137,7 @@ func (d *Detector) Process(frame framesource.Frame) []Event {
 	defer d.mu.Unlock()
 
 	if d.bg == nil || d.width != frame.Width || d.height != frame.Height {
-		var flushed []Event
-		if d.bg != nil {
-			flushed = d.flushLocked(frame.Arrival)
-		}
-		compiled, err := CompileZones(frame.Width, frame.Height, d.cfg.Zones)
-		if err != nil {
-			return flushed
-		}
-		d.width = frame.Width
-		d.height = frame.Height
-		d.zones = compiled
-		d.states = make([]zoneState, len(compiled))
-		d.lastLevels = make(map[string]float64, len(compiled))
-		for _, z := range compiled {
-			d.lastLevels[z.Name] = 0
-		}
-		d.bg = make([]float32, totalPixels)
-		d.changedBuf = make([]bool, totalPixels)
-		for i := 0; i < totalPixels; i++ {
-			d.bg[i] = float32(frame.Gray[i])
-		}
-		return flushed
+		return d.initOrResizeLocked(frame, totalPixels)
 	}
 
 	thresh := float64(d.cfg.PixelThreshold)
@@ -172,8 +160,8 @@ func (d *Detector) Process(frame framesource.Frame) []Event {
 			d.states[i].pending = false
 			d.states[i].pendingPeak = 0
 		}
-		for _, z := range d.zones {
-			d.lastLevels[z.Name] = 0
+		for idx := range d.zones {
+			d.lastLevels[d.zones[idx].Name] = 0
 		}
 		return nil
 	}
@@ -185,95 +173,127 @@ func (d *Detector) Process(frame framesource.Frame) []Event {
 	}
 
 	var events []Event
-	for idx, z := range d.zones {
-		var score float64
-		var exceeded bool
-		if len(z.Pixels) > 0 {
-			changedInZone := 0
-			for _, pix := range z.Pixels {
-				if d.changedBuf[pix] {
-					changedInZone++
-				}
-			}
-			score = float64(changedInZone) * 100.0 / float64(len(z.Pixels))
-			exceeded = changedInZone > 0 && score >= d.cfg.ZonePercent
-		}
-		d.lastLevels[z.Name] = score
-
-		st := &d.states[idx]
-		if !st.active {
-			if exceeded {
-				if d.cfg.KeyframeOnly {
-					st.active = true
-					st.pending = false
-					st.pendingPeak = 0
-					st.activePeak = score
-					st.inQuiet = false
-					events = append(events, Event{
-						Kind:      EventStart,
-						CameraID:  d.cfg.CameraID,
-						ZoneName:  z.Name,
-						Time:      frame.Arrival,
-						PeakScore: score,
-					})
-				} else {
-					if !st.pending {
-						st.pending = true
-						st.pendingSince = frame.Arrival
-						st.pendingPeak = score
-					} else if score > st.pendingPeak {
-						st.pendingPeak = score
-					}
-					if frame.Arrival.Sub(st.pendingSince) >= d.cfg.StartDelay {
-						st.active = true
-						st.pending = false
-						st.activePeak = st.pendingPeak
-						st.pendingPeak = 0
-						st.inQuiet = false
-						events = append(events, Event{
-							Kind:      EventStart,
-							CameraID:  d.cfg.CameraID,
-							ZoneName:  z.Name,
-							Time:      st.pendingSince,
-							PeakScore: st.activePeak,
-						})
-					}
-				}
-			} else {
-				st.pending = false
-				st.pendingPeak = 0
-			}
-			continue
-		}
-
-		// Zone is currently active.
-		if exceeded {
-			st.inQuiet = false
-			if score > st.activePeak {
-				st.activePeak = score
-			}
-		} else {
-			if !st.inQuiet {
-				st.inQuiet = true
-				st.quietSince = frame.Arrival
-			}
-			if frame.Arrival.Sub(st.quietSince) >= d.cfg.StopQuiet {
-				st.active = false
-				st.inQuiet = false
-				peak := st.activePeak
-				st.activePeak = 0
-				events = append(events, Event{
-					Kind:      EventStop,
-					CameraID:  d.cfg.CameraID,
-					ZoneName:  z.Name,
-					Time:      frame.Arrival,
-					PeakScore: peak,
-				})
-			}
+	for idx := range d.zones {
+		if ev, ok := d.stepZoneLocked(idx, frame.Arrival); ok {
+			events = append(events, ev)
 		}
 	}
 
 	return events
+}
+
+func (d *Detector) initOrResizeLocked(frame framesource.Frame, totalPixels int) []Event {
+	var flushed []Event
+	if d.bg != nil {
+		flushed = d.flushLocked(frame.Arrival)
+	}
+	compiled, err := CompileZones(frame.Width, frame.Height, d.cfg.Zones)
+	if err != nil {
+		return flushed
+	}
+	d.width = frame.Width
+	d.height = frame.Height
+	d.zones = compiled
+	d.states = make([]zoneState, len(compiled))
+	d.lastLevels = make(map[string]float64, len(compiled))
+	for idx := range compiled {
+		d.lastLevels[compiled[idx].Name] = 0
+	}
+	d.bg = make([]float32, totalPixels)
+	d.changedBuf = make([]bool, totalPixels)
+	for i := 0; i < totalPixels; i++ {
+		d.bg[i] = float32(frame.Gray[i])
+	}
+	return flushed
+}
+
+func (d *Detector) stepZoneLocked(idx int, arrival time.Time) (Event, bool) {
+	z := &d.zones[idx]
+	var score float64
+	var exceeded bool
+	if len(z.Pixels) > 0 {
+		changedInZone := 0
+		for _, pix := range z.Pixels {
+			if d.changedBuf[pix] {
+				changedInZone++
+			}
+		}
+		score = float64(changedInZone) * 100.0 / float64(len(z.Pixels))
+		exceeded = changedInZone > 0 && score >= d.cfg.ZonePercent
+	}
+	d.lastLevels[z.Name] = score
+
+	st := &d.states[idx]
+	if !st.active {
+		if !exceeded {
+			st.pending = false
+			st.pendingPeak = 0
+			return Event{}, false
+		}
+		if d.cfg.KeyframeOnly {
+			st.active = true
+			st.pending = false
+			st.pendingPeak = 0
+			st.activePeak = score
+			st.inQuiet = false
+			return Event{
+				Kind:      EventStart,
+				CameraID:  d.cfg.CameraID,
+				ZoneName:  z.Name,
+				Time:      arrival,
+				PeakScore: score,
+			}, true
+		}
+		if !st.pending {
+			st.pending = true
+			st.pendingSince = arrival
+			st.pendingPeak = score
+		} else if score > st.pendingPeak {
+			st.pendingPeak = score
+		}
+		if arrival.Sub(st.pendingSince) >= d.cfg.StartDelay {
+			st.active = true
+			st.pending = false
+			st.activePeak = st.pendingPeak
+			st.pendingPeak = 0
+			st.inQuiet = false
+			return Event{
+				Kind:      EventStart,
+				CameraID:  d.cfg.CameraID,
+				ZoneName:  z.Name,
+				Time:      st.pendingSince,
+				PeakScore: st.activePeak,
+			}, true
+		}
+		return Event{}, false
+	}
+
+	if exceeded {
+		st.inQuiet = false
+		if score > st.activePeak {
+			st.activePeak = score
+		}
+		return Event{}, false
+	}
+
+	if !st.inQuiet {
+		st.inQuiet = true
+		st.quietSince = arrival
+	}
+	if arrival.Sub(st.quietSince) >= d.cfg.StopQuiet {
+		st.active = false
+		st.inQuiet = false
+		peak := st.activePeak
+		st.activePeak = 0
+		return Event{
+			Kind:      EventStop,
+			CameraID:  d.cfg.CameraID,
+			ZoneName:  z.Name,
+			Time:      arrival,
+			PeakScore: peak,
+		}, true
+	}
+	return Event{}, false
 }
 
 // Flush emits EventStop at now for all currently active zones and resets all
@@ -286,17 +306,19 @@ func (d *Detector) Flush(now time.Time) []Event {
 
 func (d *Detector) flushLocked(now time.Time) []Event {
 	var events []Event
-	for i, z := range d.zones {
-		if d.states[i].active {
+	for idx := range d.zones {
+		z := &d.zones[idx]
+		if d.states[idx].active {
 			events = append(events, Event{
 				Kind:      EventStop,
 				CameraID:  d.cfg.CameraID,
 				ZoneName:  z.Name,
 				Time:      now,
-				PeakScore: d.states[i].activePeak,
+				PeakScore: d.states[idx].activePeak,
 			})
 		}
-		d.states[i] = zoneState{}
+		d.states[idx] = zoneState{}
+		d.lastLevels[z.Name] = 0
 	}
 	return events
 }
@@ -307,9 +329,9 @@ func (d *Detector) ActiveZones() []string {
 	defer d.mu.Unlock()
 
 	var out []string
-	for i, z := range d.zones {
-		if d.states[i].active {
-			out = append(out, z.Name)
+	for idx := range d.zones {
+		if d.states[idx].active {
+			out = append(out, d.zones[idx].Name)
 		}
 	}
 	sort.Strings(out)
