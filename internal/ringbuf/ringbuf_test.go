@@ -1,6 +1,7 @@
 package ringbuf
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -194,5 +195,152 @@ func TestByteCapKeepsExactlyOneClosedGroup(t *testing.T) {
 	pushGroups(b, 0, 2, 30) // 60 bytes per group: one closed and one open exceed the cap
 	if s := b.Stats(); s.Groups != 1 || s.Bytes != 120 {
 		t.Fatalf("one closed group and the open one: %d closed groups, %d bytes; want 1 and 120", s.Groups, s.Bytes)
+	}
+}
+
+func TestRingbufUnitSubscribeAndSlowConsumerDrop(t *testing.T) {
+	b := New(time.Hour, 1<<20)
+	p := media.Params{Codec: media.H264, SPS: []byte{1}, PPS: []byte{2}}
+	b.SetParams(p)
+
+	fastCh, fastCancel := b.SubscribeUnits(8)
+	defer fastCancel()
+	slowCh, slowCancel := b.SubscribeUnits(1)
+	defer slowCancel()
+
+	// Pre-keyframe units must be ignored.
+	b.Push(unit(100, false, 10))
+	b.Push(unit(200, false, 10))
+	select {
+	case ev := <-fastCh:
+		t.Fatalf("unexpected pre-keyframe unit event: %+v", ev)
+	default:
+	}
+
+	// Push 4 units starting with a keyframe; slowCh has depth 1 and is never read.
+	pushed := []media.Unit{
+		unit(1000, true, 10),
+		unit(1500, false, 10),
+		unit(2000, true, 10),
+		unit(2500, false, 10),
+	}
+	done := make(chan struct{})
+	go func() {
+		for _, u := range pushed {
+			b.Push(u)
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Push blocked on slow unit subscriber")
+	}
+
+	// Fast subscriber receives every unit stamped with Params.
+	for i, want := range pushed {
+		select {
+		case got := <-fastCh:
+			if !got.Params.Equal(p) {
+				t.Fatalf("unit %d: params mismatch", i)
+			}
+			if got.Unit.Arrival != want.Arrival || got.Unit.Keyframe != want.Keyframe {
+				t.Fatalf("unit %d: got arrival=%v key=%v, want arrival=%v key=%v",
+					i, got.Unit.Arrival, got.Unit.Keyframe, want.Arrival, want.Keyframe)
+			}
+		default:
+			t.Fatalf("unit %d: missing from fast subscriber", i)
+		}
+	}
+
+	// Slow subscriber buffered 1 unit and dropped 3.
+	if s := b.Stats(); s.UnitDropped != 3 {
+		t.Fatalf("UnitDropped = %d, want 3", s.UnitDropped)
+	}
+
+	// Cancel is idempotent and closes the channel.
+	slowCancel()
+	slowCancel()
+	// Drain the 1 buffered item then verify closed.
+	<-slowCh
+	if _, ok := <-slowCh; ok {
+		t.Fatal("slow unit channel still open after cancel")
+	}
+}
+
+func TestRingbufLatestKeyframeAndInterval(t *testing.T) {
+	b := New(time.Hour, 1<<20)
+	p := media.Params{Codec: media.H264, SPS: []byte{7}, PPS: []byte{8}}
+	b.SetParams(p)
+
+	if _, _, ok := b.LatestKeyframe(); ok {
+		t.Fatal("LatestKeyframe() = true before any keyframe")
+	}
+	if _, ok := b.KeyframeInterval(); ok {
+		t.Fatal("KeyframeInterval() = true before any keyframe")
+	}
+
+	// Non-keyframe before first keyframe does not change state.
+	b.Push(unit(500, false, 10))
+	if _, _, ok := b.LatestKeyframe(); ok {
+		t.Fatal("LatestKeyframe() = true after non-keyframe")
+	}
+
+	// 1st keyframe at t=1s.
+	kf1 := unit(1000, true, 10)
+	b.Push(kf1)
+	b.Push(unit(1500, false, 10))
+	gotP, gotU, ok := b.LatestKeyframe()
+	if !ok || !gotP.Equal(p) || gotU.Arrival != kf1.Arrival {
+		t.Fatalf("after 1st keyframe: ok=%v arrival=%v, want true and %v", ok, gotU.Arrival, kf1.Arrival)
+	}
+	if _, ok := b.KeyframeInterval(); ok {
+		t.Fatal("KeyframeInterval() = true after only 1 keyframe")
+	}
+
+	// 2nd keyframe at t=3s -> interval 2s.
+	kf2 := unit(3000, true, 10)
+	b.Push(kf2)
+	gotP, gotU, ok = b.LatestKeyframe()
+	if !ok || !gotP.Equal(p) || gotU.Arrival != kf2.Arrival {
+		t.Fatalf("after 2nd keyframe: ok=%v arrival=%v, want true and %v", ok, gotU.Arrival, kf2.Arrival)
+	}
+	if iv, ok := b.KeyframeInterval(); !ok || iv != 2*time.Second {
+		t.Fatalf("KeyframeInterval() = %v, %v; want 2s, true", iv, ok)
+	}
+
+	// 3rd keyframe at t=6s -> interval 3s.
+	kf3 := unit(6000, true, 10)
+	b.Push(kf3)
+	if iv, ok := b.KeyframeInterval(); !ok || iv != 3*time.Second {
+		t.Fatalf("KeyframeInterval() = %v, %v; want 3s, true", iv, ok)
+	}
+
+	// Still available after Flush().
+	b.Flush()
+	if _, gotU, ok := b.LatestKeyframe(); !ok || gotU.Arrival != kf3.Arrival {
+		t.Fatalf("after Flush: ok=%v arrival=%v, want true and %v", ok, gotU.Arrival, kf3.Arrival)
+	}
+}
+
+func TestValidateBufferSpan(t *testing.T) {
+	pre := 5 * time.Second
+	delay := 2 * time.Second
+	lag := 3 * time.Second
+	min := pre + delay + lag // 10s
+
+	if err := ValidateBufferSpan(min, pre, delay, lag); err != nil {
+		t.Fatalf("exact minimum span rejected: %v", err)
+	}
+	if err := ValidateBufferSpan(min+time.Second, pre, delay, lag); err != nil {
+		t.Fatalf("larger span rejected: %v", err)
+	}
+	err := ValidateBufferSpan(min-time.Millisecond, pre, delay, lag)
+	if err == nil {
+		t.Fatal("span below minimum accepted, want error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, (min - time.Millisecond).String()) || !strings.Contains(msg, min.String()) {
+		t.Fatalf("error %q should name configured span %s and required minimum %s", msg, min-time.Millisecond, min)
 	}
 }

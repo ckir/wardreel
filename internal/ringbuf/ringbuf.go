@@ -3,6 +3,7 @@
 package ringbuf
 
 import (
+	"fmt"
 	"sync"
 	"time"
 
@@ -28,36 +29,57 @@ type GOP struct {
 // Start is the arrival time of the group's keyframe.
 func (g GOP) Start() time.Duration { return g.Units[0].Arrival }
 
+// UnitEvent is one live video unit delivered to unit subscribers, stamped
+// with the stream parameter sets active when it arrived.
+type UnitEvent struct {
+	Params media.Params
+	Unit   media.Unit
+}
+
 // Stats describes the buffer's current contents.
 type Stats struct {
-	Groups  int           // closed groups held
-	Bytes   int           // bytes held, open group included
-	Span    time.Duration // arrival time covered, open group included
-	CapHit  bool          // the byte cap forced a drop below the wanted span
-	Dropped uint64        // groups not delivered to a slow subscriber
-	Aborted uint64        // open groups discarded because one group alone exceeded the byte cap
+	Groups      int           // closed groups held
+	Bytes       int           // bytes held, open group included
+	Span        time.Duration // arrival time covered, open group included
+	CapHit      bool          // the byte cap forced a drop below the wanted span
+	Dropped     uint64        // groups not delivered to a slow subscriber
+	UnitDropped uint64        // units not delivered to a slow unit subscriber
+	Aborted     uint64        // open groups discarded because one group alone exceeded the byte cap
 }
 
 // Buffer is safe for one writer and any number of readers.
 type Buffer struct {
-	mu          sync.Mutex
-	maxSpan     time.Duration
-	maxBytes    int
-	params      media.Params
-	audioParams media.AudioParams
-	closed      []GOP
-	open        *GOP
-	bytes       int
-	capHit      bool
-	dropped     uint64
-	aborted     uint64
-	subs        map[int]chan GOP
-	nextSub     int
+	mu                  sync.Mutex
+	maxSpan             time.Duration
+	maxBytes            int
+	params              media.Params
+	audioParams         media.AudioParams
+	closed              []GOP
+	open                *GOP
+	bytes               int
+	capHit              bool
+	dropped             uint64
+	unitDropped         uint64
+	aborted             uint64
+	subs                map[int]chan GOP
+	unitSubs            map[int]chan UnitEvent
+	nextSub             int
+	latestKeyframe      media.Unit
+	latestKeyframeParam media.Params
+	hasLatestKeyframe   bool
+	lastKeyframeArrival time.Duration
+	keyframeInterval    time.Duration
+	hasKeyframeInterval bool
 }
 
 // New returns a buffer that keeps at least maxSpan of video and at most maxBytes.
 func New(maxSpan time.Duration, maxBytes int) *Buffer {
-	return &Buffer{maxSpan: maxSpan, maxBytes: maxBytes, subs: map[int]chan GOP{}}
+	return &Buffer{
+		maxSpan:  maxSpan,
+		maxBytes: maxBytes,
+		subs:     map[int]chan GOP{},
+		unitSubs: map[int]chan UnitEvent{},
+	}
 }
 
 // SetParams records the parameter sets stamped onto every group that starts afterwards.
@@ -100,6 +122,14 @@ func (b *Buffer) Push(u media.Unit) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if u.Keyframe {
+		if b.hasLatestKeyframe && u.Arrival > b.lastKeyframeArrival {
+			b.keyframeInterval = u.Arrival - b.lastKeyframeArrival
+			b.hasKeyframeInterval = true
+		}
+		b.latestKeyframe = u
+		b.latestKeyframeParam = b.params
+		b.lastKeyframeArrival = u.Arrival
+		b.hasLatestKeyframe = true
 		b.closeOpen(&u)
 		b.open = &GOP{Params: b.params, AudioParams: b.audioParams}
 	}
@@ -120,6 +150,16 @@ func (b *Buffer) Push(u media.Unit) {
 		return
 	}
 	b.evict()
+	if len(b.unitSubs) > 0 {
+		ev := UnitEvent{Params: b.params, Unit: u}
+		for _, ch := range b.unitSubs {
+			select {
+			case ch <- ev:
+			default:
+				b.unitDropped++
+			}
+		}
+	}
 }
 
 // Flush closes the open group, for use when the stream ends.
@@ -220,6 +260,61 @@ func (b *Buffer) Subscribe(depth int) (<-chan GOP, func()) {
 	}
 }
 
+// SubscribeUnits returns a channel that receives every video unit pushed to the
+// buffer once an open group exists, stamped with the active parameter sets.
+// A subscriber that falls more than depth units behind loses units; the loss is
+// counted in Stats.UnitDropped and never blocks Push. Call cancel to stop.
+func (b *Buffer) SubscribeUnits(depth int) (<-chan UnitEvent, func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	id := b.nextSub
+	b.nextSub++
+	ch := make(chan UnitEvent, max(1, depth))
+	b.unitSubs[id] = ch
+	return ch, func() {
+		b.mu.Lock()
+		if _, ok := b.unitSubs[id]; ok {
+			delete(b.unitSubs, id)
+			close(ch)
+		}
+		b.mu.Unlock()
+	}
+}
+
+// LatestKeyframe returns the most recently pushed keyframe and its parameter
+// sets, or zero values and false if no keyframe has been pushed yet.
+func (b *Buffer) LatestKeyframe() (media.Params, media.Unit, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.hasLatestKeyframe {
+		return media.Params{}, media.Unit{}, false
+	}
+	return b.latestKeyframeParam, b.latestKeyframe, true
+}
+
+// KeyframeInterval returns the latest measured arrival-clock interval between
+// consecutive keyframes, or 0 and false until at least two keyframes with
+// increasing arrival times have arrived.
+func (b *Buffer) KeyframeInterval() (time.Duration, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.hasKeyframeInterval {
+		return 0, false
+	}
+	return b.keyframeInterval, true
+}
+
+// ValidateBufferSpan reports an error if the configured buffer span is shorter
+// than preTrigger + startDelay + lagBound (spec section 6.1).
+func ValidateBufferSpan(span, preTrigger, startDelay, lagBound time.Duration) error {
+	minSpan := preTrigger + startDelay + lagBound
+	if span < minSpan {
+		return fmt.Errorf("ring buffer span %s is less than required minimum %s (pre-trigger %s + start delay %s + lag bound %s)",
+			span, minSpan, preTrigger, startDelay, lagBound)
+	}
+	return nil
+}
+
 // Since returns the closed groups needed to replay from time t: the group
 // whose keyframe is at or before t, and every later one.
 func (b *Buffer) Since(t time.Duration) []GOP {
@@ -240,5 +335,13 @@ func (b *Buffer) Since(t time.Duration) []GOP {
 func (b *Buffer) Stats() Stats {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return Stats{Groups: len(b.closed), Bytes: b.bytes, Span: b.span(), CapHit: b.capHit, Dropped: b.dropped, Aborted: b.aborted}
+	return Stats{
+		Groups:      len(b.closed),
+		Bytes:       b.bytes,
+		Span:        b.span(),
+		CapHit:      b.capHit,
+		Dropped:     b.dropped,
+		UnitDropped: b.unitDropped,
+		Aborted:     b.aborted,
+	}
 }
