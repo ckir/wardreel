@@ -6,19 +6,19 @@
 
 **Architecture:** The segment writer keeps the fragmented layout while writing, with a slot reserved in front of the first index, and keeps its own record of what it wrote. When a file closes, `record` hands it to a one-at-a-time finaliser off the recording path, which builds an ordinary `moov` from the record and writes it into the slot in three synced writes, or rewrites the file when the index does not fit. A classifier reads any segment file by a strict grammar of the boxes the recorder writes and decides, by content and never by length limits, whether to delete, cut, finalise again or keep it. The test tools are made able to prove all this: clips whose pictures carry their own number, a test server that sends B-frames with their presentation times, and a seek test that checks the picture a browser shows.
 
-**Tech Stack:** Go 1.26 or newer, `github.com/bluenviron/gortsplib/v5` v5.7.0, `github.com/bluenviron/mediacommon/v2` v2.10.0 (MIT), and two dependencies that become direct in this plan: `github.com/abema/go-mp4` v1.7.4 (MIT, tests only: a third-party MP4 parser used as an oracle) and `golang.org/x/sys` v0.50.0 (BSD-3-Clause, free disc space). FFmpeg and ffprobe for tests. Chrome, Edge and Firefox on Windows for Task 10.
+**Tech Stack:** Go 1.26 or newer, `github.com/bluenviron/gortsplib/v5` v5.7.0, `github.com/bluenviron/mediacommon/v2` v2.10.0 (MIT), and two dependencies that become direct in this plan: `github.com/abema/go-mp4` v1.7.4 (MIT, tests only: a third-party MP4 parser used as an oracle) and `golang.org/x/sys` v0.50.0 (BSD-3-Clause, free disc space). wardreel's own code is under the PolyForm Noncommercial License 1.0.0. FFmpeg and ffprobe for tests. Chrome, Edge and Firefox on Windows for Task 10.
 
-**Spec:** `docs/superpowers/specs/2026-11-29-wardreel-core-engine-design.md` at commit `549aeb4`, sections 6.7, 6.8, 9 and 10. Plan 1 is `docs/superpowers/plans/2026-11-29-wardreel-p1-media-proof.md`. This plan is the first of three that replace plan 1's "Plan 2" outline; see "Later plans" at the end.
+**Spec:** `docs/superpowers/specs/2026-11-29-wardreel-core-engine-design.md` at commit `269cca7`, sections 6.7, 6.8, 9, 10 and 11. Commit `320151e` amended 6.8 and 9 after this plan's first review (a write error whose fragment was taken out leaves a whole file, finalised normally); `269cca7` changed the licence. Plan 1 is `docs/superpowers/plans/2026-11-29-wardreel-p1-media-proof.md`. This plan is the first of three that replace plan 1's "Plan 2" outline; see "Later plans" at the end.
 
 ---
 
 ## Read this first
 
-**Every code block in this plan was built and run.** The code was prototyped outside the repository, on a copy of commit `14aab75` (the code is the same at `549aeb4`, which changed only the spec). Before this plan was written the tasks were replayed in order onto a clean export of `549aeb4`: after each task's tests were added the build failed with the errors this plan lists, after its code was added `go build`, `go vet` and the task's tests passed, and after Task 9 the whole suite passed and the tree was byte for byte the prototype. Windows 11, Go 1.27.4, FFmpeg 8.0.1.
+**Every code block in this plan was built and run.** The code was prototyped outside the repository, on a copy of commit `14aab75` (the code is the same at `269cca7`; the commits since changed only documents). Before this plan was written the tasks were replayed in order onto a clean export of `269cca7`: after each task's tests were added the build failed with the errors this plan lists, after its code was added `go build`, `go vet` and the task's tests passed, and after Task 9 the whole suite passed and the tree was byte for byte the prototype. Windows 11, Go 1.27.4, FFmpeg 8.0.1.
 
 **Stop and report instead of adapting** in these cases:
 
-- `STATE_MISMATCH`: the repository is not in the state a task describes (for example a file this plan creates already exists, or `git log -1` is not the commit named in Task 1).
+- `STATE_MISMATCH`: the repository is not in the state a task describes (for example a file this plan creates already exists, or the prerequisite check below shows changes since `269cca7`).
 - A library call does not exist or has a different signature. Report `[plan] -> [reality]` and stop.
 - A test fails after you have typed the code exactly. The tests are the oracle: do not edit a test to make it pass.
 - Making the code compile would change the shape, type or encoding of any value in the code given (a byte layout, a box size, a field type, a constant). Report `[plan] -> [yours] because <reason>`. File layouts here are a format other programs read.
@@ -29,8 +29,9 @@
 go version      # go1.26 or newer
 ffmpeg -hide_banner -encoders | grep -cE '^ \S+ libx26[45] '   # 2: libx264 and libx265 are both built in
 ffprobe -version
-git log -1 --format=%h   # 549aeb4
+git diff --stat 269cca7 HEAD -- . ':!docs/superpowers/plans'   # nothing: only plans changed since 269cca7
 git status --short       # nothing
+pwsh -v                  # PowerShell 7 or newer, for Task 10
 ```
 
 On Windows, Go installs to `C:\Program Files\Go\bin`; in Git Bash run `export PATH="/c/Program Files/Go/bin:$PATH"` if `go` is not found.
@@ -61,26 +62,27 @@ Covered from spec section 6.8 and the segment-format items of section 10:
 
 | Spec rule | Test(s) | Task |
 |---|---|---|
-| One keyframe rule for the recorder and recovery (H.264 IDR; H.265 IDR, CRA, BLA) | `TestIsKeyframeFollowsTheSpecRule`, `TestIsKeyframeSkipsEmptyUnits`, `TestNALUType` | 1 |
-| While open: `ftyp`, slot of size `S`, 16-byte `free`, `moov` with `mvex`, fragments; slot written as zeros | `TestOpenFileReservesTheSlot` | 6 |
-| `S`: default, range 64 KiB to 16 MiB, rounding to 4 KiB and to a multiple of 16 with `F` | `TestDefaultSlot`, `TestSlotOutsideItsRangeIsRefused` | 6 |
+| One keyframe rule for the recorder and recovery (H.264 IDR; H.265 IDR, CRA, BLA), used by ingest | `TestIsKeyframeFollowsTheSpecRule`, `TestIsKeyframeSkipsEmptyUnits`, `TestNALUType`, `TestPictureKindFollowsTheSharedRule` | 1 |
+| While open: `ftyp` (major brand `mp42`, minor version 1, brands `mp41 mp42 isom hlsf`), slot of size `S`, 16-byte `free`, `moov` with `mvex`, fragments; slot written as zeros | `TestOpenFileReservesTheSlot` | 6 |
+| `S`: default, range 64 KiB to 16 MiB, rounding to 4 KiB and to a multiple of 16 with `F`; a slot out of range leaves no file | `TestDefaultSlot`, `TestSlotOutsideItsRangeIsRefused` | 6 |
 | Final index from the recorder's own record: chunks, `stco`/`co64`, `stss` always, `ctts` v0 shifted, `elst`, late track and gap, zero times, same index every time | `TestIndexPlacesALateTrackAndCarriesItsGap`, `TestIndexShiftsNegativeOffsets`, `TestIndexUsesCo64AboveFourGiB`, `TestIndexIsTheSameEveryTime`, `TestIndexRefusesVideoWithoutAKeyframe` | 6 |
-| Three synced writes; `M == S` or `M <= S - 8`; finished `ftyp` (brands, minor version 1); repeatable | `TestFinaliseInPlace`, `TestFinaliseTwiceChangesNothing`, `TestIndexFitsTheSlotExactlyOrWithRoomForAFreeHeader`, `TestFinaliseLeavesTheFileWhenTheIndexDoesNotFit`, `TestFinaliseRefusesAFileOfAnotherSize` | 6 |
-| Rewrite when the index does not fit: `.tmp`, sync, rename, free space checked first, cancellable, temporary file removed on error; a try that fails for lack of space succeeds later; a rewrite stopped part-way leaves the original as it was (a crash during a rewrite leaves a `.tmp` beside it, which plan 2c deletes at start-up) | `TestRewriteWhenTheIndexDoesNotFit`, `TestRewriteNeedsFreeSpace`, `TestCancelledRewriteLeavesTheFileAsItWas` | 7 |
+| Three synced writes; `M == S` or `M <= S - 8`, the rest of the slot covered by a `free` header; finished `ftyp` (brands, minor version 1); repeatable | `TestFinaliseInPlace`, `TestFinaliseTwiceChangesNothing`, `TestIndexFitsTheSlotExactlyOrWithRoomForAFreeHeader`, `TestFinalWritesFillTheSlot`, `TestFinaliseLeavesTheFileWhenTheIndexDoesNotFit`, `TestFinaliseRefusesAFileOfAnotherSize` | 6 |
+| Rewrite when the index does not fit: `.tmp`, sync, rename, free space checked first, cancellable, temporary file removed on error; a try that fails for lack of space succeeds later; a rewrite stopped part-way leaves the original as it was (a crash during a rewrite leaves a `.tmp` beside it, which plan 2c deletes at start-up); a copy that comes up short is an error; free space read from the disc | `TestRewriteWhenTheIndexDoesNotFit`, `TestRewriteNeedsFreeSpace`, `TestCancelledRewriteLeavesTheFileAsItWas`, `TestCopyRefusesAShortSource`, `TestDiskFree` | 7 |
 | A rewritten file, also one in which every picture is a keyframe, is classified as closed | `TestRewrittenFileIsClosed` | 8 |
-| Rule 1, finished; lookalikes are not | `TestFinishedFileIsClosed`, `TestFinishedLookalikesAreDamaged` | 8 |
+| Rule 1, finished; lookalikes are not (bytes after the `ftyp`'s brands, boxes the finished index never holds, no `mvhd`, another brand, no video, a wrong `stss`, an offset that wraps, boxes too short for what is read from them) | `TestFinishedFileIsClosed`, `TestFinishedLookalikesAreDamaged`, `TestIndexLookalikesAreNotClosed`, `TestShrunkBoxesAreNeitherOpenNorClosed` | 8 |
 | Rule 2, creation stub: every cut of the head; content, not length | `TestCreationStubs`, `TestEveryCutOfTheHeadIsAStub`, `TestHugeFirstMoovSizeIsNotAStub`, `TestUngrammaticalFirstMoovAloneIsNotDeleted`, `TestHeadFollowedByZerosAlone` | 8 |
-| Rule 3, open layout: rebuild equals the normal index; cut-short fragment removed, and only it; zero tail removed; zeros at the end of an `mdat` kept; zeros in place of a fragment are damage; partial headers; index built before any cut; no complete fragment means deleted | `TestOpenFileIsRebuiltToTheNormalIndex`, `TestFragmentCutShortIsRemoved`, `TestEveryCutOfAFragmentRemovesOnlyThatFragment`, `TestCutHeaderThatBeginsNoAllowedBoxIsDamage`, `TestZeroTailIsRemoved`, `TestZerosAtTheEndOfAnMdatAreKept`, `TestZerosInPlaceOfAFragmentAreDamage`, `TestIndexIsBuiltBeforeTheCut`, `TestRepairActsOnEachClass` | 8 |
+| Rule 3, open layout: rebuild equals the normal index; cut-short fragment removed, and only it; zero tail removed; zeros at the end of an `mdat` kept; zeros in place of a fragment are damage; partial headers; index built before any cut; no complete fragment means deleted; a cut that stands when finalising then fails is reported as such | `TestOpenFileIsRebuiltToTheNormalIndex`, `TestFragmentCutShortIsRemoved`, `TestEveryCutOfAFragmentRemovesOnlyThatFragment`, `TestCutHeaderThatBeginsNoAllowedBoxIsDamage`, `TestZeroTailIsRemoved`, `TestZerosAtTheEndOfAnMdatAreKept`, `TestZerosInPlaceOfAFragmentAreDamage`, `TestIndexIsBuiltBeforeTheCut`, `TestRepairActsOnEachClass` | 8 |
 | Rule 4, interrupted finalising: a crash before, during and after each write; the `mvhd` guard and the 16-byte box guard; a finished file with a damaged index area restored exactly | `TestEveryCrashPointDuringFinalisingIsRecovered`, `TestRuleFourGuards`, `TestDamagedFinalIndexIsRestored` | 8 |
 | Rule 5, damaged, never modified: damage in the middle; a plain fragmented file as plan 1 wrote; one changed size field anywhere, in a file short enough that a length limit would not have protected it | `TestDamageInTheMiddleIsKept`, `TestPlainFragmentedFileIsDamaged`, `TestOneChangedSizeFieldIsDamage`, `TestGrownMoofInASmallFileIsDamage`, `TestGrownMoofWithMuchAfterItIsDamage` | 8 |
-| The grammar of the boxes recovery reads, including cut headers | `TestGrammar`, `TestHeaderBegins`, `TestCutHeadHeaderMustBeginTheRecordersHeader` | 8 |
+| The grammar of the boxes recovery reads, including cut headers: the exact sizes and versions of the boxes the recorder writes, the `stbl` children in the recorder's order | `TestGrammar`, `TestHeaderBegins`, `TestCutHeadHeaderMustBeginTheRecordersHeader`, `TestNearMissesOfTheRecordersBoxesAreDamage` | 8 |
 | Keyframe flag that disagrees with its picture: the picture decides, counted | `TestKeyframeFlagThatDisagreesWithThePicture` | 8 |
 | A read error is not a classification (the file is left, "not yet classified") | `TestReadErrorIsNotAClassification` | 8 |
 | The rule that applied is reported (for the log of deletions and cuts) | `TestClassificationNamesItsRule`, `ExampleClassification` | 8 |
 | An index with audio rebuilt from the file | `TestFileWithAudioIsRebuilt` | 8 |
 | A repaired file has the same index, byte for byte, as one closed normally, for real H.264 and H.265 video with B-frames | `TestRebuiltIndexEqualsTheNormalOneForRealVideo` | 8 |
-| Finalising off the recording path, one at a time; queue of twice the cameras, overflow becomes unfinalised; damaged segments not finalised; a failed try leaves the segment unfinalised; 10-second shutdown limit leaves the rest open | `TestFinalisedSegmentIsReportedClosed`, `TestOverflowingTheQueueLeavesSegmentsUnfinalised`, `TestDamagedSegmentIsNotFinalised`, `TestFailedTryLeavesTheSegmentUnfinalised`, `TestShutdownLimitLeavesUnfinishedSegmentsOpen` | 9 |
-| `record.Run` returns a write that failed at the end, not one recovered from (plan 1's carried item) | `TestRunReportsAWriteThatFailsAtTheEnd`, `TestRunRecoversFromAWriteThatFailsMidRun` | 9 |
+| Finalising off the recording path, one at a time; queue of twice the cameras, overflow becomes unfinalised; damaged segments not finalised; a failed try leaves the segment unfinalised; 10-second shutdown limit leaves the rest open; the size reported is the file's after finalising; reports one at a time | `TestFinalisedSegmentIsReportedClosed`, `TestOverflowingTheQueueLeavesSegmentsUnfinalised`, `TestDamagedSegmentIsNotFinalised`, `TestFailedTryLeavesTheSegmentUnfinalised`, `TestShutdownLimitLeavesUnfinishedSegmentsOpen`, `TestFinalisedSegmentReportsItsNewSize`, `TestReportsAreNeverConcurrent` | 9 |
+| `record.Run` returns a write that failed at the end, not one recovered from (plan 1's carried item); a file closed after its failed fragment was taken out is finalised (spec 6.8 as amended at `320151e`) | `TestRunReportsAWriteThatFailsAtTheEnd`, `TestRunRecoversFromAWriteThatFailsMidRun` | 9 |
+| The `record` command logs each segment with its state | `TestReportSaysWhatHappenedToASegment`, `TestRecordingLogsItsClosedSegments` | 9 |
 | B-frames carried from the camera through to the finished file, shown in the right order and starting at time 0 | `TestBFramesReachTheFinishedFile` | 9 |
 | Seeking in a finished file of the default length, too large to hold whole, checking the picture shown and the seek time | Task 10 (browser run, not automated) | 10 |
 
@@ -90,14 +92,15 @@ What this plan leaves, and where it goes:
 - **Plan 2c:** the database and everything that holds a segment's state across runs: rows, the storage marker, the recovery list and queue at start-up, retries of unfinalised segments, deletion of `.tmp` files at start-up, `reindex`, `reset-admin`, the lock, several cameras. This plan builds `segment.Classify` and `segment.Repair` and tests them on files; nothing calls them at start-up yet. **There is no user-facing repair in this plan:** a file left open by a crash stays in the open layout until plan 2c.
 - **Section 10 items that need later plans:** a fallback segment waiting to be finalised when the free-space floor is reached (plan 3); a file finalised or rewritten between two range requests of one playback (plan 4); storage that disappears while segments wait (plan 2c).
 - **Files written by plan 1's recorder** are plain fragmented files with no slot. By rule 5 they classify as `damaged`: kept, never modified, and in later plans not offered for playback. Nothing converts them.
-- **The `record` command's log** says "segment closed" for every file once its state is settled, whatever that state is; a file that could not be finalised, or was left open at the shutdown limit, has a warning line of its own just before. The state is not yet a field of that line.
-- **Open questions for the plan review** (behaviour is pinned by tests, the spec's wording is not exact): (1) a head followed by 1 to 3 zero bytes is a creation stub and is deleted, by 4 or more zero bytes `damaged` and kept (`TestHeadFollowedByZerosAlone`); (2) the grammar requires the one sample description in `stsd` to fill the `stsd`, which is stricter than the spec's "holds one sample description".
+- **The `record` command's log** says "segment closed" for every file once its state is settled, with the state as a field (`state=closed`, `unfinalised`, `open` or `damaged`); a file that could not be finalised, or was left open at the shutdown limit, also has a warning line of its own just before.
+- **Open questions for the owner** (behaviour is pinned by tests; the spec's wording does not settle it): (1) a head followed by 1 to 3 zero bytes is a creation stub and is deleted, by 4 or more zero bytes `damaged` and kept (`TestHeadFollowedByZerosAlone`); (2) the grammar requires the one sample description in `stsd` to fill the `stsd`, which is stricter than the spec's "holds one sample description"; (3) rule 1 checks the boxes of a finished index that it reads (`mvhd`, `hdlr`, `stsz`, `stsc`, `stco` or `co64`, `stss`) and not the others (`tkhd`, `mdhd`, `stsd`, `stts`, `vmhd`, `dinf`); (4) rule 1 takes no finished `moov` over 64 MiB as an index (`maxFinishedMoov`); (5) rule 1 requires an `mvhd`; (6) the grammar requires the `stbl` children in the recorder's order (`stsd`, `stts`, `stsc`, `stsz`, `stco`). The review found no case where these differ from what the recorder writes; they matter only for files a later version or another program might write.
 
 ## File structure
 
 | File | Responsibility |
 |---|---|
 | `internal/media/keyframe.go` | `NALUType` and `IsKeyframe`: the one keyframe rule |
+| `internal/ingest/ingest.go` | `pictureKind`: ingest marks keyframes by that rule |
 | `internal/testclip/coded.go` | Test clips whose pictures carry their number; reading the numbers back with FFmpeg |
 | `internal/rtsptest/server.go` | Test server, now also sending each access unit at its own presentation time |
 | `internal/tools/testcam/main.go` | Manual tool: an MP4 played as a camera, with its presentation times |
@@ -117,6 +120,7 @@ What this plan leaves, and where it goes:
 | `internal/segment/recover.go` | Rules 2 to 4, rebuilding the record, `Repair` |
 | `internal/record/finalise.go` | The one-at-a-time finaliser with its queue and shutdown limit |
 | `internal/record/record.go` | Wires the finaliser in; `Run`'s return contract |
+| `cmd/wardreel/main.go` | The `record` command's log line carries the segment's state |
 
 ---
 
@@ -126,7 +130,7 @@ The recorder, the test server and (from Task 8) recovery must agree on what a ke
 
 **Files:**
 - Create: `internal/media/keyframe.go`, `internal/media/keyframe_test.go`
-- Replace: `internal/ingest/ingest.go`
+- Replace: `internal/ingest/ingest.go`, `internal/ingest/ingest_test.go`
 
 - [ ] **Step 1: Write the tests**
 
@@ -205,13 +209,461 @@ func TestNALUType(t *testing.T) {
 }
 ```
 
+Replace `internal/ingest/ingest_test.go` with (plan 1's file with `TestPictureKindFollowsTheSharedRule` added at the end):
+
+```go
+package ingest
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ckir/wardreel/internal/media"
+	"github.com/ckir/wardreel/internal/rtsptest"
+	"github.com/ckir/wardreel/internal/testclip"
+)
+
+// collector is a Sink that keeps everything it is given.
+type collector struct {
+	mu     sync.Mutex
+	params []media.Params
+	units  []media.Unit
+}
+
+func (c *collector) SetParams(p media.Params) {
+	c.mu.Lock()
+	c.params = append(c.params, p)
+	c.mu.Unlock()
+}
+
+func (c *collector) Push(u media.Unit) {
+	c.mu.Lock()
+	c.units = append(c.units, u)
+	c.mu.Unlock()
+}
+
+func collect(t *testing.T, codec media.Codec) *collector {
+	t.Helper()
+	clip := testclip.Make(t, codec)
+	srv, err := rtsptest.Start(clip, codec, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	c := &collector{}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	err = RunOnce(ctx, Config{URL: srv.URL(), Clock: func() time.Duration { return time.Since(start) }}, c)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RunOnce = %v, want the context deadline", err)
+	}
+	return c
+}
+
+func checkStream(t *testing.T, codec media.Codec) {
+	c := collect(t, codec)
+	if len(c.params) == 0 || !c.params[0].Complete() || c.params[0].Codec != codec {
+		t.Fatalf("parameters = %+v", c.params)
+	}
+	if len(c.units) < 15 {
+		t.Fatalf("units = %d, want at least 15 in 3 s at 10 frames per second", len(c.units))
+	}
+	if !c.units[0].Keyframe {
+		t.Fatal("the first unit is not a keyframe")
+	}
+	keyframes := 0
+	for i, u := range c.units {
+		if u.Keyframe {
+			keyframes++
+		}
+		if len(u.NALUs) == 0 {
+			t.Fatalf("unit %d has no NAL units", i)
+		}
+		if i == 0 {
+			continue
+		}
+		prev := c.units[i-1]
+		if u.DTS <= prev.DTS {
+			t.Fatalf("unit %d: decode time %d does not follow %d", i, u.DTS, prev.DTS)
+		}
+		if u.Arrival < prev.Arrival {
+			t.Fatalf("unit %d: arrival went backwards", i)
+		}
+		// The test camera sends 10 frames per second with no B-frames.
+		if step := u.DTS - prev.DTS; step != media.ClockRate/10 {
+			t.Fatalf("unit %d: decode time step %d, want %d", i, step, media.ClockRate/10)
+		}
+		if u.PTS != u.DTS {
+			t.Fatalf("unit %d: presentation time %d differs from decode time %d without B-frames", i, u.PTS, u.DTS)
+		}
+	}
+	if keyframes < 2 {
+		t.Fatalf("keyframes = %d, want at least 2", keyframes)
+	}
+}
+
+// Some cameras announce their parameter sets only in the session description
+// and never repeat them in the stream. The stream must still be read.
+func checkParamsInSDPOnly(t *testing.T, codec media.Codec) {
+	clip := testclip.Make(t, codec)
+	srv, err := rtsptest.StartWith(rtsptest.Options{Addr: "127.0.0.1:0", Path: clip, Codec: codec, FPS: 10, ParamsInSDPOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	c := &collector{}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	_ = RunOnce(ctx, Config{URL: srv.URL(), Clock: func() time.Duration { return time.Since(start) }}, c)
+	if len(c.params) == 0 || !c.params[0].Complete() {
+		t.Fatalf("parameters = %+v", c.params)
+	}
+	if len(c.units) < 10 {
+		t.Fatalf("units = %d, want at least 10", len(c.units))
+	}
+}
+
+// Some cameras send parameter sets as a unit of their own, apart from the
+// keyframe they belong to, and do not announce them in the session
+// description. They must still be picked up.
+func checkParamsInOwnUnit(t *testing.T, codec media.Codec) {
+	clip := testclip.Make(t, codec)
+	srv, err := rtsptest.StartWith(rtsptest.Options{Addr: "127.0.0.1:0", Path: clip, Codec: codec, FPS: 10, ParamsInOwnUnit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	c := &collector{}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	_ = RunOnce(ctx, Config{URL: srv.URL(), Clock: func() time.Duration { return time.Since(start) }}, c)
+	if len(c.params) == 0 || !c.params[0].Complete() {
+		t.Fatalf("parameters = %+v", c.params)
+	}
+	if len(c.units) < 10 {
+		t.Fatalf("units = %d, want at least 10", len(c.units))
+	}
+	for i, u := range c.units {
+		if !hasPicture(u.NALUs, codec) {
+			t.Fatalf("unit %d holds no picture", i)
+		}
+	}
+}
+
+func TestReadsH264WithParametersInTheirOwnUnit(t *testing.T) { checkParamsInOwnUnit(t, media.H264) }
+func TestReadsH265WithParametersInTheirOwnUnit(t *testing.T) { checkParamsInOwnUnit(t, media.H265) }
+
+func TestReadsH264WithParametersOnlyInSDP(t *testing.T) { checkParamsInSDPOnly(t, media.H264) }
+func TestReadsH265WithParametersOnlyInSDP(t *testing.T) { checkParamsInSDPOnly(t, media.H265) }
+
+func TestReadsH264(t *testing.T) { checkStream(t, media.H264) }
+func TestReadsH265(t *testing.T) { checkStream(t, media.H265) }
+
+func TestUnreachableCameraFails(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := RunOnce(ctx, Config{URL: "rtsp://127.0.0.1:1/none", Clock: func() time.Duration { return 0 }}, &collector{})
+	if err == nil {
+		t.Fatal("no error for an address nothing listens on")
+	}
+}
+
+// A camera that never sends a keyframe must be reported, not waited on forever.
+func TestStreamWithoutKeyframesTimesOut(t *testing.T) {
+	clip := testclip.Make(t, media.H264)
+	srv, err := rtsptest.StartWith(rtsptest.Options{Addr: "127.0.0.1:0", Path: clip, Codec: media.H264, FPS: 10, SkipKeyframes: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	began := time.Now()
+	err = RunOnce(context.Background(), Config{URL: srv.URL(), StartTimeout: time.Second,
+		Clock: func() time.Duration { return time.Since(began) }}, &collector{})
+	if !errors.Is(err, ErrNoPicture) {
+		t.Fatalf("RunOnce = %v, want ErrNoPicture", err)
+	}
+	if took := time.Since(began); took > 5*time.Second {
+		t.Fatalf("took %s to give up with a 1 s limit", took)
+	}
+}
+
+// Stopping must not wait for a camera that accepted the connection and then
+// said nothing.
+func TestStopsPromptlyWhenCameraNeverAnswers(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			defer conn.Close() // held open, never answered
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(300*time.Millisecond, cancel)
+	began := time.Now()
+	err = RunOnce(ctx, Config{URL: "rtsp://" + ln.Addr().String() + "/s", Clock: func() time.Duration { return 0 }}, &collector{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunOnce = %v, want context.Canceled", err)
+	}
+	if took := time.Since(began); took > 3*time.Second {
+		t.Fatalf("took %s to stop; the library's own timeout is 10 s", took)
+	}
+}
+
+// countingContext counts the cancellation hooks registered on it and how many
+// of them were released. context.AfterFunc calls a context's own AfterFunc
+// method when it has one, but only if it cannot find a standard cancellable
+// context underneath, which it checks by comparing Done channels. So this
+// type has a Done channel of its own.
+type countingContext struct {
+	context.Context
+	done       chan struct{}
+	mu         sync.Mutex
+	registered int
+	released   int
+}
+
+// newCountingContext returns a live context and the function that ends it.
+func newCountingContext() (*countingContext, context.CancelFunc) {
+	inner, cancel := context.WithCancel(context.Background())
+	c := &countingContext{Context: inner, done: make(chan struct{})}
+	go func() {
+		<-inner.Done()
+		close(c.done)
+	}()
+	return c, cancel
+}
+
+func (c *countingContext) Done() <-chan struct{} { return c.done }
+
+func (c *countingContext) AfterFunc(f func()) (stop func() bool) {
+	c.mu.Lock()
+	c.registered++
+	c.mu.Unlock()
+	inner := context.AfterFunc(c.Context, f)
+	var once sync.Once
+	return func() bool {
+		once.Do(func() {
+			c.mu.Lock()
+			c.released++
+			c.mu.Unlock()
+		})
+		return inner()
+	}
+}
+
+// The supervisor calls RunOnce again and again on one long-lived context.
+// Every hook RunOnce registers on that context must be released when it
+// returns, or each failed connection would leave one behind for good.
+func TestReleasesItsCancellationHooksOnEveryReturn(t *testing.T) {
+	check := func(name string, ctx *countingContext) {
+		t.Helper()
+		ctx.mu.Lock()
+		defer ctx.mu.Unlock()
+		if ctx.registered == 0 {
+			t.Fatalf("%s: no hook was registered, so the test proves nothing", name)
+		}
+		if ctx.released != ctx.registered {
+			t.Fatalf("%s: %d hooks registered, %d released", name, ctx.registered, ctx.released)
+		}
+	}
+
+	// A camera that accepts the connection and hangs up at once: RunOnce
+	// returns early, after its first hook is in place.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	hungUp, cancelHungUp := newCountingContext()
+	defer cancelHungUp()
+	if err = RunOnce(hungUp, Config{URL: "rtsp://" + ln.Addr().String() + "/s", Clock: func() time.Duration { return 0 }}, &collector{}); err == nil {
+		t.Fatal("no error from a camera that hangs up")
+	}
+	check("camera that hangs up", hungUp)
+
+	// A camera that plays but sends nothing decodable: RunOnce returns after playing.
+	clip := testclip.Make(t, media.H264)
+	srv, err := rtsptest.StartWith(rtsptest.Options{Addr: "127.0.0.1:0", Path: clip, Codec: media.H264, FPS: 10, SkipKeyframes: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	silent, cancelSilent := newCountingContext()
+	defer cancelSilent()
+	began := time.Now()
+	err = RunOnce(silent, Config{URL: srv.URL(), StartTimeout: time.Second, Clock: func() time.Duration { return time.Since(began) }}, &collector{})
+	if !errors.Is(err, ErrNoPicture) {
+		t.Fatalf("RunOnce = %v, want ErrNoPicture", err)
+	}
+	check("stream without keyframes", silent)
+}
+
+func TestHasPicture(t *testing.T) {
+	if hasPicture([][]byte{{0x67, 1}, {0x68, 2}}, media.H264) {
+		t.Fatal("parameter sets alone reported as a picture")
+	}
+	if !hasPicture([][]byte{{0x67, 1}, {0x65, 2}}, media.H264) {
+		t.Fatal("an IDR slice not reported as a picture")
+	}
+	if hasPicture([][]byte{{33 << 1, 0}}, media.H265) {
+		t.Fatal("an H265 SPS alone reported as a picture")
+	}
+	if !hasPicture([][]byte{{19 << 1, 0}}, media.H265) {
+		t.Fatal("an H265 IDR slice not reported as a picture")
+	}
+}
+
+func TestWithParamsAddsThemOnlyWhenMissing(t *testing.T) {
+	p := media.Params{Codec: media.H264, SPS: []byte{0x67, 1}, PPS: []byte{0x68, 2}}
+	idr := []byte{0x65, 3}
+	if got := withParams(p, [][]byte{idr}); len(got) != 3 || got[0][0] != 0x67 || got[2][0] != 0x65 {
+		t.Fatalf("got %x", got)
+	}
+	if got := withParams(p, [][]byte{{0x67, 9}, idr}); len(got) != 2 {
+		t.Fatalf("parameter sets added although the unit has its own: %x", got)
+	}
+}
+
+func TestBadAddressFails(t *testing.T) {
+	err := RunOnce(context.Background(), Config{URL: "not a url", Clock: func() time.Duration { return 0 }}, &collector{})
+	if err == nil {
+		t.Fatal("no error for a malformed address")
+	}
+}
+
+func TestMergeParamsH264(t *testing.T) {
+	p := media.Params{Codec: media.H264}
+	sps, pps, idr := []byte{0x67, 1}, []byte{0x68, 2}, []byte{0x65, 3}
+	p, changed := mergeParams(p, [][]byte{sps, pps, idr})
+	if !changed || !bytes.Equal(p.SPS, sps) || !bytes.Equal(p.PPS, pps) {
+		t.Fatalf("params = %+v, changed = %v", p, changed)
+	}
+	if _, changed = mergeParams(p, [][]byte{sps, pps, idr}); changed {
+		t.Fatal("identical parameter sets reported as a change")
+	}
+	if _, changed = mergeParams(p, [][]byte{{0x67, 9}}); !changed {
+		t.Fatal("a new SPS was not reported")
+	}
+}
+
+func TestMergeParamsH265(t *testing.T) {
+	p := media.Params{Codec: media.H265}
+	vps, sps, pps := []byte{32 << 1, 0, 1}, []byte{33 << 1, 0, 2}, []byte{34 << 1, 0, 3}
+	p, changed := mergeParams(p, [][]byte{vps, sps, pps})
+	if !changed || !p.Complete() {
+		t.Fatalf("params = %+v, changed = %v", p, changed)
+	}
+}
+
+func TestMergeParamsCopiesTheBytes(t *testing.T) {
+	sps := []byte{0x67, 1}
+	p, _ := mergeParams(media.Params{Codec: media.H264}, [][]byte{sps})
+	sps[1] = 99
+	if p.SPS[1] != 1 {
+		t.Fatal("the stored SPS shares memory with the packet buffer")
+	}
+}
+
+// Only coded slices are pictures: a unit holding just supplemental data or a
+// delimiter is not one.
+func TestHasPictureIgnoresUnitsWithoutSlices(t *testing.T) {
+	if hasPicture([][]byte{{0x06, 1}}, media.H264) {
+		t.Fatal("supplemental data alone reported as a picture")
+	}
+	if hasPicture([][]byte{{0x09, 0xf0}}, media.H264) {
+		t.Fatal("a delimiter alone reported as a picture")
+	}
+}
+
+// A camera may send an empty unit; it is skipped, not read.
+func TestEmptyNALUsAreSkipped(t *testing.T) {
+	if !hasPicture([][]byte{{}, {0x65, 2}}, media.H264) {
+		t.Fatal("a picture after an empty unit was not found")
+	}
+	if hasPicture([][]byte{{}}, media.H264) {
+		t.Fatal("an empty unit reported as a picture")
+	}
+	p, changed := mergeParams(media.Params{Codec: media.H264}, [][]byte{{}, {0x67, 1}})
+	if !changed || !bytes.Equal(p.SPS, []byte{0x67, 1}) {
+		t.Fatalf("params = %+v, changed = %v", p, changed)
+	}
+	sets := media.Params{Codec: media.H264, SPS: []byte{0x67, 1}, PPS: []byte{0x68, 2}}
+	if got := withParams(sets, [][]byte{{}, {0x65, 3}}); len(got) != 4 {
+		t.Fatalf("got %x", got)
+	}
+}
+
+// An H.265 picture needs all three parameter sets in front of it.
+func TestWithParamsAddsAllThreeForH265(t *testing.T) {
+	p := media.Params{Codec: media.H265, VPS: []byte{32 << 1, 0}, SPS: []byte{33 << 1, 0}, PPS: []byte{34 << 1, 0}}
+	idr := []byte{19 << 1, 0}
+	got := withParams(p, [][]byte{idr})
+	if len(got) != 4 || !bytes.Equal(got[0], p.VPS) || !bytes.Equal(got[1], p.SPS) || !bytes.Equal(got[2], p.PPS) || !bytes.Equal(got[3], idr) {
+		t.Fatalf("got %x", got)
+	}
+	if got = withParams(p, [][]byte{{33 << 1, 9}, idr}); len(got) != 2 {
+		t.Fatalf("parameter sets added although the unit has its own: %x", got)
+	}
+}
+
+// Ingest decides keyframes by the shared rule, not by mediacommon's own
+// test: an H.265 BLA picture is a keyframe, which mediacommon does not
+// accept (spec section 6.8).
+func TestPictureKindFollowsTheSharedRule(t *testing.T) {
+	cases := []struct {
+		name         string
+		codec        media.Codec
+		au           [][]byte
+		picture, key bool
+	}{
+		{"H.264 IDR slice", media.H264, [][]byte{{0x65, 0xAA}}, true, true},
+		{"H.264 non-IDR slice", media.H264, [][]byte{{0x41, 0xAA}}, true, false},
+		{"H.264 parameter sets only", media.H264, [][]byte{{0x67, 0xAA}, {0x68, 0xAA}}, false, false},
+		{"H.265 BLA_W_LP", media.H265, [][]byte{{16 << 1, 1, 0xAA}}, true, true},
+		{"H.265 CRA", media.H265, [][]byte{{21 << 1, 1, 0xAA}}, true, true},
+		{"H.265 trailing picture", media.H265, [][]byte{{1 << 1, 1, 0xAA}}, true, false},
+	}
+	for _, c := range cases {
+		if p, k := pictureKind(c.au, c.codec); p != c.picture || k != c.key {
+			t.Errorf("%s: picture %v, key %v; want %v, %v", c.name, p, k, c.picture, c.key)
+		}
+	}
+}
+```
+
 - [ ] **Step 2: Run them and see the build fail**
 
 ```bash
-go vet ./internal/media/
+go vet ./internal/media/ ; go vet ./internal/ingest/
 ```
 
-Expected: the build fails with `undefined: IsKeyframe`, `undefined: NALUType`.
+Expected: `media` fails with `undefined: IsKeyframe`, `undefined: NALUType`; `ingest` fails with `undefined: pictureKind`.
 
 - [ ] **Step 3: Write the code**
 
@@ -410,8 +862,7 @@ func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
 		if derr != nil {
 			return // more packets needed, or a lost packet: the decoder resynchronises
 		}
-		picture := hasPicture(au, params.Codec)
-		key := picture && media.IsKeyframe(params.Codec, au)
+		picture, key := pictureKind(au, params.Codec)
 		// Parameter sets are taken from keyframes and from units that carry
 		// no picture (some cameras send them on their own), never from a
 		// picture inside a group. A stream that alternates between several
@@ -474,6 +925,14 @@ func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
 		return ErrNoPicture
 	}
 	return fail(err)
+}
+
+// pictureKind reports whether an access unit holds a picture and whether that
+// picture is a keyframe, by the one rule the recorder and recovery share
+// (spec section 6.8).
+func pictureKind(au [][]byte, codec media.Codec) (picture, key bool) {
+	picture = hasPicture(au, codec)
+	return picture, picture && media.IsKeyframe(codec, au)
 }
 
 // hasPicture reports whether an access unit contains coded picture data.
@@ -568,7 +1027,7 @@ ok  	github.com/ckir/wardreel/internal/rtsptest
 - [ ] **Step 5: Commit**
 
 ```bash
-git add internal/media/keyframe.go internal/media/keyframe_test.go internal/ingest/ingest.go
+git add internal/media/keyframe.go internal/media/keyframe_test.go internal/ingest/ingest.go internal/ingest/ingest_test.go
 git commit -m "Decide keyframes by one shared rule"
 ```
 
@@ -1558,7 +2017,7 @@ Plan 1's `seekcheck` passed a file with an empty keyframe table (see "Facts" abo
 **Files:**
 - Replace: `internal/tools/seekcheck/main.go`, `internal/tools/seekcheck/main_test.go`
 - Create: `internal/tools/seekcheck/matrix.ps1`, `internal/tools/mkneg/main.go`, `internal/tools/mkneg/main_test.go`
-- Modify: `go.mod` (by `go mod tidy`)
+- Modify: `go.mod` (by `go mod tidy`), `docs/superpowers/specs/2026-11-29-wardreel-core-engine-design.md` (section 11, the licence record)
 
 - [ ] **Step 1: Write the tests**
 
@@ -2361,9 +2820,13 @@ function Stop-ByCommandLine([string]$needle) {
     ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop } catch {} }
 }
 
+if (-not (Test-Path -PathType Leaf $Exe)) { throw "seekcheck binary not found: $Exe" }
+
 # One attempt. Returns 'result', 'no-contact' (the browser never asked the
-# server for anything, which is a launch problem and not a finding) or
-# 'no-result' (it loaded the page but never reported).
+# server for anything, which is a launch problem and not a finding),
+# 'server-exited' (seekcheck stopped before a result: a busy port or a file
+# it could not read; see the .err log) or 'no-result' (the page loaded but
+# never reported).
 function Invoke-Run([string]$f, [string]$b, [int]$attempt) {
   $log  = Join-Path $Dir "log-$f-$b.txt"
   $prof = Join-Path $Dir "prof-$b-$f-$attempt"
@@ -2405,6 +2868,7 @@ user_pref("media.block-autoplay-until-in-foreground", false);
   while (((Get-Date) - $started).TotalSeconds -lt 120) {
     Start-Sleep -Milliseconds 500
     if (Select-String -Path $log -Pattern '^PAGE result:' -Quiet) { $outcome = 'result'; break }
+    if ($srv.HasExited) { $outcome = 'server-exited'; break }
     $contact = Select-String -Path $log -Pattern '^(VIDEO|PAGE) ' -Quiet
     if (-not $contact -and ((Get-Date) - $started).TotalSeconds -gt 30) { $outcome = 'no-contact'; break }
   }
@@ -2419,7 +2883,15 @@ user_pref("media.block-autoplay-until-in-foreground", false);
 }
 
 foreach ($f in $Files) {
+  if (-not (Test-Path -PathType Leaf (Join-Path $Dir "$f.mp4"))) {
+    "{0,-13} missing: {1}" -f $f, (Join-Path $Dir "$f.mp4")
+    continue
+  }
   foreach ($b in $Only) {
+    if (-not $browsers.ContainsKey($b) -or -not (Test-Path -PathType Leaf $browsers[$b])) {
+      "{0,-13} {1,-8} browser not installed: {2}" -f $f, $b, $browsers[$b]
+      continue
+    }
     $outcome = 'no-contact'
     for ($attempt = 1; $attempt -le 3 -and $outcome -eq 'no-contact'; $attempt++) {
       $outcome = Invoke-Run $f $b $attempt
@@ -2439,6 +2911,16 @@ git diff go.mod
 
 Expected: `github.com/abema/go-mp4 v1.7.4` moves from the indirect block to the direct one, and nothing else changes. `go.sum` does not change.
 
+Spec section 11 asks for every further dependency's licence to be checked and recorded in the repository. Check it, then record it in the spec on a new line after the one that ends `copyleft licences are not.`:
+
+```bash
+head -1 "$(go env GOMODCACHE)/github.com/abema/go-mp4@v1.7.4/LICENSE"   # MIT License
+```
+
+```markdown
+- `abema/go-mp4` v1.7.4: MIT, checked on <today's date>. Used by tests only, as a second MP4 parser.
+```
+
 - [ ] **Step 5: Run the tests**
 
 ```bash
@@ -2456,7 +2938,7 @@ ok  	github.com/ckir/wardreel/internal/tools/mkneg
 - [ ] **Step 6: Commit**
 
 ```bash
-git add go.mod internal/tools/seekcheck internal/tools/mkneg
+git add go.mod internal/tools/seekcheck internal/tools/mkneg docs/superpowers/specs/2026-11-29-wardreel-core-engine-design.md
 git commit -m "Make seekcheck check the picture shown and the time a seek takes"
 ```
 
@@ -2771,6 +3253,12 @@ func TestOpenFileReservesTheSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	top := topLevel(t, b)
+	// The open ftyp: major brand mp42, minor version 1, compatible brands
+	// mp41, mp42, isom and hlsf.
+	ftyp := b[:top[0].size]
+	if string(ftyp[8:12]) != "mp42" || binary.BigEndian.Uint32(ftyp[12:]) != 1 || string(ftyp[16:]) != "mp41mp42isomhlsf" {
+		t.Fatalf("open ftyp %q", ftyp[8:])
+	}
 	want := []string{"ftyp", "free", "free", "moov", "moof", "mdat", "moof", "mdat"}
 	if got := types(top); !equalStrings(got, want) {
 		t.Fatalf("boxes %v, want %v", got, want)
@@ -2996,6 +3484,41 @@ func TestSlotOutsideItsRangeIsRefused(t *testing.T) {
 		if err := w.WriteGOP(testParams(t), gop(0, 10), 0, false); err == nil {
 			t.Errorf("slot of %d bytes accepted", slot)
 		}
+		if n := filesIn(t, w.Dir); n != 0 {
+			t.Errorf("slot of %d bytes: %d file(s) left", slot, n)
+		}
+	}
+}
+
+// The first of the three writes puts the index, less its header, at F+8:
+// alone when the index is as large as the slot, otherwise followed by the
+// header of a free box covering the rest of the slot, whose payload is the
+// slot's own zero bytes (spec section 6.8).
+func TestFinalWritesFillTheSlot(t *testing.T) {
+	_, _, rec, _ := written(t)
+	for _, m := range []int64{rec.SlotSize, rec.SlotSize - 8, rec.SlotSize - 16, 1000} {
+		moov := make([]byte, m)
+		binary.BigEndian.PutUint32(moov, uint32(m))
+		copy(moov[4:], "moov")
+		writes, err := finalWrites(rec, moov)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := writes[0]
+		end, want := first.at+int64(len(first.data)), rec.FtypSize+m
+		if m < rec.SlotSize {
+			want += 8 // the free box's header
+		}
+		if first.at != rec.FtypSize+8 || end != want {
+			t.Errorf("index of %d bytes: the first write covers %d to %d, want %d to %d", m, first.at, end, rec.FtypSize+8, want)
+		}
+		if m == rec.SlotSize {
+			continue
+		}
+		free := first.data[m-8:]
+		if string(free[4:8]) != "free" || int64(binary.BigEndian.Uint32(free)) != rec.SlotSize-m {
+			t.Errorf("index of %d bytes: no free box of %d bytes after it", m, rec.SlotSize-m)
+		}
 	}
 }
 
@@ -3018,7 +3541,7 @@ func TestIndexFitsTheSlotExactlyOrWithRoomForAFreeHeader(t *testing.T) {
 go vet ./internal/segment/
 ```
 
-Expected: the build fails with errors from this list: `undefined: box`, `undefined: readBox`, `undefined: Record`, `undefined: Sample`, `undefined: Finalise`, `undefined: DefaultSlot`, `info.Record undefined (type Info has no field or method Record)`.
+Expected: the build fails with errors from this list: `undefined: box`, `undefined: readBox`, `undefined: Record`, `undefined: Sample`, `undefined: Finalise`, `undefined: finalWrites`, `undefined: DefaultSlot`, `info.Record undefined (type Info has no field or method Record)`.
 
 - [ ] **Step 3: Write the code**
 
@@ -3257,10 +3780,13 @@ func BuildIndex(r *Record, shift int64) ([]byte, error) {
 			return nil, fmt.Errorf("segment: unexpected %s box in the first moov", b.typ)
 		}
 	}
-	if len(mvhd) == 0 || mvhd[8] != 0 {
-		return nil, fmt.Errorf("segment: the first moov has no version 0 mvhd")
+	if err := isHeader(mvhd, "mvhd"); err != nil {
+		return nil, err
 	}
 	movieScale := binary.BigEndian.Uint32(mvhd[20:])
+	if movieScale == 0 {
+		return nil, fmt.Errorf("segment: mvhd timescale is 0")
+	}
 
 	byID := map[uint32]*Track{}
 	for i := range r.Tracks {
@@ -3315,17 +3841,31 @@ func trakID(buf []byte, trak box) (uint32, error) {
 	if err != nil {
 		return 0, err
 	}
-	if buf[tkhd.start+8] != 0 || tkhd.size < 32 {
-		return 0, fmt.Errorf("segment: tkhd is not version 0")
+	if err := isHeader(buf[tkhd.start:tkhd.end()], "tkhd"); err != nil {
+		return 0, err
 	}
 	return binary.BigEndian.Uint32(buf[tkhd.start+20:]), nil
+}
+
+// headerSizes are the sizes of the version 0 mvhd, tkhd and mdhd, which
+// ISO/IEC 14496-12 fixes.
+var headerSizes = map[string]int{"mvhd": 108, "tkhd": 92, "mdhd": 32}
+
+// isHeader checks that b is a whole version 0 box of type typ, one of mvhd,
+// tkhd and mdhd, of the size that version has. Nothing is read from such a
+// box before it is checked.
+func isHeader(b []byte, typ string) error {
+	if len(b) != headerSizes[typ] || string(b[4:8]) != typ || b[8] != 0 {
+		return fmt.Errorf("segment: no version 0 %s of %d bytes", typ, headerSizes[typ])
+	}
+	return nil
 }
 
 // header copies a version 0 mvhd, tkhd or mdhd with its creation and
 // modification times set to 0 and the duration at durAt set.
 func header(b []byte, durAt int, dur uint64) ([]byte, error) {
-	if b[8] != 0 {
-		return nil, fmt.Errorf("segment: %s is not version 0", b[4:8])
+	if err := isHeader(b, string(b[4:8])); err != nil {
+		return nil, err
 	}
 	if dur > math.MaxUint32 {
 		return nil, fmt.Errorf("segment: %s duration %d does not fit 32 bits", b[4:8], dur)
@@ -3382,8 +3922,8 @@ func buildTrak(buf []byte, trak box, t *Track, movieScale uint32, shift int64) (
 	if len(mkids) != 3 {
 		return nil, 0, false, fmt.Errorf("mdia holds boxes other than mdhd, hdlr and minf")
 	}
-	if buf[mdhd.start+8] != 0 {
-		return nil, 0, false, fmt.Errorf("mdhd is not version 0")
+	if err := isHeader(buf[mdhd.start:mdhd.end()], "mdhd"); err != nil {
+		return nil, 0, false, err
 	}
 	mediaScale := binary.BigEndian.Uint32(buf[mdhd.start+20:])
 	if mediaScale == 0 {
@@ -3627,9 +4167,8 @@ import (
 // file is untouched; it has to be rewritten instead (Rewrite).
 var ErrNoFit = errors.New("segment: the index does not fit the slot")
 
-// ftypMinor is the minor version of both the open and the finished ftyp.
-// Spec section 6.8 does not set the finished one; keeping the open file's
-// value means the third write changes only the brands.
+// ftypMinor is the minor version of both the open and the finished ftyp, as
+// spec section 6.8 sets it: the third write changes only the brands.
 const ftypMinor = 1
 
 // finishedBrands are the brands of a finished file's ftyp, in order, repeated
@@ -4197,7 +4736,7 @@ When `Finalise` returns `ErrNoFit`, `FinaliseOrRewrite` rewrites the file as `ft
 
 **Files:**
 - Create: `internal/segment/rewrite.go`, `freespace_unix.go`, `freespace_windows.go`, `rewrite_test.go`
-- Modify: `go.mod` (by `go mod tidy`)
+- Modify: `go.mod` (by `go mod tidy`), `docs/superpowers/specs/2026-11-29-wardreel-core-engine-design.md` (section 11, the licence record)
 
 - [ ] **Step 1: Write the tests**
 
@@ -4210,7 +4749,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -4310,6 +4851,30 @@ func TestCancelledRewriteLeavesTheFileAsItWas(t *testing.T) {
 	}
 	noTmp(t, info.Path)
 }
+
+// DiskFree reports the free space of a real folder, and fails for one that
+// does not exist.
+func TestDiskFree(t *testing.T) {
+	n, err := DiskFree(t.TempDir())
+	if err != nil || n == 0 {
+		t.Fatalf("DiskFree of a temporary folder = %d, %v", n, err)
+	}
+	if _, err := DiskFree(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("no error for a folder that does not exist")
+	}
+}
+
+// A source that ends before the bytes the copy needs is an error, so that a
+// rewrite never puts a shorter file in place of the original.
+func TestCopyRefusesAShortSource(t *testing.T) {
+	err := copyCtx(context.Background(), io.Discard, bytes.NewReader(make([]byte, 10)), 20)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("copy of 10 bytes where 20 were wanted: %v", err)
+	}
+	if err := copyCtx(context.Background(), io.Discard, bytes.NewReader(make([]byte, 20)), 20); err != nil {
+		t.Fatalf("copy of the 20 bytes wanted: %v", err)
+	}
+}
 ```
 
 - [ ] **Step 2: Run them and see the build fail**
@@ -4318,7 +4883,7 @@ func TestCancelledRewriteLeavesTheFileAsItWas(t *testing.T) {
 go vet ./internal/segment/
 ```
 
-Expected: the build fails with errors from this list: `undefined: TmpSuffix`, `undefined: Rewrite`, `undefined: FinaliseOrRewrite`, `undefined: ErrNoSpace`.
+Expected: the build fails with errors from this list: `undefined: TmpSuffix`, `undefined: Rewrite`, `undefined: FinaliseOrRewrite`, `undefined: ErrNoSpace`, `undefined: DiskFree`, `undefined: copyCtx`.
 
 - [ ] **Step 3: Write the code**
 
@@ -4400,8 +4965,11 @@ func Rewrite(ctx context.Context, path string, r *Record, free FreeSpace) error 
 		return err
 	}
 	if err = os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("segment: %w", err)
+		err = fmt.Errorf("segment: %w", err)
+		if rerr := os.Remove(tmp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			err = errors.Join(err, rerr)
+		}
+		return err
 	}
 	syncDir(filepath.Dir(path))
 	return nil
@@ -4428,7 +4996,7 @@ func build(ctx context.Context, path, tmp string, r *Record, moov []byte, body i
 	}
 	head := append(append(finishedFtyp(r.FtypSize), moov...), mdat64Header(16+body)...)
 	if _, err = dst.Write(head); err == nil {
-		err = copyCtx(ctx, dst, io.NewSectionReader(src, r.MoovAt(), body))
+		err = copyCtx(ctx, dst, io.NewSectionReader(src, r.MoovAt(), body), body)
 	}
 	if err == nil {
 		err = dst.Sync()
@@ -4442,9 +5010,11 @@ func build(ctx context.Context, path, tmp string, r *Record, moov []byte, body i
 	return nil
 }
 
-// copyCtx copies in pieces, stopping when ctx is cancelled.
-func copyCtx(ctx context.Context, dst io.Writer, src io.Reader) error {
+// copyCtx copies want bytes in pieces, stopping when ctx is cancelled. A
+// source that ends sooner is an error: the copy would be a shorter file.
+func copyCtx(ctx context.Context, dst io.Writer, src io.Reader, want int64) error {
 	buf := make([]byte, 1<<20)
+	var copied int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -4454,8 +5024,12 @@ func copyCtx(ctx context.Context, dst io.Writer, src io.Reader) error {
 			if _, werr := dst.Write(buf[:n]); werr != nil {
 				return werr
 			}
+			copied += int64(n)
 		}
 		if err == io.EOF {
+			if copied != want {
+				return fmt.Errorf("%w: %d of %d bytes", io.ErrUnexpectedEOF, copied, want)
+			}
 			return nil
 		}
 		if err != nil {
@@ -4535,6 +5109,16 @@ git diff go.mod
 
 Expected: `golang.org/x/sys v0.50.0` moves from the indirect block to the direct one, and nothing else changes.
 
+Check its licence and record it in spec section 11, on a new line after the one Task 5 added:
+
+```bash
+head -1 "$(go env GOMODCACHE)/golang.org/x/sys@v0.50.0/LICENSE"   # Copyright 2009 The Go Authors. (BSD-3-Clause)
+```
+
+```markdown
+- `golang.org/x/sys` v0.50.0: BSD-3-Clause, checked on <today's date>. Used to read free disc space.
+```
+
 - [ ] **Step 5: Run the tests, and vet for the other systems**
 
 ```bash
@@ -4548,7 +5132,7 @@ Expected: both cross-system vets print nothing, then `ok  	github.com/ckir/wardr
 - [ ] **Step 6: Commit**
 
 ```bash
-git add go.mod internal/segment
+git add go.mod internal/segment docs/superpowers/specs/2026-11-29-wardreel-core-engine-design.md
 git commit -m "Rewrite a segment whose index does not fit the slot"
 ```
 
@@ -4574,7 +5158,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"math"
 	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -4905,6 +5491,177 @@ func TestRewrittenFileIsClosed(t *testing.T) {
 		}
 	}
 }
+
+// findBox returns the chain of boxes from the top of b down to the first box
+// of each type in path, or nil if one is missing.
+func findBox(t *testing.T, b []byte, path ...string) []box {
+	t.Helper()
+	parent := box{typ: "file", start: 0, size: int64(len(b)), hdr: 0}
+	var chain []box
+	for _, typ := range path {
+		kids, err := children(b, 0, parent)
+		if err != nil {
+			t.Fatalf("%v: %v", path, err)
+		}
+		i := slices.IndexFunc(kids, func(k box) bool { return k.typ == typ })
+		if i < 0 {
+			return nil
+		}
+		parent = kids[i]
+		chain = append(chain, kids[i])
+	}
+	return chain
+}
+
+// replaceBox puts repl in place of the box at the end of path, fixing the
+// size of every box around it. In a finished file the free box after the
+// moov takes up the difference, so the mdat, and every chunk, stays where
+// it was.
+func replaceBox(t *testing.T, b, repl []byte, path ...string) []byte {
+	t.Helper()
+	chain := findBox(t, b, path...)
+	if chain == nil {
+		t.Fatalf("no %v", path)
+	}
+	target := chain[len(chain)-1]
+	delta := int64(len(repl)) - target.size
+	out := append(append(append([]byte(nil), b[:target.start]...), repl...), b[target.end():]...)
+	for _, c := range chain[:len(chain)-1] {
+		binary.BigEndian.PutUint32(out[c.start:], uint32(c.size+delta))
+	}
+	at := chain[0].end() + delta // where the box after the moov now starts
+	if string(out[at+4:at+8]) != "free" {
+		return out
+	}
+	size := int64(binary.BigEndian.Uint32(out[at:])) - delta
+	if size < 8 {
+		t.Fatalf("the free box cannot take up %d bytes", delta)
+	}
+	rest := out[at+size+delta:]
+	return append(append(append([]byte(nil), out[:at]...), append(freeHeader(size), make([]byte, size-8)...)...), rest...)
+}
+
+// A box shorter than the recorder writes it, with every size around it
+// consistent, is damage in an open file (spec section 6.8, "The boxes
+// recovery reads"). In a finished file rule 1 does not take it when it is a
+// box rule 1 reads: the mvhd, the handler and the sample tables that place
+// the samples. Classifying never panics on any of them.
+func TestShrunkBoxesAreNeitherOpenNorClosed(t *testing.T) {
+	_, open, _, _ := written(t)
+	fin, _ := finishedBytes(t)
+	trak := []string{"moov", "trak"}
+	mdia := append(append([]string{}, trak...), "mdia")
+	minf := append(append([]string{}, mdia...), "minf")
+	stbl := append(append([]string{}, minf...), "stbl")
+	paths := [][]string{
+		{"moov", "mvhd"}, append(append([]string{}, trak...), "tkhd"), append(append([]string{}, mdia...), "mdhd"),
+		append(append([]string{}, mdia...), "hdlr"), append(append([]string{}, minf...), "vmhd"),
+		append(append([]string{}, minf...), "dinf"), append(append([]string{}, stbl...), "stsd"),
+		append(append([]string{}, stbl...), "stts"), append(append([]string{}, stbl...), "stsc"),
+		append(append([]string{}, stbl...), "stsz"), append(append([]string{}, stbl...), "stco"),
+		append(append([]string{}, stbl...), "stss"), {"moov", "mvex", "trex"},
+	}
+	for name, src := range map[string][]byte{"open": open, "finished": fin} {
+		base := int64(0)
+		if name == "open" {
+			base = int64(bytes.Index(src, []byte("moov"))) - 4
+		}
+		for _, p := range paths {
+			chain := findBox(t, src[base:], p...)
+			if chain == nil {
+				continue
+			}
+			b := chain[len(chain)-1]
+			for _, keep := range []int64{8, 9, 12, 16, 20, 24} {
+				if keep >= b.size {
+					continue
+				}
+				repl := append([]byte(nil), src[base+b.start:base+b.start+keep]...)
+				binary.BigEndian.PutUint32(repl, uint32(keep))
+				x := append(append([]byte(nil), src[:base]...), replaceBox(t, src[base:], repl, p...)...)
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							t.Errorf("%s, %v cut to %d bytes: classifying panicked: %v", name, p, keep, r)
+						}
+					}()
+					c := classifyBytes(t, x)
+					read := slices.Contains([]string{"mvhd", "hdlr", "stsz", "stsc", "stco", "stss"}, p[len(p)-1])
+					if name == "open" && c.Class != ClassDamaged || name == "finished" && read && c.Class == ClassClosed {
+						t.Errorf("%s, %v cut to %d bytes: %v", name, p, keep, c)
+					}
+				}()
+			}
+		}
+	}
+}
+
+// A finished file whose index breaks one requirement of rule 1 is not
+// closed: rule 4 may restore it, or it is damaged (spec section 6.8, rule 1).
+func TestIndexLookalikesAreNotClosed(t *testing.T) {
+	fin, _ := finishedBytes(t)
+	stbl := []string{"moov", "trak", "mdia", "minf", "stbl"}
+	at := func(path ...string) box {
+		chain := findBox(t, fin, path...)
+		if chain == nil {
+			t.Fatalf("no %v", path)
+		}
+		return chain[len(chain)-1]
+	}
+	edit := func(f func(x []byte)) []byte {
+		x := append([]byte(nil), fin...)
+		f(x)
+		return x
+	}
+	dinf := at("moov", "trak", "mdia", "minf", "dinf")
+	stss := at(append(stbl, "stss")...)
+	stco := at(append(stbl, "stco")...)
+	hdlr := at("moov", "trak", "mdia", "hdlr")
+	mvhd := at("moov", "mvhd")
+	// The keyframe table emptied, its size made to fit.
+	empty := append([]byte{0, 0, 0, 16}, fin[stss.start+4:stss.start+16]...)
+	binary.BigEndian.PutUint32(empty[12:], 0)
+	// The chunk offsets as 64-bit ones, the first near the top of the range,
+	// so that adding sample sizes to it wraps round.
+	n := int(binary.BigEndian.Uint32(fin[stco.start+12:]))
+	co64 := binary.BigEndian.AppendUint32(nil, uint32(16+8*n))
+	co64 = append(append(co64, "co64"...), fin[stco.start+8:stco.start+16]...)
+	for i := range n {
+		off := uint64(binary.BigEndian.Uint32(fin[stco.start+16+4*int64(i):]))
+		if i == 0 {
+			off = math.MaxInt64 - 8
+		}
+		co64 = binary.BigEndian.AppendUint64(co64, off)
+	}
+	// Two bytes left over at the end of the ftyp, the free box after the
+	// moov two shorter, so that the mdat stays where it was.
+	moov := at("moov")
+	free := findBox(t, fin, "free")[0]
+	ragged := append(append([]byte(nil), fin[:moov.start]...), 'a', 'b')
+	ragged = append(ragged, fin[moov.start:moov.end()]...)
+	ragged = append(append(ragged, freeHeader(free.size-2)...), make([]byte, free.size-10)...)
+	ragged = append(ragged, fin[free.end():]...)
+	binary.BigEndian.PutUint32(ragged, uint32(moov.start+2))
+	cases := map[string][]byte{
+		"an ftyp with bytes left over": ragged,
+		"an mvex in the moov":          edit(func(x []byte) { copy(x[dinf.start+4:], "mvex") }),
+		"a free box in the moov":       edit(func(x []byte) { copy(x[dinf.start+4:], "free") }),
+		"a skip box in the moov":       edit(func(x []byte) { copy(x[dinf.start+4:], "skip") }),
+		"no mvhd":                      edit(func(x []byte) { copy(x[mvhd.start+4:], "xvhd") }),
+		"another major brand":          edit(func(x []byte) { copy(x[8:12], "mp42") }),
+		"no video track":               edit(func(x []byte) { copy(x[hdlr.start+16:], "soun") }),
+		"a keyframe table one too long": edit(func(x []byte) {
+			binary.BigEndian.PutUint32(x[stss.start+12:], binary.BigEndian.Uint32(x[stss.start+12:])+1)
+		}),
+		"an empty keyframe table":   replaceBox(t, fin, empty, append(stbl, "stss")...),
+		"a chunk offset that wraps": replaceBox(t, fin, co64, append(stbl, "stco")...),
+	}
+	for name, x := range cases {
+		if c := classifyBytes(t, x); c.Class == ClassClosed {
+			t.Errorf("%s: %v, want not closed", name, c)
+		}
+	}
+}
 ```
 
 `internal/segment/grammar_test.go`:
@@ -5105,6 +5862,79 @@ func TestCutHeadHeaderMustBeginTheRecordersHeader(t *testing.T) {
 		}
 	}
 }
+
+// Files that miss the boxes the recorder writes by one detail are damage,
+// never a creation stub to delete or a fragment to cut, even where the file
+// ends inside the box that is wrong (spec section 6.8, "The boxes recovery
+// reads": boxes as the recorder writes them, the bytes present of a cut box
+// following the grammar as far as they go).
+func TestNearMissesOfTheRecordersBoxesAreDamage(t *testing.T) {
+	_, open, _, _ := written(t)
+	at := func(path ...string) box {
+		chain := findBox(t, open, path...)
+		if chain == nil {
+			t.Fatalf("no %v", path)
+		}
+		return chain[len(chain)-1]
+	}
+	stbl := []string{"moov", "trak", "mdia", "minf", "stbl"}
+	// grown adds 4 to the size field of a box and of every box around it, and
+	// ends the file 12 bytes into the box, so that only the box's own size
+	// can show the damage.
+	grown := func(path ...string) []byte {
+		x := append([]byte(nil), open...)
+		chain := findBox(t, open, path...)
+		for _, c := range chain {
+			binary.BigEndian.PutUint32(x[c.start:], uint32(c.size+4))
+		}
+		return x[:chain[len(chain)-1].start+12]
+	}
+	edit := func(cut int64, f func(x []byte)) []byte {
+		x := append([]byte(nil), open...)
+		f(x)
+		if cut > 0 {
+			x = x[:cut]
+		}
+		return x
+	}
+	stts, stsc := at(append(stbl, "stts")...), at(append(stbl, "stsc")...)
+	stsd := at(append(stbl, "stsd")...)
+	mvhd := at("moov", "mvhd")
+	moov, mvex := at("moov"), at("moov", "mvex")
+	trun := at("moof", "traf", "trun")
+	cases := map[string][]byte{
+		"an mvhd of another size":  grown("moov", "mvhd"),
+		"a tkhd of another size":   grown("moov", "trak", "tkhd"),
+		"an mdhd of another size":  grown("moov", "trak", "mdia", "mdhd"),
+		"a trex of another size":   grown("moov", "mvex", "trex"),
+		"an mfhd of another size":  grown("moof", "mfhd"),
+		"an mvhd with timescale 0": edit(0, func(x []byte) { binary.BigEndian.PutUint32(x[mvhd.start+20:], 0) }),
+		// the sample tables in another order
+		"stsc before stts": edit(0, func(x []byte) {
+			s := append([]byte(nil), x[stts.start:stts.end()]...)
+			copy(x[stts.start:], x[stsc.start:stsc.end()])
+			copy(x[stsc.start:], s)
+		}),
+		// an stsd whose one description, filling it, is too small to be a
+		// box, the file ending inside it
+		"an stsd of 20 bytes": replaceBox(t, open,
+			[]byte{0, 0, 0, 20, 's', 't', 's', 'd', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 4}, append(stbl, "stsd")...)[:stsd.start+18],
+		// a cut field whose bytes present are already wrong
+		"a cut stsd count":   edit(stsd.start+14, func(x []byte) { x[stsd.start+13] = 0xff }),
+		"a cut set of flags": edit(trun.start+10, func(x []byte) { x[trun.start+9] = 0xff }),
+		// mvex and moov 4 bytes longer, the file ending 2 bytes after the last
+		// trex: no box of 8 bytes fits in the 4 left, so the 2 bytes begin none
+		"a header with no room": edit(mvex.end()+2, func(x []byte) {
+			binary.BigEndian.PutUint32(x[mvex.start:], uint32(mvex.size+4))
+			binary.BigEndian.PutUint32(x[moov.start:], uint32(moov.size+4))
+		}),
+	}
+	for name, x := range cases {
+		if c := classifyBytes(t, x); c.Class != ClassDamaged {
+			t.Errorf("%s: %v, want damaged", name, c)
+		}
+	}
+}
 ```
 
 `internal/segment/recover_test.go`:
@@ -5299,7 +6129,7 @@ func TestCutHeaderThatBeginsNoAllowedBoxIsDamage(t *testing.T) {
 			return x
 		},
 		"an mdat header of the wrong size": func() []byte {
-			at := last + 208
+			at := last + int64(binary.BigEndian.Uint32(b[last:])) // the mdat after the last moof
 			x := append([]byte(nil), b[:at+3]...)
 			x[at+3-1]++
 			return x
@@ -5748,6 +6578,31 @@ func TestRepairActsOnEachClass(t *testing.T) {
 		t.Error("repaired file does not carry the normal index")
 	}
 
+	// A cut file whose index does not fit the slot, with no room to rewrite
+	// it: the cut stands, the file stays in the open layout, and the outcome
+	// says so.
+	big := bigRecording(t, false)
+	whole, err := os.ReadFile(big.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(big.Path, append(whole, 0, 0, 0), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bc, err := Classify(big.Path)
+	if err != nil || bc.CutTo != int64(len(whole)) {
+		t.Fatalf("big file with three stray bytes: %v, %v", bc, err)
+	}
+	noRoom := func(string) (uint64, error) { return 0, nil }
+	out, err = Repair(ctx, big.Path, bc, noRoom)
+	var re RepairError
+	if out != Cut || !errors.As(err, &re) {
+		t.Errorf("cut, then no room to rewrite: %v, %v", out, err)
+	}
+	if again, err := Classify(big.Path); err != nil || again.Class != ClassOpen || again.CutTo != 0 {
+		t.Errorf("after the cut: %v, %v; want open with nothing more to cut", again, err)
+	}
+
 	bad := append([]byte(nil), b...)
 	bad[rec.MoovAt()+int64(len(rec.Moov))+3]++ // the first moof's size
 	damagedFile := file("damaged.mp4", bad)
@@ -5922,7 +6777,7 @@ func TestRebuiltIndexEqualsTheNormalOneForRealVideo(t *testing.T) {
 go vet ./internal/segment/
 ```
 
-Expected: the build fails with errors from this list: `undefined: Classification`, `undefined: Class`, `undefined: ClassClosed`, `undefined: ClassOpen`, `undefined: classify`, `undefined: reader`.
+Expected: the build fails with errors from this list: `undefined: Classification`, `undefined: Class`, `undefined: ClassClosed`, `undefined: ClassOpen`, `undefined: classify`, `undefined: reader`, `undefined: Cut`.
 
 - [ ] **Step 3: Write the code**
 
@@ -6166,7 +7021,7 @@ func readTraf(buf []byte, moof, traf box, tracks []trackInfo, fr *fragment) erro
 		return err
 	}
 	d := at(tfdt)
-	if d[8] != 1 || len(d) != 20 {
+	if len(d) != 20 || d[8] != 1 {
 		return fmt.Errorf("segment: a decode time box the recorder does not write")
 	}
 	baseTime := binary.BigEndian.Uint64(d[12:])
@@ -6285,23 +7140,42 @@ var shapes map[string]shape
 func init() {
 	one := func(types ...string) part { return part{types: types} }
 	many := func(types ...string) part { return part{types: types, many: true} }
-	free := shape{} // payload not checked
 	shapes = map[string]shape{
 		"moov": {kids: []part{one("mvhd"), many("trak"), one("mvex")}},
-		"mvhd": free,
+		"mvhd": {leaf: fullBox(108, 0)}, // sizes of version 0, fixed by ISO/IEC 14496-12
 		"trak": {kids: []part{one("tkhd"), one("mdia")}},
-		"tkhd": free,
+		"tkhd": {leaf: fullBox(92, 0)},
 		"mdia": {kids: []part{one("mdhd"), one("hdlr"), one("minf")}},
-		"mdhd": free,
-		"hdlr": free,
+		"mdhd": {leaf: fullBox(32, 0)},
+		"hdlr": {leaf: hdlrLeaf},
 		"minf": {kids: []part{one("vmhd", "smhd"), one("dinf"), one("stbl")}},
-		"vmhd": free,
-		"smhd": free,
-		"dinf": free,
-		"stbl": {kids: []part{one("stsd"), many("stts", "stsc", "stsz", "stco")}},
+		"vmhd": {leaf: fullBox(20, 0)},
+		"smhd": {leaf: fullBox(16, 0)},
+		"dinf": {kids: []part{one("dref")}},
+		"dref": {leaf: func(p []byte, size int64) error {
+			// version 0 and at least one data reference; the references
+			// themselves are not walked
+			if size < 16 {
+				return fmt.Errorf("a dref of %d bytes", size)
+			}
+			if err := prefixIs(p, 0, []byte{0}, "a dref that is not of version 0"); err != nil {
+				return err
+			}
+			if len(p) >= 8 && binary.BigEndian.Uint32(p[4:]) == 0 {
+				return fmt.Errorf("a dref with no data reference")
+			}
+			return nil
+		}},
+		// The sample tables of a first moov, in the order the recorder
+		// writes them.
+		"stbl": {kids: []part{one("stsd"), one("stts"), one("stsc"), one("stsz"), one("stco")}},
 		"stsd": {leaf: func(p []byte, size int64) error {
 			// version and flags, the number of sample descriptions, then the
-			// one description, which fills the rest
+			// one description, which fills the rest and is a box of at least
+			// 8 bytes
+			if size < 24 {
+				return fmt.Errorf("an stsd of %d bytes", size)
+			}
 			if err := fieldIs(p, 4, 1, "an stsd that does not hold one sample description"); err != nil {
 				return err
 			}
@@ -6320,9 +7194,9 @@ func init() {
 			return fieldIs(p, 8, 0, "an stsz with entries in a first moov")
 		}},
 		"mvex": {kids: []part{many("trex")}},
-		"trex": free,
+		"trex": {leaf: fullBox(32, 0)},
 		"moof": {kids: []part{one("mfhd"), many("traf")}},
-		"mfhd": free,
+		"mfhd": {leaf: fullBox(16, 0)},
 		"traf": {kids: []part{one("tfhd"), one("tfdt"), one("trun")}},
 		"tfhd": {leaf: func(p []byte, size int64) error {
 			if size != 16 {
@@ -6339,6 +7213,31 @@ func init() {
 		}},
 		"trun": {leaf: trunLeaf},
 	}
+}
+
+// fullBox is a box of exactly n bytes whose version is v.
+func fullBox(n int64, v byte) func([]byte, int64) error {
+	return func(p []byte, size int64) error {
+		if size != n {
+			return fmt.Errorf("a box of %d bytes where the recorder writes %d", size, n)
+		}
+		return prefixIs(p, 0, []byte{v}, "a box of a version the recorder does not write")
+	}
+}
+
+// hdlrLeaf checks a handler: version 0, a video or sound handler, and room
+// for the fixed fields and the end of a name.
+func hdlrLeaf(p []byte, size int64) error {
+	if size < 33 {
+		return fmt.Errorf("an hdlr of %d bytes", size)
+	}
+	if err := prefixIs(p, 0, []byte{0}, "an hdlr that is not of version 0"); err != nil {
+		return err
+	}
+	if prefixIs(p, 8, []byte("vide"), "") != nil && prefixIs(p, 8, []byte("soun"), "") != nil {
+		return fmt.Errorf("an hdlr for neither video nor sound")
+	}
+	return nil
 }
 
 // emptyTable is a sample table with no entries: a full box of n bytes whose
@@ -6358,6 +7257,14 @@ func emptyTable(n int64) func([]byte, int64) error {
 func trunLeaf(p []byte, size int64) error {
 	if err := prefixIs(p, 0, []byte{1}, "a trun that is not of version 1"); err != nil {
 		return err
+	}
+	// The flags, byte by byte as far as they are present: the data offset
+	// and every sample's duration and size always, sample flags and display
+	// offsets perhaps, and nothing else.
+	if len(p) > 1 && p[1] != 0 ||
+		len(p) > 2 && (p[2]&^0x0f != 0 || p[2]&0x03 != 0x03) ||
+		len(p) > 3 && p[3] != 0x01 {
+		return fmt.Errorf("a trun with flags the recorder does not write")
 	}
 	if len(p) < 4 {
 		return nil
@@ -6383,12 +7290,9 @@ func trunLeaf(p []byte, size int64) error {
 	return nil
 }
 
-// fieldIs checks the 32-bit field at p[at:] when all of it is present.
+// fieldIs checks the bytes present of the 32-bit field at p[at:].
 func fieldIs(p []byte, at int, want uint32, why string) error {
-	if len(p) >= at+4 && binary.BigEndian.Uint32(p[at:]) != want {
-		return fmt.Errorf("%s", why)
-	}
-	return nil
+	return prefixIs(p, at, binary.BigEndian.AppendUint32(nil, want), why)
 }
 
 // prefixIs checks the bytes of want at p[at:] that are present.
@@ -6418,7 +7322,7 @@ func headerBegins(h []byte, types []string, room int64) bool {
 			hi |= 0xff
 		}
 	}
-	if len(types) == 0 || hi < 8 || lo > uint64(room) {
+	if len(types) == 0 || room < 8 || hi < 8 || lo > uint64(room) {
 		return false
 	}
 	if len(h) <= 4 {
@@ -6684,7 +7588,7 @@ func finished(rd reader) (Classification, bool, error) {
 	if isRead(err) {
 		return Classification{}, false, err
 	}
-	if err != nil || ft.typ != "ftyp" || ft.size < 16 || ft.end() > rd.size {
+	if err != nil || ft.typ != "ftyp" || ft.size < 16 || (ft.size-16)%4 != 0 || ft.end() > rd.size {
 		return Classification{}, false, nil
 	}
 	b, err := rd.bytes(0, ft.size)
@@ -6703,7 +7607,7 @@ func finished(rd reader) (Classification, bool, error) {
 	if isRead(err) {
 		return Classification{}, false, err
 	}
-	if err != nil || mv.typ != "moov" || mv.end() > rd.size || mv.size > MaxSlot+12 {
+	if err != nil || mv.typ != "moov" || mv.end() > rd.size || mv.size > maxFinishedMoov {
 		return Classification{}, false, nil
 	}
 	at := mv.end()
@@ -6741,6 +7645,12 @@ func readOnly(err error) error {
 	return nil
 }
 
+// maxFinishedMoov bounds the memory rule 1 reads a finished index into. The
+// spec sets no limit; a recorded index this large would need several million
+// pictures in one segment. A larger one is not rule 1's, and falls to the
+// rules below.
+const maxFinishedMoov = 64 << 20
+
 // finishedIndex checks a finished file's moov: no mvex and no unused box
 // anywhere inside it, at least one video track with a picture, a non-empty
 // keyframe table in every video track, and every chunk inside the mdat's
@@ -6772,6 +7682,9 @@ func finishedIndex(moov []byte, base, lo, hi int64) string {
 		return why
 	}
 	kids, _ := children(moov, 0, top)
+	if mv, err := child(kids, "mvhd"); err != nil || isHeader(moov[mv.start:mv.end()], "mvhd") != nil {
+		return "lacks a version 0 mvhd"
+	}
 	pictures := 0
 	for _, trak := range kids {
 		if trak.typ != "trak" {
@@ -6808,7 +7721,7 @@ func checkTrak(moov []byte, trak box, lo, hi int64) (int, bool, string) {
 		return b, true
 	}
 	hdlr, ok := get(trak, "mdia", "hdlr")
-	if !ok || hdlr.size < 20 {
+	if !ok || hdlrLeaf(moov[hdlr.start+8:hdlr.end()], hdlr.size) != nil {
 		return 0, false, "has a track without a handler"
 	}
 	video := string(moov[hdlr.start+16:hdlr.start+20]) == "vide"
@@ -6844,6 +7757,9 @@ func checkTrak(moov []byte, trak box, lo, hi int64) (int, bool, string) {
 	}
 	var offs []int64
 	if b := table("stco"); b != nil {
+		if len(b) < 16 {
+			return 0, false, "has an stco of the wrong length"
+		}
 		n := int(binary.BigEndian.Uint32(b[12:]))
 		if len(b) != 16+4*n {
 			return 0, false, "has an stco of the wrong length"
@@ -6852,6 +7768,9 @@ func checkTrak(moov []byte, trak box, lo, hi int64) (int, bool, string) {
 			offs = append(offs, int64(binary.BigEndian.Uint32(b[16+4*i:])))
 		}
 	} else if b := table("co64"); b != nil {
+		if len(b) < 16 {
+			return 0, false, "has a co64 of the wrong length"
+		}
 		n := int(binary.BigEndian.Uint32(b[12:]))
 		if len(b) != 16+8*n {
 			return 0, false, "has a co64 of the wrong length"
@@ -6886,7 +7805,9 @@ func checkTrak(moov []byte, trak box, lo, hi int64) (int, bool, string) {
 				end += size(sample)
 				sample++
 			}
-			if at < lo || end > hi {
+			// at is checked on its own too: a co64 offset near the top of
+			// the 64-bit range would make end wrap round.
+			if at < lo || at > hi || end > hi {
 				return 0, false, fmt.Sprintf("puts a chunk at %d to %d, outside the mdat (%d to %d)", at, end, lo, hi)
 			}
 		}
@@ -6898,6 +7819,9 @@ func checkTrak(moov []byte, trak box, lo, hi int64) (int, bool, string) {
 		stss := table("stss")
 		if len(stss) < 16 || binary.BigEndian.Uint32(stss[12:]) == 0 {
 			return 0, false, "has a video track with no keyframe table, or an empty one"
+		}
+		if len(stss) != 16+4*int(binary.BigEndian.Uint32(stss[12:])) {
+			return 0, false, "has a keyframe table of the wrong length"
 		}
 	}
 	return count, video, ""
@@ -7373,13 +8297,16 @@ type Outcome int
 
 // The outcomes of Repair.
 const (
-	Untouched Outcome = iota // closed or damaged: left as it is
+	Untouched Outcome = iota // closed or damaged, or could not be cut: left as it is
 	Deleted                  // a creation stub, or an open file with no complete fragment
 	Finalised                // now an ordinary MP4
+	Cut                      // cut back to its last complete fragment, then not finalised
 )
 
 // RepairError is returned when a file should have been finalised and could
-// not be, for lack of space or an I/O error: the segment is unfinalised.
+// not be, for lack of space or an I/O error: the segment is unfinalised. The
+// Outcome says whether the file was cut first (Cut) or not (Untouched); a
+// cut file keeps the open layout and classifies the same way again.
 type RepairError struct{ Err error }
 
 func (e RepairError) Error() string { return fmt.Sprintf("segment: could not finalise: %v", e.Err) }
@@ -7413,6 +8340,9 @@ func Repair(ctx context.Context, path string, c Classification, free FreeSpace) 
 			}
 		}
 		if err := FinaliseOrRewrite(ctx, path, c.Record, free); err != nil {
+			if c.CutTo > 0 {
+				return Cut, RepairError{err}
+			}
 			return Untouched, RepairError{err}
 		}
 		return Finalised, nil
@@ -7441,11 +8371,11 @@ git commit -m "Classify and repair segment files by their content"
 
 ### Task 9: The recorder finalises every segment it closes
 
-`record.Run` hands every closed segment to a finaliser that works one segment at a time off the recording path, with room for two waiting (twice the one camera), and reports each segment once its state is settled: `Closed`, `Unfinalised` or, for a write error, `Damaged`. A normal stop finalises what is waiting for up to 10 seconds and leaves the rest open. `Run` now returns a write or close that failed at the very end, and not one the recorder recovered from (plan 1's "Later plans" item); a package variable `writeGroup` lets a test make a write fail. A new pipeline test plays a B-frame clip through the test server, ingest and the recorder, and checks with FFmpeg that the finished file shows every picture in order from time 0.
+`record.Run` hands every closed segment to a finaliser that works one segment at a time off the recording path, with room for two waiting (twice the one camera), and reports each segment once its state is settled, one report at a time and with the file's size after finalising: `Closed`, `Unfinalised` or, for a write error whose partial fragment could not be taken out, `Damaged`. The `record` command's log line now carries that state. A normal stop finalises what is waiting for up to 10 seconds and leaves the rest open. `Run` now returns a write or close that failed at the very end, and not one the recorder recovered from (plan 1's "Later plans" item); a package variable `writeGroup` lets a test make a write fail. A new pipeline test plays a B-frame clip through the test server, ingest and the recorder, and checks with FFmpeg that the finished file shows every picture in order from time 0.
 
 **Files:**
 - Create: `internal/record/finalise.go`, `internal/record/finalise_test.go`, `internal/record/contract_test.go`
-- Replace: `internal/record/record.go`, `internal/record/pipeline_test.go`
+- Replace: `internal/record/record.go`, `internal/record/pipeline_test.go`, `cmd/wardreel/main.go`, `cmd/wardreel/main_test.go`
 
 - [ ] **Step 1: Write the tests**
 
@@ -7458,7 +8388,10 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -7590,6 +8523,53 @@ func TestShutdownLimitLeavesUnfinishedSegmentsOpen(t *testing.T) {
 		t.Fatalf("%d reports, want 2", len(r.got))
 	}
 }
+
+// A finalised segment reports the size its file has after finalising, which
+// a rewrite changes (spec section 6.8).
+func TestFinalisedSegmentReportsItsNewSize(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.mp4")
+	if err := os.WriteFile(path, make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := &reports{}
+	f := newFinaliser(2, r.add, quiet())
+	f.do = func(_ context.Context, p string, _ *segment.Record, _ segment.FreeSpace) error {
+		return os.WriteFile(p, make([]byte, 150), 0o644) // as a rewrite might leave it
+	}
+	in := waiting(path)
+	in.Bytes = 100
+	f.add(in)
+	f.stop(time.Second)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.got) != 1 || r.got[0].State != segment.Closed || r.got[0].Bytes != 150 {
+		t.Fatalf("reports %+v, want one closed segment of 150 bytes", r.got)
+	}
+}
+
+// Reports are made one at a time, although both the worker and the caller
+// of add settle segments.
+func TestReportsAreNeverConcurrent(t *testing.T) {
+	var inside, most atomic.Int32
+	entered := make(chan struct{}, 2)
+	report := func(segment.Info) {
+		n := inside.Add(1)
+		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+		}
+		entered <- struct{}{}
+		time.Sleep(200 * time.Millisecond)
+		inside.Add(-1)
+	}
+	f := newFinaliser(2, report, quiet())
+	f.do = func(context.Context, string, *segment.Record, segment.FreeSpace) error { return nil }
+	f.add(waiting("a")) // settled by the worker
+	<-entered
+	f.add(segment.Info{Path: "b", State: segment.Damaged}) // settled here, while "a" is being reported
+	f.stop(time.Second)
+	if most.Load() != 1 {
+		t.Fatalf("%d reports at once, want 1", most.Load())
+	}
+}
 ```
 
 `internal/record/contract_test.go`:
@@ -7613,18 +8593,21 @@ import (
 	"github.com/ckir/wardreel/internal/testclip"
 )
 
-// failWrites makes every group write fail while on is set, and restores the
-// real write when the test ends.
-func failWrites(t *testing.T, on *atomic.Bool) {
+// failWrites makes every group write fail while on is set, counting the
+// failures, and restores the real write when the test ends.
+func failWrites(t *testing.T, on *atomic.Bool) *atomic.Int32 {
 	t.Helper()
+	var failed atomic.Int32
 	real := writeGroup
 	writeGroup = func(w *segment.Writer, g ringbuf.GOP) error {
 		if on.Load() {
+			failed.Add(1)
 			return errors.New("disc refused the write")
 		}
 		return real(w, g)
 	}
 	t.Cleanup(func() { writeGroup = real })
+	return &failed
 }
 
 // runCamera records a test camera until stop is called, and returns the
@@ -7650,34 +8633,41 @@ func runCamera(t *testing.T, onSegment func(segment.Info)) (stop func() error) {
 // must not take a recording that lost its end for a clean stop.
 func TestRunReportsAWriteThatFailsAtTheEnd(t *testing.T) {
 	var failing atomic.Bool
-	failWrites(t, &failing)
+	failed := failWrites(t, &failing)
 	add, get := collectSegments()
 	stop := runCamera(t, add)
 	waitFor(t, 20*time.Second, "a closed file", func() bool { return len(get()) >= 1 })
 	failing.Store(true)
-	time.Sleep(time.Second) // groups arrive and fail
+	waitFor(t, 20*time.Second, "a write that fails", func() bool { return failed.Load() >= 1 })
 	if err := stop(); err == nil {
 		t.Fatal("Run returned nil although the last writes failed")
 	}
 }
 
 // A write that fails mid-run, followed by groups written normally, is not
-// Run's error: the recording went on. (The failure here is made above the
-// writer, so the file itself stays intact; how the writer marks a file whose
-// own write failed is tested in package segment.)
+// Run's error: the recording went on. The failure here is made above the
+// writer, so the file it closes is whole, as one is after the writer has
+// taken a failed fragment out: it is finalised like any other (spec section
+// 6.8). How the writer takes the fragment out, and marks a file where it
+// cannot, is tested in package segment.
 func TestRunRecoversFromAWriteThatFailsMidRun(t *testing.T) {
 	var failing atomic.Bool
-	failWrites(t, &failing)
+	failed := failWrites(t, &failing)
 	add, get := collectSegments()
 	stop := runCamera(t, add)
 	waitFor(t, 20*time.Second, "a closed file", func() bool { return len(get()) >= 1 })
 	failing.Store(true)
-	time.Sleep(time.Second)
+	waitFor(t, 20*time.Second, "a write that fails", func() bool { return failed.Load() >= 1 })
 	failing.Store(false)
 	n := len(get())
 	waitFor(t, 20*time.Second, "files after the failure", func() bool { return len(get()) >= n+2 })
 	if err := stop(); err != nil {
 		t.Fatalf("Run: %v, want nil after recovering", err)
+	}
+	for _, i := range get() {
+		if i.State != segment.Closed || i.Damaged {
+			t.Errorf("%s: state %v, damaged %v; want every file finalised", i.Path, i.State, i.Damaged)
+		}
 	}
 }
 ```
@@ -7853,7 +8843,7 @@ func checkBFrames(t *testing.T, codec media.Codec) {
 		for _, line := range strings.Split(strings.ReplaceAll(string(out), "\r", ""), "\n") {
 			p, d, ok := strings.Cut(strings.TrimSpace(line), ",")
 			pv, e1 := strconv.ParseInt(p, 10, 64)
-			dv, e2 := strconv.ParseInt(d, 10, 64)
+			dv, e2 := strconv.ParseInt(strings.TrimRight(d, ","), 10, 64) // ffprobe may end the line with a comma
 			if ok && e1 == nil && e2 == nil && pv != dv {
 				reordered = true
 			}
@@ -7883,13 +8873,134 @@ func TestBFramesReachTheFinishedFile(t *testing.T) {
 }
 ```
 
+Replace `cmd/wardreel/main_test.go` with (plan 1's file, now checking the `state` field):
+
+```go
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ckir/wardreel/internal/media"
+	"github.com/ckir/wardreel/internal/rtsptest"
+	"github.com/ckir/wardreel/internal/segment"
+	"github.com/ckir/wardreel/internal/testclip"
+)
+
+func TestUsageErrors(t *testing.T) {
+	cases := map[string][]string{
+		"no arguments":    {},
+		"unknown command": {"serve"},
+		"no address":      {"record", "--out", "x"},
+		"no folder":       {"record", "--url", "rtsp://h/s"},
+		"stray argument":  {"record", "--url", "rtsp://h/s", "--out", "x", "extra"},
+		"unknown flag":    {"record", "--nope"},
+	}
+	for name, args := range cases {
+		var stderr bytes.Buffer
+		if code := run(context.Background(), args, &stderr); code != 2 {
+			t.Errorf("%s: exit code %d, want 2", name, code)
+		}
+		if !strings.Contains(stderr.String(), "usage: wardreel record") {
+			t.Errorf("%s: usage not printed", name)
+		}
+	}
+}
+
+func TestBadCameraNameFails(t *testing.T) {
+	var stderr bytes.Buffer
+	code := run(context.Background(), []string{"record", "--url", "rtsp://h/s", "--out", t.TempDir(), "--camera", "../x"}, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "camera name") {
+		t.Fatalf("stderr = %q", stderr.String())
+	}
+}
+
+// Being told to stop is not a failure: the command exits with 0 even when the
+// camera was never reached.
+func TestStopRequestExitsCleanly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(300*time.Millisecond, cancel)
+	var stderr bytes.Buffer
+	code := run(ctx, []string{"record", "--url", "rtsp://127.0.0.1:1/none", "--out", t.TempDir()}, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code %d, want 0; stderr: %s", code, stderr.String())
+	}
+}
+
+func TestOptionsComeFromTheCommandLine(t *testing.T) {
+	var stderr bytes.Buffer
+	o, ok := options([]string{"record", "--url", "rtsp://h/s", "--out", "d", "--camera", "yard", "--segment", "90s", "--udp"}, &stderr)
+	if !ok {
+		t.Fatalf("not accepted: %s", stderr.String())
+	}
+	if o.URL != "rtsp://h/s" || o.Dir != "d" || o.Camera != "yard" || o.SegmentLen != 90*time.Second || !o.UDP {
+		t.Fatalf("options = %+v", o)
+	}
+	o, ok = options([]string{"record", "--url", "rtsp://h/s", "--out", "d"}, &stderr)
+	if !ok || o.Camera != "camera" || o.SegmentLen != time.Minute || o.UDP {
+		t.Fatalf("defaults = %+v", o)
+	}
+}
+
+func TestReportSaysWhatHappenedToASegment(t *testing.T) {
+	var out bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&out, nil))
+	report(log, "yard", segment.Info{Path: "a.mp4", State: segment.Closed, Duration: 5 * time.Second, Bytes: 1234})
+	good := out.String()
+	for _, want := range []string{"level=INFO", "segment closed", "camera=yard", "path=a.mp4", "state=closed", "duration=5s", "bytes=1234"} {
+		if !strings.Contains(good, want) {
+			t.Errorf("good segment: %q not in %s", want, good)
+		}
+	}
+	out.Reset()
+	report(log, "yard", segment.Info{Path: "b.mp4", State: segment.Damaged, Duration: 3 * time.Second, Bytes: 99, Damaged: true, Err: errors.New("disc gone")})
+	bad := out.String()
+	for _, want := range []string{"level=ERROR", "camera=yard", "path=b.mp4", "state=damaged", "duration=3s", "bytes=99", "disc gone"} {
+		if !strings.Contains(bad, want) {
+			t.Errorf("damaged segment: %q not in %s", want, bad)
+		}
+	}
+}
+
+// The command tells the operator about every file it closes.
+func TestRecordingLogsItsClosedSegments(t *testing.T) {
+	clip := testclip.Make(t, media.H264)
+	srv, err := rtsptest.Start(clip, media.H264, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var stderr bytes.Buffer
+	code := run(ctx, []string{"record", "--url", srv.URL(), "--out", t.TempDir(), "--camera", "yard"}, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code %d; stderr: %s", code, stderr.String())
+	}
+	// The file open at the stop is finalised within the shutdown limit.
+	if got := stderr.String(); !strings.Contains(got, "segment closed") || !strings.Contains(got, "camera=yard") ||
+		!strings.Contains(got, ".mp4") || !strings.Contains(got, "state=closed") {
+		t.Fatalf("no finalised segment in the log: %s", got)
+	}
+}
+```
+
 - [ ] **Step 2: Run them and see the build fail**
 
 ```bash
 go vet ./internal/record/
 ```
 
-Expected: the build fails with `undefined: newFinaliser`, `undefined: writeGroup`.
+Expected: the build fails with `undefined: newFinaliser`, `undefined: writeGroup`. (`cmd/wardreel`'s tests build; they fail when run, until Step 3.)
 
 - [ ] **Step 3: Write the code**
 
@@ -7902,6 +9013,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
 	"sync"
 	"time"
 
@@ -7930,6 +9042,10 @@ type finaliser struct {
 
 	mu      sync.Mutex
 	abandon bool // set when the shutdown limit has passed
+
+	// reporting makes report calls one at a time: the worker and the
+	// caller of add both settle segments.
+	reporting sync.Mutex
 
 	// do finalises one segment; tests replace it.
 	do func(ctx context.Context, path string, r *segment.Record, free segment.FreeSpace) error
@@ -7987,7 +9103,8 @@ func (f *finaliser) finalise(info *segment.Info, do func(context.Context, string
 	if err != nil && errors.Is(err, context.Canceled) && f.ctx.Err() != nil {
 		// Abandoned at the shutdown limit: the file is as it was, in the
 		// open layout, and is recovered at the next start-up. No try failed.
-		f.log.Warn("segment left open at shutdown", "path", info.Path)
+		// The error also carries a temporary file that could not be removed.
+		f.log.Warn("segment left open at shutdown", "path", info.Path, "err", err)
 		return
 	}
 	if err != nil {
@@ -7996,11 +9113,20 @@ func (f *finaliser) finalise(info *segment.Info, do func(context.Context, string
 		return
 	}
 	info.State = segment.Closed
+	// A rewrite changes the file's size, which is recorded again (spec
+	// section 6.8).
+	if st, err := os.Stat(info.Path); err == nil {
+		info.Bytes = st.Size()
+	} else {
+		f.log.Warn("finalised segment could not be measured", "path", info.Path, "err", err)
+	}
 }
 
 func (f *finaliser) settle(info segment.Info) {
 	info.Record = nil // the record is not needed once the state is settled
 	if f.report != nil {
+		f.reporting.Lock()
+		defer f.reporting.Unlock()
 		f.report(info)
 	}
 }
@@ -8054,7 +9180,7 @@ type Options struct {
 	BufferSpan  time.Duration      // default 15 s
 	BufferBytes int                // default 64 MiB
 	Log         *slog.Logger       // default slog.Default()
-	OnSegment   func(segment.Info) // called once each file's state is settled; may be nil
+	OnSegment   func(segment.Info) // called once each file's state is settled, one call at a time; may be nil
 	RetryMin    time.Duration      // first reconnect delay, default 1 s
 	RetryMax    time.Duration      // largest reconnect delay, default 60 s
 }
@@ -8178,9 +9304,11 @@ func Run(ctx context.Context, o Options) error {
 
 	// failure is the most recent write or close that failed, kept until a
 	// later group is written. What is left of it when the recorder stops is
-	// Run's error: the end of the recording was lost. A failure followed by
-	// groups written normally has been reported through OnSegment as a
-	// damaged file and is not Run's error.
+	// Run's error: the end of the recording was lost. The file a failure
+	// closes is reported through OnSegment like any other: finalised when the
+	// writer took the failed fragment out, damaged when it could not (spec
+	// section 6.8). A failure followed by groups written normally is not
+	// Run's error.
 	var failure error
 	write := func(g ringbuf.GOP) {
 		if err := writeGroup(w, g); err != nil {
@@ -8276,6 +9404,97 @@ func Run(ctx context.Context, o Options) error {
 }
 ```
 
+Replace `cmd/wardreel/main.go` with:
+
+```go
+// Command wardreel is an open network video recorder.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/ckir/wardreel/internal/record"
+	"github.com/ckir/wardreel/internal/segment"
+)
+
+const usage = `usage: wardreel record --url <rtsp address> --out <folder> [options]
+
+Records one camera to fragmented MP4 files until interrupted.
+
+options:
+  --camera <name>     camera name, used as a folder name (default "camera")
+  --segment <length>  length of each file (default 1m0s)
+  --udp               use UDP instead of TCP for the stream
+`
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stderr))
+}
+
+// options reads the command line. ok is false when it is not a usable record
+// command; the usage text has then been printed.
+func options(args []string, stderr io.Writer) (o record.Options, ok bool) {
+	if len(args) == 0 || args[0] != "record" {
+		fmt.Fprint(stderr, usage)
+		return o, false
+	}
+	fs := flag.NewFlagSet("record", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprint(stderr, usage) }
+	url := fs.String("url", "", "")
+	out := fs.String("out", "", "")
+	camera := fs.String("camera", "camera", "")
+	seg := fs.Duration("segment", time.Minute, "")
+	udp := fs.Bool("udp", false, "")
+	if err := fs.Parse(args[1:]); err != nil {
+		return o, false
+	}
+	if *url == "" || *out == "" || fs.NArg() != 0 {
+		fmt.Fprint(stderr, usage)
+		return o, false
+	}
+	return record.Options{URL: *url, UDP: *udp, Dir: *out, Camera: *camera, SegmentLen: *seg}, true
+}
+
+// report logs a segment file once its state is settled: closed (an ordinary
+// MP4), unfinalised, left open at shutdown, or damaged.
+func report(log *slog.Logger, camera string, i segment.Info) {
+	if i.Damaged {
+		log.Error("segment closed with errors; it may be incomplete", "camera", camera, "path", i.Path,
+			"state", i.State, "duration", i.Duration, "bytes", i.Bytes, "err", i.Err)
+		return
+	}
+	log.Info("segment closed", "camera", camera, "path", i.Path, "state", i.State, "duration", i.Duration, "bytes", i.Bytes)
+}
+
+// run is main without the process-wide parts, so it can be tested.
+func run(ctx context.Context, args []string, stderr io.Writer) int {
+	o, ok := options(args, stderr)
+	if !ok {
+		return 2
+	}
+	log := slog.New(slog.NewTextHandler(stderr, nil))
+	o.Log = log
+	o.OnSegment = func(i segment.Info) { report(log, o.Camera, i) }
+	err := record.Run(ctx, o)
+	if err != nil {
+		fmt.Fprintln(stderr, "wardreel:", err)
+		return 1
+	}
+	return 0
+}
+```
+
 - [ ] **Step 4: Run the tests**
 
 ```bash
@@ -8293,7 +9512,7 @@ ok  	github.com/ckir/wardreel/cmd/wardreel
 - [ ] **Step 5: Commit**
 
 ```bash
-git add internal/record
+git add internal/record cmd/wardreel
 git commit -m "Finalise each segment as the recorder closes it"
 ```
 
@@ -8316,7 +9535,7 @@ go build -o "$W/testcam.exe" ./internal/tools/testcam
 go build -o "$W/wardreel.exe" ./cmd/wardreel
 ```
 
-The recorder must be stopped the way Ctrl+C stops it, so that it closes and finalises its last segment. From Git Bash, `kill -INT` does not do that to a native Windows program: measured, the recorder ignored it and kept recording. This small helper, built outside the repository and not committed, does it instead: it starts the program in its own process group, waits, then sends Ctrl+Break to that group, which Go programs receive as `os.Interrupt`.
+The recorder must be stopped the way Ctrl+C stops it, so that it closes and finalises its last segment. From Git Bash, `kill -INT` does not do that to a native Windows program: measured, the recorder ignored it and kept recording. This small helper, built outside the repository and not committed, does it instead: it starts the program in its own process group, waits, then sends Ctrl+Break to that group, which Go programs receive as `os.Interrupt`. Ctrl+Break reaches only programs that share a console with it: run it from a Git Bash window (mintty), not from a session with no console. The test camera is stopped the same way, so that it removes the temporary folder it cuts its clip into.
 
 ```bash
 mkdir -p "$W/runfor"
@@ -8422,28 +9641,31 @@ pwsh -File internal/tools/seekcheck/matrix.ps1 -Dir $W -Exe "$W\seekcheck.exe" -
 Then, in Git Bash:
 
 ```bash
-for f in "$W"/log-coded60-*.txt; do printf '%-36s %s\n' "$(basename $f)" "$(grep -o '"pass":[a-z]*,"why":"[^"]*"' "$f")"; done
+for f in "$W"/log-coded60-*.txt; do printf '%-36s %s\n' "$(basename "$f")" "$(grep -o '"pass":[a-z]*,"why":"[^"]*"' "$f")"; done
 ```
 
-Expected, as measured on the prototype (Chrome 158, Edge 158, Firefox 161): `coded60-control` passes in all three browsers (`all 4 seeks showed the right picture within 5000 ms`); `coded60-elst2` fails in all three (`the first picture carries number 2, expected 0`); `coded60-emptystss` fails in all three (Chrome and Edge over the 5000 ms ceiling, Firefox `no picture number could be read on the first picture`). If either control passes in any browser, stop: the test cannot tell a good file from a bad one in that browser, and nothing it passes later means anything.
+Each line of the runner's own output must say `result`; a line saying `server-exited`, `no-contact`, `no-result` or `browser not installed` means that run did not happen. Expected, as measured on the prototype (Chrome 158, Edge 158, Firefox 161): `coded60-control` passes in all three browsers (`all 4 seeks showed the right picture within 5000 ms`); `coded60-elst2` fails in all three (`the first picture carries number 2, expected 0`); `coded60-emptystss` fails in all three (Chrome and Edge over the 5000 ms ceiling, Firefox `no picture number could be read on the first picture`). If either control passes in any browser, stop: the test cannot tell a good file from a bad one in that browser, and nothing it passes later means anything.
 
 - [ ] **Step 3: Record from the test camera**
 
 ```bash
 rec() { # clip out-folder
-  "$W/testcam.exe" "$W/$1" h264 > "$W/$2-cam.log" 2>&1 & cam=$!
+  "$W/runfor.exe" 220s "$W/testcam.exe" "$W/$1" h264 > "$W/$2-cam.log" 2>&1 & cam=$!
   sleep 3
   "$W/runfor.exe" 200s "$W/wardreel.exe" record --url rtsp://127.0.0.1:8554/stream --out "$W/$2" --segment 60s > "$W/$2-rec.log" 2>&1
   echo "recorder exit=$?"
-  kill $cam
+  wait $cam
+  echo "testcam exit=$?"
+  echo "files=$(find "$W/$2" -name '*.mp4' | wc -l) closed=$(grep -c 'segment closed.*state=closed' "$W/$2-rec.log")"
 }
 rec cam200.mp4 rec
 rec cam200b.mp4 recb
 find "$W/rec" "$W/recb" -name '*.mp4' | sort
 tasklist //FI "IMAGENAME eq wardreel.exe" | tail -1
+tasklist //FI "IMAGENAME eq testcam.exe" | tail -1
 ```
 
-Expected: `recorder exit=0` twice; in each folder three finished segments of about 60 seconds and a shorter last one; the log has a `segment closed` line for each file, the last one included; and `tasklist` reports that no `wardreel.exe` is running. Measured on the prototype with a 75-second run: exit 0, a 60-second segment of 600 frames and a 14.2-second last one of 142 frames, both closed and logged. If the exit is not 0, or a recorder is still running, stop: the files were not all finalised, and nothing later in this task is valid.
+Expected: `recorder exit=0` and `testcam exit=0` twice; `files=4 closed=4` twice (in each folder three finished segments of about 60 seconds and a shorter last one, each logged `state=closed`, the last one included); and `tasklist` reports that neither `wardreel.exe` nor `testcam.exe` is running. Measured on the prototype with a 75-second run of `cam200b.mp4`: recorder and test camera both exit 0, a 60.9-second segment and a 13.2-second last one, both logged `state=closed`, no process left, and the test camera's temporary folder removed (a plain `kill` leaves it behind). If the exit is not 0, or a recorder is still running, stop: the files were not all finalised, and nothing later in this task is valid.
 
 - [ ] **Step 4: Check each segment with FFmpeg**
 
@@ -8456,7 +9678,7 @@ first() {
   od -An -tu1 -w16 |
   awk '{ if ($1 <= 128 || $16 >= 128) { print "unreadable"; exit 1 } n = 0; for (i = 2; i <= 15; i++) if ($i > 128) n += 2^(i-2); print n }'
 }
-for f in $(find "$W/rec" "$W/recb" -name '*.mp4' | sort); do
+find "$W/rec" "$W/recb" -name '*.mp4' | sort | while read -r f; do
   echo "$f first=$(first "$f") frames=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$f") start=$(ffprobe -v error -select_streams v:0 -show_entries frame=pts_time -read_intervals %+#1 -of csv=p=0 "$f")"
 done
 ```
@@ -8489,12 +9711,14 @@ git commit -m "Record browser seeking in segments the recorder finalised"
 - [ ] **Step 1: The whole suite, as continuous integration runs it**
 
 ```bash
+set -o pipefail
 test -z "$(gofmt -l .)" && go vet ./... && go test ./... -count=1 -v 2>&1 | tee /tmp/p2a-test.log | grep -E '^(ok|FAIL|---)' | grep -v -- '--- PASS'
+echo "go test exit=${PIPESTATUS[0]}"
 grep -c -- '--- SKIP' /tmp/p2a-test.log
 go test -list '.*' ./... | grep -cE '^(Test|Example)'
 ```
 
-Expected: an `ok` line for each of the 11 packages and no `FAIL`; `0` skipped; `173` tests listed (101 before this plan).
+Expected: an `ok` line for each of the 11 packages and no `FAIL`; `go test exit=0`; `0` skipped; `182` tests listed (101 before this plan).
 
 - [ ] **Step 2: The race detector**
 
@@ -8508,20 +9732,33 @@ Expected: every package `ok`, no `DATA RACE`. On Windows, `gcc` must be on `PATH
 
 ```bash
 git status --short
-git log --oneline 549aeb4..HEAD
+git log --oneline 269cca7..HEAD -- . ':!docs/superpowers/plans'
 ```
 
-Expected: a clean tree and ten commits, Tasks 1 to 10 in order.
+Expected: a clean tree and ten commits, Tasks 1 to 10 in order (commits that touch only plans, such as this plan's review record, are not listed).
 
 - [ ] **Step 4: Report**
 
-Report to the owner: the outputs of Steps 1 to 3; the table of Task 10; that pushing (and so continuous integration on Linux and macOS) waits for the owner; and the items under "What this plan leaves" that the owner must know: no user-facing repair until plan 2c, plan 1's files classify as damaged, the `recb1` result, and the two open questions for the review.
+Report to the owner: the outputs of Steps 1 to 3; the table of Task 10; that pushing (and so continuous integration on Linux and macOS) waits for the owner; and the items under "What this plan leaves" that the owner must know: no user-facing repair until plan 2c, plan 1's files classify as damaged, the `recb1` result, and the six open questions for the owner.
 
 ---
 
 ## Review record
 
-(Filled in by the plan review before execution, and during execution.)
+- **Solo panel, 2026-12-02:** 2 findings, both folded (commit `b665d44`): `runfor`'s `go.mod` asked for Go 1.27 where the plan needs 1.26; the encoder check counted `libx264rgb` and did not require `libx265`.
+- **agy panel, round 1, 2026-12-02:** 17 findings (`F1` to `F17`). Each was checked by measurement before it was folded: the panics in `F9` were reproduced (shortened `mvhd`, `mdhd`, `stco`), five of eight lookalike files in `F16` were classified as closed before the fix, and every new test was shown to fail on a copy of the code with its fix taken out (mutation). Folded as listed under "Stand-downs" where not.
+  - `F1` (material): the code finalised a file closed by a write error whose partial fragment had been taken out, where spec 6.8 said such a file is `damaged`. The owner chose to change the spec (commit `320151e`): that file is whole and is finalised; only a file whose partial fragment could not be taken out is `damaged`. Pinned by `TestRunRecoversFromAWriteThatFailsMidRun`.
+  - `F2` to `F17`: folded into Tasks 1, 5 to 11 and the prerequisites, except the items under "Stand-downs".
+- **Licence, 2026-12-02:** the owner moved wardreel's own code to the PolyForm Noncommercial License 1.0.0 (commit `269cca7`), which is now this plan's base.
+
+### Stand-downs
+
+Findings, or parts of them, that were checked and not folded, with the reason:
+
+- **The writer making the head before it creates the file** (`F4`, part): rejected. When the head cannot be made, the writer removes the file it created, and when it cannot remove it, reports it as damaged; plan 1's `TestUnusableParametersLeaveNoFile` pins that report. Only an empty dated folder is left, which is harmless.
+- **The first `stsc` entry must start at chunk 1** (`F10`, part): dropped. A table that starts later describes chunks with no samples, which are never read; no test could make the clause matter on its own (a mutant without it survived every test).
+- **A ceiling of three quarters of the file on what `seekcheck` sends** (`F16`, part): rejected by measurement. In the prototype's runs Firefox fetched 104 % and 100 % of the control file and passed correctly; a ceiling would fail a good file.
+- **The allocation for an `ftyp` of any size** (`F9`, part): not a defect. `classify.go` reads an `ftyp` only when its size lies within the file, so the read is bounded by the file's own size.
 
 ---
 
