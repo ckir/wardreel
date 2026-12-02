@@ -105,7 +105,6 @@ func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
 		dec    decoder
 		dts    dtsExtractor
 		params media.Params
-		isKey  func([][]byte) bool
 	)
 	var f264 *format.H264
 	var f265 *format.H265
@@ -114,14 +113,12 @@ func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
 		forma = f264
 		dec, err = f264.CreateDecoder()
 		dts = h264.NewDTSExtractor()
-		isKey = h264.IsRandomAccess
 		sps, pps := f264.SafeParams()
 		params = media.Params{Codec: media.H264, SPS: sps, PPS: pps}
 	} else if medi = desc.FindFormat(&f265); medi != nil {
 		forma = f265
 		dec, err = f265.CreateDecoder()
 		dts = h265.NewDTSExtractor()
-		isKey = h265.IsRandomAccess
 		vps, sps, pps := f265.SafeParams()
 		params = media.Params{Codec: media.H265, VPS: vps, SPS: sps, PPS: pps}
 	} else {
@@ -155,8 +152,7 @@ func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
 		if derr != nil {
 			return // more packets needed, or a lost packet: the decoder resynchronises
 		}
-		picture := hasPicture(au, params.Codec)
-		key := picture && isKey(au)
+		picture, key := pictureKind(au, params.Codec)
 		// Parameter sets are taken from keyframes and from units that carry
 		// no picture (some cameras send them on their own), never from a
 		// picture inside a group. A stream that alternates between several
@@ -221,12 +217,12 @@ func RunOnce(ctx context.Context, cfg Config, sink Sink) error {
 	return fail(err)
 }
 
-// naluType returns the NAL unit type for the codec.
-func naluType(n []byte, codec media.Codec) byte {
-	if codec == media.H265 {
-		return (n[0] >> 1) & 0x3f
-	}
-	return n[0] & 0x1f
+// pictureKind reports whether an access unit holds a picture and whether that
+// picture is a keyframe, by the one rule the recorder and recovery share
+// (spec section 6.8).
+func pictureKind(au [][]byte, codec media.Codec) (picture, key bool) {
+	picture = hasPicture(au, codec)
+	return picture, picture && media.IsKeyframe(codec, au)
 }
 
 // hasPicture reports whether an access unit contains coded picture data.
@@ -235,7 +231,7 @@ func hasPicture(au [][]byte, codec media.Codec) bool {
 		if len(n) == 0 {
 			continue
 		}
-		t := naluType(n, codec)
+		t := media.NALUType(codec, n)
 		if codec == media.H265 {
 			if t <= 31 {
 				return true
@@ -255,7 +251,7 @@ func withParams(p media.Params, au [][]byte) [][]byte {
 		spsType = 33
 	}
 	for _, n := range au {
-		if len(n) > 0 && naluType(n, p.Codec) == spsType {
+		if len(n) > 0 && media.NALUType(p.Codec, n) == spsType {
 			return au
 		}
 	}
@@ -280,7 +276,7 @@ func mergeParams(p media.Params, au [][]byte) (media.Params, bool) {
 		if len(n) == 0 {
 			continue
 		}
-		t := naluType(n, p.Codec)
+		t := media.NALUType(p.Codec, n)
 		if p.Codec == media.H265 {
 			switch t {
 			case 32:

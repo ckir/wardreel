@@ -417,3 +417,27 @@ func TestWithParamsAddsAllThreeForH265(t *testing.T) {
 		t.Fatalf("parameter sets added although the unit has its own: %x", got)
 	}
 }
+
+// Ingest decides keyframes by the shared rule, not by mediacommon's own
+// test: an H.265 BLA picture is a keyframe, which mediacommon does not
+// accept (spec section 6.8).
+func TestPictureKindFollowsTheSharedRule(t *testing.T) {
+	cases := []struct {
+		name         string
+		codec        media.Codec
+		au           [][]byte
+		picture, key bool
+	}{
+		{"H.264 IDR slice", media.H264, [][]byte{{0x65, 0xAA}}, true, true},
+		{"H.264 non-IDR slice", media.H264, [][]byte{{0x41, 0xAA}}, true, false},
+		{"H.264 parameter sets only", media.H264, [][]byte{{0x67, 0xAA}, {0x68, 0xAA}}, false, false},
+		{"H.265 BLA_W_LP", media.H265, [][]byte{{16 << 1, 1, 0xAA}}, true, true},
+		{"H.265 CRA", media.H265, [][]byte{{21 << 1, 1, 0xAA}}, true, true},
+		{"H.265 trailing picture", media.H265, [][]byte{{1 << 1, 1, 0xAA}}, true, false},
+	}
+	for _, c := range cases {
+		if p, k := pictureKind(c.au, c.codec); p != c.picture || k != c.key {
+			t.Errorf("%s: picture %v, key %v; want %v, %v", c.name, p, k, c.picture, c.key)
+		}
+	}
+}
