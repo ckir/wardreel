@@ -5,8 +5,8 @@ Status: design approved section by section; awaiting review of this written spec
 
 ## 1. Purpose
 
-wardreel is an open network video recorder (NVR), MIT licensed, that runs natively on Windows, Linux and
-macOS. It is for anyone who wants an open NVR with the feature breadth of commercial desktop NVRs, and it
+wardreel is a source-available network video recorder (NVR), under the PolyForm Noncommercial License
+1.0.0, that runs natively on Windows, Linux and macOS. It is for anyone who wants an open NVR with the feature breadth of commercial desktop NVRs, and it
 aims to go beyond existing open NVRs.
 
 wardreel is written independently. No vendor code, assets or branding are used. A commercial NVR installer is
@@ -35,7 +35,7 @@ Each later sub-project gets its own spec, written when the code it builds on exi
 |---|---|---|
 | Starting point | New single binary embedding MIT media libraries in-process; no external relay process | No helper processes to supervise on three operating systems; direct access to every keyframe |
 | Language | Go | `gortsplib`, `mediacommon` and `pion/webrtc` are MIT and mature; simple cross-compilation |
-| Recording path | No FFmpeg, no re-encoding | Keeps the binary MIT and recording cheap |
+| Recording path | No FFmpeg, no re-encoding | Keeps FFmpeg's licence out of the binary, and recording cheap |
 | Motion decode | FFmpeg as a separate child process, fed by Go, behind a `FrameSource` interface | No mature permissive pure-Go H.264/H.265 decoder exists; the interface allows replacement later |
 | ONVIF | Not in sub-project 1 | Owner decision; cameras are added by RTSP address |
 | Web UI | Static pages embedded in the binary, no front-end build step | The polished UI is sub-project 8 |
@@ -734,7 +734,8 @@ lives; the table is what proves coverage.
 
 ## 11. Licensing
 
-- wardreel's own code is MIT.
+- wardreel's own code is under the PolyForm Noncommercial License 1.0.0 (`LICENSE`, with its
+  `Required Notice:` line). The permissive licences of its dependencies still apply to their code.
 - Embedded libraries confirmed MIT on 2026-11-29: `bluenviron/gortsplib`, `bluenviron/mediacommon`,
   `pion/webrtc`. Every further dependency's licence is checked before it is added and recorded in the
   repository. Permissive licences (MIT, BSD, Apache-2.0, ISC) are acceptable; copyleft licences are not.
@@ -863,3 +864,5 @@ Not adopted from that panel:
   out, leaving a whole file. The plan 2a review (agy) found the code finalising such files; agy recommended
   following the text, the driver recommended changing it so the footage stays playable. The owner chose to
   change it on 2026-12-02: only a file whose partial fragment could not be taken out is `damaged`.
+- wardreel's own code changed from MIT to the PolyForm Noncommercial License 1.0.0 on 2026-12-02 (owner's
+  decision). Dependencies are still accepted only under permissive licences.

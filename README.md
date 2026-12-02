@@ -1,6 +1,7 @@
 # wardreel
 
-An open network video recorder for Windows, Linux and macOS. MIT licensed.
+A source-available network video recorder for Windows, Linux and macOS, under
+the PolyForm Noncommercial License 1.0.0.
 
 wardreel is at an early stage. Today it records one RTSP camera (H.264 or
 H.265) to fragmented MP4 files. A database, motion detection, a web interface
@@ -26,5 +27,7 @@ go test ./...
 
 ## Licence
 
-MIT. See `LICENSE`. Dependencies are listed in `go.mod`; only permissive
-licences are accepted.
+PolyForm Noncommercial License 1.0.0: free for any noncommercial purpose;
+commercial use is not licensed. See `LICENSE`. Dependencies are listed in
+`go.mod`; only permissive licences are accepted, and their own licences still
+apply to them.
