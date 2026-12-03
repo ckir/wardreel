@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -877,5 +878,197 @@ func TestLiveViewerCapAndSlowViewerIsolation(t *testing.T) {
 	}
 	if diff := runtime.NumGoroutine() - baseGoroutines; diff > 10 {
 		t.Fatalf("goroutine count elevated after Close: base=%d now=%d (diff=%d)", baseGoroutines, runtime.NumGoroutine(), diff)
+	}
+}
+
+func TestLiveSlowWebRTCViewerOwnSeqGapIsolation(t *testing.T) {
+	buf := ringbuf.New(10*time.Second, 1<<20)
+	p := h264Params()
+	buf.SetParams(p)
+
+	svc := NewService(Options{
+		BufferLookup: func(id string) (*ringbuf.Buffer, bool) {
+			if id == "cam-gap" {
+				return buf, true
+			}
+			return nil, false
+		},
+		Log: discardLogger(),
+	})
+	defer svc.Close()
+
+	var (
+		armed        atomic.Bool
+		slowCalls    atomic.Int32
+		slowBlocked  = make(chan struct{})
+		slowGate     = make(chan struct{})
+		slowCaughtUp = make(chan struct{})
+		blockOnce    sync.Once
+		caughtOnce   sync.Once
+	)
+
+	// Viewer 1 is fast; viewer 2 is gated after armed=true on its first write
+	// so its own 64-unit ringbuf subscription channel overflows while viewer 1
+	// continues receiving every unit without interruption.
+	svc.beforeVideoWrite = func(ctx context.Context, _ string, viewerID uint64) {
+		if viewerID != 2 || !armed.Load() {
+			return
+		}
+		n := slowCalls.Add(1)
+		if n == 1 {
+			blockOnce.Do(func() { close(slowBlocked) })
+			select {
+			case <-slowGate:
+			case <-ctx.Done():
+			}
+			return
+		}
+		// 1 gated write (P1) + 64 buffered pre-drop P-frames (P2..P65) = 65 writes.
+		if n >= 65 {
+			caughtOnce.Do(func() { close(slowCaughtUp) })
+		}
+	}
+
+	fastClient := dialClientViewer(t, svc, "cam-gap", true, false)
+	defer fastClient.pc.Close()
+	waitForVideoStreamReady(t, buf, media.H264, fastClient.videoPktCh)
+
+	slowClient := dialClientViewer(t, svc, "cam-gap", true, false)
+	defer slowClient.pc.Close()
+	waitForVideoStreamReady(t, buf, media.H264, slowClient.videoPktCh)
+
+	for len(fastClient.videoPktCh) > 0 {
+		<-fastClient.videoPktCh
+	}
+	for len(slowClient.videoPktCh) > 0 {
+		<-slowClient.videoPktCh
+	}
+
+	taggedP := func(arrival time.Duration, tag byte) media.Unit {
+		return media.Unit{
+			Arrival: arrival,
+			PTS:     int64(arrival.Seconds() * 90000),
+			DTS:     int64(arrival.Seconds() * 90000),
+			NALUs:   [][]byte{{0x41, 0x9a, tag, 0x11, 0x22, 0x33}},
+		}
+	}
+
+	armed.Store(true)
+
+	// Push P1 (blocks viewer 2 in beforeVideoWrite before WriteSample).
+	buf.Push(taggedP(1000*time.Millisecond, 1))
+	select {
+	case <-slowBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for slow viewer to block in beforeVideoWrite")
+	}
+
+	// Push 70 more tagged P-frames (P2..P71), exceeding unitSubscriberDepth (64).
+	// Wait for fastClient to receive each frame so fastClient never overflows its
+	// own 64-slot channel, while slowClient remains blocked on P1 and drops P66..P71.
+	dropsBefore := buf.Stats().UnitDropped
+	for i := 2; i <= 71; i++ {
+		tag := byte(i)
+		pushDone := make(chan struct{})
+		go func(arrival time.Duration, tag byte) {
+			defer close(pushDone)
+			buf.Push(taggedP(arrival, tag))
+		}(time.Duration(1000+i*10)*time.Millisecond, tag)
+		select {
+		case <-pushDone:
+		case <-time.After(2 * time.Second):
+			close(slowGate)
+			t.Fatalf("ringbuf.Push(%d) blocked while slow WebRTC viewer was stalled", i)
+		}
+
+		gotTag := false
+		waitTag := time.After(5 * time.Second)
+		for !gotTag {
+			select {
+			case pkt := <-fastClient.videoPktCh:
+				for _, nalu := range depacketizeH264NALUs(t, pkt) {
+					if nalu[0]&0x1f == 1 && len(nalu) >= 3 && nalu[2] == tag {
+						gotTag = true
+					}
+				}
+			case <-waitTag:
+				close(slowGate)
+				t.Fatalf("fast viewer missed P-frame tag %d while slow viewer stalled", tag)
+			}
+		}
+	}
+	if drops := buf.Stats().UnitDropped - dropsBefore; drops < 6 {
+		close(slowGate)
+		t.Fatalf("expected >=6 dropped units on slow viewer channel, got %d", drops)
+	}
+
+	// Unblock slow viewer and wait until it finishes draining P1..P65.
+	close(slowGate)
+	select {
+	case <-slowCaughtUp:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow viewer did not drain pre-drop buffered units")
+	}
+	for len(slowClient.videoPktCh) > 0 {
+		<-slowClient.videoPktCh
+	}
+
+	// Push a tagged post-gap P-frame (0xfe) followed by a tagged recovery keyframe (0xaa).
+	const postGapTag byte = 0xfe
+	buf.Push(taggedP(2000*time.Millisecond, postGapTag))
+	recoveryIDR := []byte{0x65, 0x88, 0xaa, 0xbb, 0xcc, 0xdd}
+	buf.Push(media.Unit{
+		Arrival:  2033 * time.Millisecond,
+		PTS:      int64((2033 * time.Millisecond).Seconds() * 90000),
+		DTS:      int64((2033 * time.Millisecond).Seconds() * 90000),
+		NALUs:    [][]byte{recoveryIDR},
+		Keyframe: true,
+	})
+
+	// Fast viewer must receive BOTH the post-gap P-frame and the recovery keyframe.
+	var fastGotPostGapP, fastGotRecoveryIDR bool
+	fastDeadline := time.After(5 * time.Second)
+	for !fastGotPostGapP || !fastGotRecoveryIDR {
+		select {
+		case pkt := <-fastClient.videoPktCh:
+			for _, nalu := range depacketizeH264NALUs(t, pkt) {
+				if nalu[0]&0x1f == 1 && len(nalu) >= 3 && nalu[2] == postGapTag {
+					fastGotPostGapP = true
+				}
+				if bytes.Equal(nalu, recoveryIDR) {
+					fastGotRecoveryIDR = true
+				}
+			}
+		case <-fastDeadline:
+			t.Fatalf("fast viewer missing post-burst units: postGapP=%v recoveryIDR=%v",
+				fastGotPostGapP, fastGotRecoveryIDR)
+		}
+	}
+
+	// Slow viewer must DROP the post-gap P-frame across its Seq gap and resume
+	// on the recovery keyframe with SPS and PPS prepended.
+	var slowGotSPS, slowGotPPS, slowGotRecoveryIDR bool
+	slowDeadline := time.After(5 * time.Second)
+	for !slowGotSPS || !slowGotPPS || !slowGotRecoveryIDR {
+		select {
+		case pkt := <-slowClient.videoPktCh:
+			for _, nalu := range depacketizeH264NALUs(t, pkt) {
+				if nalu[0]&0x1f == 1 && len(nalu) >= 3 && nalu[2] == postGapTag {
+					t.Fatalf("slow viewer emitted post-gap P-frame %#x before recovery keyframe", postGapTag)
+				}
+				if bytes.Equal(nalu, p.SPS) {
+					slowGotSPS = true
+				}
+				if bytes.Equal(nalu, p.PPS) {
+					slowGotPPS = true
+				}
+				if bytes.Equal(nalu, recoveryIDR) {
+					slowGotRecoveryIDR = true
+				}
+			}
+		case <-slowDeadline:
+			t.Fatalf("slow viewer did not recover on keyframe with SPS/PPS: sps=%v pps=%v idr=%v",
+				slowGotSPS, slowGotPPS, slowGotRecoveryIDR)
+		}
 	}
 }

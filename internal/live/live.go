@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ckir/wardreel/internal/media"
@@ -58,6 +59,7 @@ type Options struct {
 }
 
 type viewer struct {
+	id       uint64
 	cameraID string
 	cancel   context.CancelFunc
 
@@ -72,6 +74,9 @@ type Service struct {
 	maxViewers        int
 	waitParamsTimeout time.Duration
 	log               *slog.Logger
+
+	nextViewerID     atomic.Uint64
+	beforeVideoWrite func(ctx context.Context, cameraID string, viewerID uint64)
 
 	mu      sync.Mutex
 	closed  bool
@@ -162,6 +167,7 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 	var viewerCtx context.Context
 	viewerCtx, viewerCancel = context.WithCancel(context.Background())
 	v = &viewer{
+		id:       s.nextViewerID.Add(1),
 		cameraID: cameraID,
 		cancel:   viewerCancel,
 	}
@@ -516,6 +522,10 @@ func (s *Service) runViewer(
 			dur := sampleDuration(ev.Unit.Arrival, lastVideoArrival, hasVideoArrival, defaultVideoSampleDuration)
 			lastVideoArrival = ev.Unit.Arrival
 			hasVideoArrival = true
+
+			if s.beforeVideoWrite != nil {
+				s.beforeVideoWrite(ctx, v.cameraID, v.id)
+			}
 
 			if err := videoTrack.WriteSample(pionmedia.Sample{
 				Data:     payload,
