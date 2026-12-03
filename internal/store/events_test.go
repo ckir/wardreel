@@ -290,3 +290,43 @@ func TestEventCRUDRangeAndAgePruning(t *testing.T) {
 		t.Fatalf("back events after DeleteEventsByCamera(front) = %+v, want [yard]", backAfter)
 	}
 }
+
+func TestListEventsForRangeBackwardClockJump(t *testing.T) {
+	st := openTestStore(t)
+
+	from := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	to := from.Add(5 * time.Minute)
+
+	// Event whose Start is inside [from, to) but End jumped backward before from.
+	idInRange, err := st.InsertEvent(Event{
+		CameraID:  "clock_cam",
+		ZoneName:  "jump_in",
+		Start:     from.Add(time.Minute),
+		End:       from.Add(-10 * time.Minute),
+		HasEnd:    true,
+		PeakScore: 3.5,
+	})
+	if err != nil {
+		t.Fatalf("InsertEvent jump_in: %v", err)
+	}
+
+	// Event whose Start is before from and End is also before from -> excluded.
+	if _, err := st.InsertEvent(Event{
+		CameraID:  "clock_cam",
+		ZoneName:  "jump_before",
+		Start:     from.Add(-time.Minute),
+		End:       from.Add(-10 * time.Minute),
+		HasEnd:    true,
+		PeakScore: 2.0,
+	}); err != nil {
+		t.Fatalf("InsertEvent jump_before: %v", err)
+	}
+
+	got, err := st.ListEventsForRange("clock_cam", from, to)
+	if err != nil {
+		t.Fatalf("ListEventsForRange: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != idInRange || got[0].ZoneName != "jump_in" {
+		t.Fatalf("ListEventsForRange backward jump = %+v, want single event ID %d (jump_in)", got, idInRange)
+	}
+}

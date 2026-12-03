@@ -201,6 +201,15 @@ func TestRedactHandlerRemovesCredentialsFromLogs(t *testing.T) {
 			t.Errorf("log output missing expected redacted string %q:\n%s", want, out)
 		}
 	}
+
+	// Verify SecretRegistry.RedactString directly, including nil receiver safety.
+	var nilReg *SecretRegistry
+	if got := nilReg.RedactString("dial rtsp://u:p@10.0.0.1/live"); got != "dial rtsp://***@10.0.0.1/live" {
+		t.Errorf("nil SecretRegistry.RedactString = %q, want %q", got, "dial rtsp://***@10.0.0.1/live")
+	}
+	if got := secrets.RedactString("RTSPS://u:p@cam.local/live SuperSecretPass!"); got != "RTSPS://***@cam.local/live ***" {
+		t.Errorf("SecretRegistry.RedactString = %q, want %q", got, "RTSPS://***@cam.local/live ***")
+	}
 }
 
 func TestCameraCRUDAndSoftRemovePurge(t *testing.T) {
@@ -453,5 +462,64 @@ func TestResetAdminClearsPasswordAndSessions(t *testing.T) {
 	}
 	if count != 0 {
 		t.Errorf("sessions count = %d, want 0", count)
+	}
+}
+
+func TestPurgeRemovedCamerasDeletesOrphanedEvents(t *testing.T) {
+	st := openTestStore(t)
+
+	for _, id := range []string{"active_cam", "removed_with_seg", "removed_orphan"} {
+		if err := st.CreateCamera(Camera{ID: id, Name: id, Enabled: id == "active_cam"}, nil); err != nil {
+			t.Fatalf("CreateCamera(%q): %v", id, err)
+		}
+	}
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	if _, err := st.DB().Exec(
+		`INSERT INTO segments (camera_id, path, start_utc, bytes, state) VALUES (?, ?, ?, ?, ?)`,
+		"removed_with_seg", "removed_with_seg/2026/06/01/12/seg.mp4", now.Format(time.RFC3339Nano), 100, "closed",
+	); err != nil {
+		t.Fatalf("insert segment: %v", err)
+	}
+
+	for _, id := range []string{"active_cam", "removed_with_seg", "removed_orphan"} {
+		if _, err := st.InsertEvent(Event{
+			CameraID:  id,
+			ZoneName:  "all",
+			Start:     now,
+			End:       now.Add(5 * time.Second),
+			HasEnd:    true,
+			PeakScore: 2.0,
+		}); err != nil {
+			t.Fatalf("InsertEvent(%q): %v", id, err)
+		}
+	}
+
+	if err := st.MarkCameraRemoved("removed_with_seg"); err != nil {
+		t.Fatalf("MarkCameraRemoved(removed_with_seg): %v", err)
+	}
+	if err := st.MarkCameraRemoved("removed_orphan"); err != nil {
+		t.Fatalf("MarkCameraRemoved(removed_orphan): %v", err)
+	}
+
+	purged, err := st.PurgeRemovedCameras()
+	if err != nil {
+		t.Fatalf("PurgeRemovedCameras: %v", err)
+	}
+	if purged != 1 {
+		t.Fatalf("purged = %d, want 1", purged)
+	}
+
+	if _, _, err := st.GetCamera("removed_orphan"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("GetCamera(removed_orphan) = %v, want ErrNotFound", err)
+	}
+	if evs, err := st.ListEventsForRange("removed_orphan", now.Add(-time.Minute), now.Add(time.Minute)); err != nil || len(evs) != 0 {
+		t.Errorf("events for purged camera removed_orphan = %+v (err=%v), want empty", evs, err)
+	}
+	if evs, err := st.ListEventsForRange("active_cam", now.Add(-time.Minute), now.Add(time.Minute)); err != nil || len(evs) != 1 {
+		t.Errorf("events for active_cam = %+v (err=%v), want 1 event", evs, err)
+	}
+	if evs, err := st.ListEventsForRange("removed_with_seg", now.Add(-time.Minute), now.Add(time.Minute)); err != nil || len(evs) != 1 {
+		t.Errorf("events for removed_with_seg = %+v (err=%v), want 1 event", evs, err)
 	}
 }

@@ -118,10 +118,11 @@ func (s *Store) ListEventsForRange(cameraID string, from, to time.Time) ([]Event
 		FROM events
 		WHERE camera_id = ?
 		  AND start_utc < ?
-		  AND (end_utc IS NULL OR end_utc >= ?)
+		  AND (end_utc IS NULL OR end_utc >= ? OR start_utc >= ?)
 		ORDER BY start_utc ASC, id ASC`,
 		cameraID,
 		formatSegmentTime(toUTC),
+		formatSegmentTime(fromUTC),
 		formatSegmentTime(fromUTC),
 	)
 	if err != nil {

@@ -323,6 +323,38 @@ func TestRingbufLatestKeyframeAndInterval(t *testing.T) {
 	}
 }
 
+func TestRingbufFlushPreventsOutageInflatingKeyframeInterval(t *testing.T) {
+	b := New(time.Hour, 1<<20)
+	b.SetParams(media.Params{Codec: media.H264, SPS: []byte{7}, PPS: []byte{8}})
+
+	// Pre-outage session: 2s keyframe interval.
+	b.Push(unit(1000, true, 10))
+	b.Push(unit(3000, true, 10))
+	if iv, ok := b.KeyframeInterval(); !ok || iv != 2*time.Second {
+		t.Fatalf("initial KeyframeInterval() = %v, %v; want 2s, true", iv, ok)
+	}
+
+	// Stream disconnects for 60s and flushes.
+	b.Flush()
+
+	// LatestKeyframe remains available for snapshots across Flush().
+	if _, u, ok := b.LatestKeyframe(); !ok || u.Arrival != 3*time.Second {
+		t.Fatalf("LatestKeyframe after Flush = ok=%v arrival=%v, want true and 3s", ok, u.Arrival)
+	}
+
+	// First keyframe after reconnect at t=63s must NOT measure a 60s interval.
+	b.Push(unit(63000, true, 10))
+	if iv, ok := b.KeyframeInterval(); !ok || iv != 2*time.Second {
+		t.Fatalf("KeyframeInterval after first post-flush keyframe = %v, %v; want 2s, true", iv, ok)
+	}
+
+	// Second keyframe after reconnect at t=65s measures the new 2s session interval.
+	b.Push(unit(65000, true, 10))
+	if iv, ok := b.KeyframeInterval(); !ok || iv != 2*time.Second {
+		t.Fatalf("KeyframeInterval after second post-flush keyframe = %v, %v; want 2s, true", iv, ok)
+	}
+}
+
 func TestValidateBufferSpan(t *testing.T) {
 	pre := 5 * time.Second
 	delay := 2 * time.Second
@@ -340,7 +372,7 @@ func TestValidateBufferSpan(t *testing.T) {
 		t.Fatal("span below minimum accepted, want error")
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, (min - time.Millisecond).String()) || !strings.Contains(msg, min.String()) {
+	if !strings.Contains(msg, (min-time.Millisecond).String()) || !strings.Contains(msg, min.String()) {
 		t.Fatalf("error %q should name configured span %s and required minimum %s", msg, min-time.Millisecond, min)
 	}
 }

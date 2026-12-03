@@ -67,6 +67,7 @@ type Buffer struct {
 	latestKeyframe      media.Unit
 	latestKeyframeParam media.Params
 	hasLatestKeyframe   bool
+	hasSessionKeyframe  bool
 	lastKeyframeArrival time.Duration
 	keyframeInterval    time.Duration
 	hasKeyframeInterval bool
@@ -122,7 +123,7 @@ func (b *Buffer) Push(u media.Unit) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if u.Keyframe {
-		if b.hasLatestKeyframe && u.Arrival > b.lastKeyframeArrival {
+		if b.hasSessionKeyframe && u.Arrival > b.lastKeyframeArrival {
 			b.keyframeInterval = u.Arrival - b.lastKeyframeArrival
 			b.hasKeyframeInterval = true
 		}
@@ -130,6 +131,7 @@ func (b *Buffer) Push(u media.Unit) {
 		b.latestKeyframeParam = b.params
 		b.lastKeyframeArrival = u.Arrival
 		b.hasLatestKeyframe = true
+		b.hasSessionKeyframe = true
 		b.closeOpen(&u)
 		b.open = &GOP{Params: b.params, AudioParams: b.audioParams}
 	}
@@ -166,6 +168,7 @@ func (b *Buffer) Push(u media.Unit) {
 func (b *Buffer) Flush() {
 	b.mu.Lock()
 	b.closeOpen(nil)
+	b.hasSessionKeyframe = false
 	b.mu.Unlock()
 }
 

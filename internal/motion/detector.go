@@ -320,6 +320,7 @@ func (d *Detector) flushLocked(now time.Time) []Event {
 		d.states[idx] = zoneState{}
 		d.lastLevels[z.Name] = 0
 	}
+	d.bg = nil
 	return events
 }
 

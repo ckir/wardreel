@@ -171,8 +171,10 @@ func newCameraRunner(m *Manager, cam store.Camera, streams []store.Stream, ctx c
 		LagBound:     framesource.DefaultLagBound,
 		Writer:       w,
 		OnFloorDiscard: func(path string) {
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			err := os.Remove(path)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				log.Warn("failed to remove floor-discarded fallback file", "path", path, "err", err)
+				return
 			}
 			if err := m.store.DeleteSegmentByPath(path); err != nil {
 				log.Error("failed to delete floor-discarded segment row", "path", path, "err", err)
@@ -272,18 +274,21 @@ func (r *cameraRunner) setCodec(codec string) {
 }
 
 func (r *cameraRunner) setLastError(errMsg string) {
+	errMsg = r.mgr.secrets.RedactString(errMsg)
 	r.metaMu.Lock()
 	r.lastErr = errMsg
 	r.metaMu.Unlock()
 }
 
 func (r *cameraRunner) setSubError(errMsg string) {
+	errMsg = r.mgr.secrets.RedactString(errMsg)
 	r.metaMu.Lock()
 	r.subErr = errMsg
 	r.metaMu.Unlock()
 }
 
 func (r *cameraRunner) setAudioWarning(warn string) {
+	warn = r.mgr.secrets.RedactString(warn)
 	r.metaMu.Lock()
 	r.audioWarning = warn
 	r.metaMu.Unlock()
@@ -300,6 +305,7 @@ func (r *cameraRunner) subUnavailableReason() string {
 }
 
 func (r *cameraRunner) setFFmpegMotionAvail(avail bool, reason string, log *slog.Logger) {
+	reason = r.mgr.secrets.RedactString(reason)
 	r.availMu.Lock()
 	r.ffmpegAvail = avail
 	r.ffmpegReason = reason
@@ -308,6 +314,7 @@ func (r *cameraRunner) setFFmpegMotionAvail(avail bool, reason string, log *slog
 }
 
 func (r *cameraRunner) setSubMotionAvail(avail bool, reason string, log *slog.Logger) {
+	reason = r.mgr.secrets.RedactString(reason)
 	r.availMu.Lock()
 	r.subAvail = avail
 	r.subReason = reason
@@ -328,6 +335,7 @@ func (r *cameraRunner) syncMotionAvailability(log *slog.Logger) {
 	case r.hasSub && !r.subAvail:
 		reason = r.subReason
 	}
+	reason = r.mgr.secrets.RedactString(reason)
 	changed := avail != r.lastAvail || reason != r.lastReason
 	if !changed {
 		r.availMu.Unlock()

@@ -945,6 +945,9 @@ func TestFFmpegSourceKeyframeOnlyAndRingbufDrop(t *testing.T) {
 }
 
 func TestFFmpegSourceRealFFmpegDecode(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found; skipping")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 

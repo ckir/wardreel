@@ -571,6 +571,24 @@ func TestDetectorMultiZone(t *testing.T) {
 	if again := det.Flush(tFlush.Add(time.Second)); len(again) != 0 {
 		t.Errorf("second Flush = %+v, want nil", again)
 	}
+
+	// After Flush, the next frame re-initializes the background cleanly instead
+	// of diffing against the stale pre-outage background.
+	tPostFlush := tFlush.Add(2 * time.Second)
+	shifted := makeGrayFrame(10, 10, 50, tPostFlush)
+	setRect(shifted, 0, 0, 5, 10, 180) // covers "left" completely, would trigger if stale bg=50 remained
+	if evs := det.Process(shifted); len(evs) != 0 {
+		t.Fatalf("first frame after Flush emitted unexpected events against stale bg: %+v", evs)
+	}
+	if lvls := det.LastLevels(); lvls["left"] != 0 || lvls["right"] != 0 {
+		t.Errorf("LastLevels after post-Flush baseline frame = %+v, want 0", lvls)
+	}
+	// Repeating the same shifted scene stays quiet (confirming new bg was initialized).
+	shifted2 := makeGrayFrame(10, 10, 50, tPostFlush.Add(100*time.Millisecond))
+	setRect(shifted2, 0, 0, 5, 10, 180)
+	if evs := det.Process(shifted2); len(evs) != 0 {
+		t.Fatalf("second steady shifted frame emitted unexpected events: %+v", evs)
+	}
 }
 
 func TestDetectorDimensionChangeAndEmptyIncludeZone(t *testing.T) {

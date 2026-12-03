@@ -79,6 +79,13 @@ func (r *SecretRegistry) scrub(s string) string {
 	return s
 }
 
+// RedactString scrubs embedded RTSP/RTSPS URL credentials and any secrets
+// registered in r from s. It is safe to call on a nil *SecretRegistry.
+func (r *SecretRegistry) RedactString(s string) string {
+	s = rtspCredPattern.ReplaceAllString(s, "${1}***@")
+	return r.scrub(s)
+}
+
 type redactedError string
 
 func (e redactedError) Error() string { return string(e) }
@@ -131,8 +138,7 @@ func (h *RedactHandler) WithGroup(name string) slog.Handler {
 }
 
 func (h *RedactHandler) scrub(s string) string {
-	s = rtspCredPattern.ReplaceAllString(s, "${1}***@")
-	return h.secrets.scrub(s)
+	return h.secrets.RedactString(s)
 }
 
 func (h *RedactHandler) scrubAttr(a slog.Attr) slog.Attr {

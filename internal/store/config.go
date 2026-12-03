@@ -648,9 +648,26 @@ func (s *Store) DeleteCamera(id string) error {
 }
 
 // PurgeRemovedCameras deletes all soft-removed cameras that have no remaining
-// segments and returns the number of cameras deleted.
+// segments (along with any orphaned events) and returns the number of cameras
+// deleted.
 func (s *Store) PurgeRemovedCameras() (int, error) {
-	res, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("store: purge removed cameras begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`
+		DELETE FROM events
+		WHERE camera_id IN (
+			SELECT id FROM cameras
+			WHERE removed = 1
+			  AND NOT EXISTS (SELECT 1 FROM segments WHERE segments.camera_id = cameras.id)
+		)`); err != nil {
+		return 0, fmt.Errorf("store: purge removed camera events: %w", err)
+	}
+
+	res, err := tx.Exec(`
 		DELETE FROM cameras
 		WHERE removed = 1
 		  AND NOT EXISTS (SELECT 1 FROM segments WHERE segments.camera_id = cameras.id)`)
@@ -660,6 +677,9 @@ func (s *Store) PurgeRemovedCameras() (int, error) {
 	n, err := res.RowsAffected()
 	if err != nil {
 		return 0, fmt.Errorf("store: purge removed cameras rows affected: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("store: purge removed cameras commit: %w", err)
 	}
 	return int(n), nil
 }

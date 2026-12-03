@@ -232,6 +232,9 @@ func TestSnapshotSingleFlightAndCache(t *testing.T) {
 	})
 
 	t.Run("real_ffmpeg_jpeg", func(t *testing.T) {
+		if _, err := exec.LookPath("ffmpeg"); err != nil {
+			t.Skip("ffmpeg not found; skipping")
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 

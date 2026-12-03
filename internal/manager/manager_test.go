@@ -1730,3 +1730,126 @@ func TestManagerPeriodicRetentionAndRemoveCameraEvents(t *testing.T) {
 		t.Fatalf("events after RemoveCamera = %d (err=%v), want 0", len(evs), err)
 	}
 }
+
+func TestManagerStatusRedactsCredentials(t *testing.T) {
+	// Hold accepted RTSP connections open so ingest.RunOnce blocks in RTSP handshake
+	// instead of immediately failing TCP dial and overwriting setLastError/setSubError.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	var connsMu sync.Mutex
+	var conns []net.Conn
+	t.Cleanup(func() {
+		_ = ln.Close()
+		connsMu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connsMu.Lock()
+			conns = append(conns, c)
+			connsMu.Unlock()
+		}
+	}()
+	addr := ln.Addr().String()
+
+	st, _, _ := openTestEnv(t, true)
+	if err := st.CreateCamera(store.Camera{
+		ID:           "cam1",
+		Name:         "Secret Cam",
+		Enabled:      true,
+		RecordMode:   "motion",
+		FallbackMode: "continuous",
+		MotionMode:   "full",
+	}, []store.Stream{
+		{
+			Role:      "main",
+			RTSPURL:   "rtsp://" + addr + "/main",
+			Username:  "mainuser",
+			Password:  "MainSecretPass123",
+			Transport: "tcp",
+		},
+		{
+			Role:      "sub",
+			RTSPURL:   "rtsp://" + addr + "/sub",
+			Username:  "subuser",
+			Password:  "SubSecretPass456",
+			Transport: "tcp",
+		},
+	}); err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	mgr, err := New(Options{
+		Store:               st,
+		DataDir:             t.TempDir(),
+		Log:                 discardLogger(),
+		StoragePollInterval: 50 * time.Millisecond,
+		RetryMin:            time.Hour,
+		RetryMax:            time.Hour,
+		FrameSourceFactory: func(_ store.Camera, _ *ringbuf.Buffer, _ framesource.FFmpegInfo, _ error, _ func() bool, _ func(framesource.Status)) (framesource.Source, error) {
+			return nil, errors.New("ffmpeg open rtsp://ffuser:FFmpegSecret789@" + addr + "/live failed: MainSecretPass123")
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer mgr.Stop()
+
+	waitFor(t, 5*time.Second, "camera runner motion unavailability recorded", func() bool {
+		s, err := mgr.Status()
+		if err != nil {
+			return false
+		}
+		cs, ok := s.Cameras["cam1"]
+		return ok && cs.MotionState == "unavailable" && cs.MotionReason != ""
+	})
+
+	mgr.mu.Lock()
+	r := mgr.runners["cam1"]
+	mgr.mu.Unlock()
+
+	r.setSubError("dial rtsp://subuser:SubSecretPass456@" + addr + "/sub: MainSecretPass123")
+	r.setLastError("dial RTSPS://mainuser:MainSecretPass123@" + addr + "/main: SubSecretPass456")
+
+	status, err := mgr.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	cs, ok := status.Cameras["cam1"]
+	if !ok {
+		t.Fatalf("missing cam1 in status: %+v", status.Cameras)
+	}
+
+	combined := strings.Join(append([]string{cs.LastError, cs.MotionReason}, cs.Warnings...), "\n")
+	for _, secret := range []string{
+		"mainuser", "MainSecretPass123",
+		"subuser", "SubSecretPass456",
+		"ffuser", "FFmpegSecret789",
+	} {
+		if strings.Contains(combined, secret) {
+			t.Fatalf("CameraStatus leaked secret %q:\nLastError=%q\nMotionReason=%q\nWarnings=%v",
+				secret, cs.LastError, cs.MotionReason, cs.Warnings)
+		}
+	}
+	if !strings.Contains(cs.LastError, "RTSPS://***@"+addr+"/main") {
+		t.Errorf("LastError = %q, want redacted RTSPS URL", cs.LastError)
+	}
+	if !strings.Contains(cs.MotionReason, "rtsp://***@"+addr+"/live") {
+		t.Errorf("MotionReason = %q, want redacted rtsp URL", cs.MotionReason)
+	}
+	if len(cs.Warnings) == 0 || !strings.Contains(strings.Join(cs.Warnings, "\n"), "rtsp://***@"+addr+"/sub") {
+		t.Errorf("Warnings = %v, want redacted sub-stream URL warning", cs.Warnings)
+	}
+}
