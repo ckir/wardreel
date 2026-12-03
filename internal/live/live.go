@@ -110,20 +110,58 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 	if offerSDP == "" {
 		return "", ErrInvalidOffer
 	}
-	if cameraID == "" || s.opts.BufferLookup == nil {
+	if cameraID == "" {
+		return "", ErrCameraUnavailable
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return "", ErrServiceClosed
+	}
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	var (
+		handedOff    bool
+		v            *viewer
+		viewerCancel context.CancelFunc
+		stopAfter    func() bool
+		pc           *webrtc.PeerConnection
+	)
+	defer func() {
+		if handedOff {
+			return
+		}
+		if stopAfter != nil {
+			stopAfter()
+		}
+		if v != nil {
+			s.removeViewer(v)
+		}
+		if viewerCancel != nil {
+			viewerCancel()
+		}
+		if pc != nil {
+			_ = pc.GracefulClose()
+		}
+		s.wg.Done()
+	}()
+
+	if s.opts.BufferLookup == nil {
+		return "", ErrCameraUnavailable
+	}
+	buf, ok := s.opts.BufferLookup(cameraID)
+	if !ok || buf == nil {
 		return "", ErrCameraUnavailable
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 
-	buf, ok := s.opts.BufferLookup(cameraID)
-	if !ok || buf == nil {
-		return "", ErrCameraUnavailable
-	}
-
-	viewerCtx, viewerCancel := context.WithCancel(context.Background())
-	v := &viewer{
+	var viewerCtx context.Context
+	viewerCtx, viewerCancel = context.WithCancel(context.Background())
+	v = &viewer{
 		cameraID: cameraID,
 		cancel:   viewerCancel,
 	}
@@ -131,13 +169,11 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		viewerCancel()
 		return "", ErrServiceClosed
 	}
 	camViewers := s.viewers[cameraID]
 	if len(camViewers) >= s.maxViewers {
 		s.mu.Unlock()
-		viewerCancel()
 		return "", ErrViewerLimitReached
 	}
 	if camViewers == nil {
@@ -147,38 +183,7 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 	camViewers[v] = struct{}{}
 	s.mu.Unlock()
 
-	stopAfter := context.AfterFunc(ctx, viewerCancel)
-
-	var (
-		handedOff  bool
-		pc         *webrtc.PeerConnection
-		unitCh     <-chan ringbuf.UnitEvent
-		unsubUnits func()
-		audioCh    <-chan ringbuf.AudioUnitEvent
-		unsubAudio func()
-	)
-	defer func() {
-		if handedOff {
-			return
-		}
-		stopAfter()
-		s.removeViewer(v)
-		viewerCancel()
-		if unsubAudio != nil {
-			unsubAudio()
-		}
-		if unsubUnits != nil {
-			unsubUnits()
-		}
-		if pc != nil {
-			_ = pc.GracefulClose()
-		}
-	}()
-
-	// Subscribe before polling LatestParams so no keyframe following parameter
-	// publication is missed.
-	unitCh, unsubUnits = buf.SubscribeUnits(unitSubscriberDepth)
-	initialUnitDropped := buf.Stats().UnitDropped
+	stopAfter = context.AfterFunc(ctx, viewerCancel)
 
 	videoParams, audioParams, ok := s.waitForParams(viewerCtx, buf)
 	if !ok {
@@ -195,10 +200,7 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 	if !ok {
 		return "", ErrCameraUnavailable
 	}
-
-	if audioParams.Codec == media.Opus {
-		audioCh, unsubAudio = buf.SubscribeAudio(audioSubscriberDepth)
-	}
+	hasOpus := audioParams.Codec == media.Opus
 
 	me := &webrtc.MediaEngine{}
 	if err := me.RegisterDefaultCodecs(); err != nil {
@@ -244,7 +246,7 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 	}
 
 	var audioTrack *webrtc.TrackLocalStaticSample
-	if audioCh != nil {
+	if hasOpus {
 		// RFC 7587 requires Opus SDP/RTP channel count to be 2 regardless of mono/stereo payload.
 		audioTrack, err = webrtc.NewTrackLocalStaticSample(
 			webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2},
@@ -264,6 +266,18 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 		SDP:  offerSDP,
 	}); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrInvalidOffer, err)
+	}
+
+	// Deactivate any unmatched audio transceiver (e.g. client offered m=audio recvonly
+	// for a video-only/AAC camera) so the SDP answer carries a=inactive instead of a=sendonly.
+	if audioTrack == nil {
+		for _, tr := range pc.GetTransceivers() {
+			if tr.Kind() == webrtc.RTPCodecTypeAudio && tr.Sender() == nil {
+				if err := tr.Stop(); err != nil {
+					return "", fmt.Errorf("live: stop unmatched audio transceiver: %w", err)
+				}
+			}
+		}
 	}
 
 	answer, err := pc.CreateAnswer(nil)
@@ -308,7 +322,6 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 		return "", viewerCtx.Err()
 	}
 	handedOff = true
-	s.wg.Add(1)
 	s.mu.Unlock()
 
 	go s.runViewer(
@@ -316,13 +329,9 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 		v,
 		buf,
 		videoParams.Codec,
-		initialUnitDropped,
+		hasOpus,
 		videoTrack,
 		audioTrack,
-		unitCh,
-		unsubUnits,
-		audioCh,
-		unsubAudio,
 		pc,
 		connectedCh,
 	)
@@ -338,7 +347,7 @@ func (s *Service) ActiveViewers(cameraID string) int {
 }
 
 // Close stops all active viewers, closes their peer connections, and waits for
-// all streaming goroutines to exit. Close is safe to call multiple times.
+// all in-flight Offer calls and streaming goroutines to exit. Close is idempotent.
 func (s *Service) Close() {
 	s.mu.Lock()
 	s.closed = true
@@ -415,17 +424,17 @@ func (s *Service) runViewer(
 	v *viewer,
 	buf *ringbuf.Buffer,
 	videoCodec media.Codec,
-	initialUnitDropped uint64,
+	hasOpus bool,
 	videoTrack *webrtc.TrackLocalStaticSample,
 	audioTrack *webrtc.TrackLocalStaticSample,
-	unitCh <-chan ringbuf.UnitEvent,
-	unsubUnits func(),
-	audioCh <-chan ringbuf.AudioUnitEvent,
-	unsubAudio func(),
 	pc *webrtc.PeerConnection,
 	connectedCh <-chan struct{},
 ) {
-	defer s.wg.Done()
+	var (
+		unitCh     <-chan ringbuf.UnitEvent
+		unsubUnits func()
+		unsubAudio func()
+	)
 	defer func() {
 		s.removeViewer(v)
 		if unsubAudio != nil {
@@ -435,6 +444,7 @@ func (s *Service) runViewer(
 			unsubUnits()
 		}
 		_ = pc.GracefulClose()
+		s.wg.Done()
 	}()
 
 	select {
@@ -443,14 +453,23 @@ func (s *Service) runViewer(
 		return
 	}
 
-	lastUnitDropped := initialUnitDropped
-	sentParams := false
-	needKeyframe := true
-	var lastParams media.Params
-	var lastVideoArrival time.Duration
-	var hasVideoArrival bool
-	var lastAudioArrival time.Duration
-	var hasAudioArrival bool
+	unitCh, unsubUnits = buf.SubscribeUnits(unitSubscriberDepth)
+	var audioCh <-chan ringbuf.AudioUnitEvent
+	if hasOpus && audioTrack != nil {
+		audioCh, unsubAudio = buf.SubscribeAudio(audioSubscriberDepth)
+	}
+
+	var (
+		lastSeq          uint64
+		haveLastSeq      bool
+		sentParams       bool
+		needKeyframe     = true
+		lastParams       media.Params
+		lastVideoArrival time.Duration
+		hasVideoArrival  bool
+		lastAudioArrival time.Duration
+		hasAudioArrival  bool
+	)
 
 	for {
 		select {
@@ -467,30 +486,22 @@ func (s *Service) runViewer(
 					slog.String("to", ev.Params.Codec.String()))
 				return
 			}
-			if curDropped := buf.Stats().UnitDropped; curDropped != lastUnitDropped {
-				for {
-					lastUnitDropped = curDropped
-					if drainUnitCh(unitCh) {
-						return
-					}
-					curDropped = buf.Stats().UnitDropped
-					if curDropped == lastUnitDropped {
-						break
-					}
-				}
+
+			if haveLastSeq && ev.Seq != lastSeq+1 {
 				needKeyframe = true
-				sentParams = false
-				continue
 			}
+			lastSeq = ev.Seq
+			haveLastSeq = true
+
 			if !sentParams || !ev.Params.Equal(lastParams) {
 				needKeyframe = true
 			}
+			if needKeyframe && (!ev.Unit.Keyframe || !ev.Params.Complete()) {
+				continue
+			}
 
 			includeParams := false
-			if needKeyframe {
-				if !ev.Unit.Keyframe || !ev.Params.Complete() {
-					continue
-				}
+			if ev.Unit.Keyframe && ev.Params.Complete() {
 				includeParams = true
 				sentParams = true
 				lastParams = cloneParams(ev.Params)
@@ -523,7 +534,7 @@ func (s *Service) runViewer(
 				audioCh = nil
 				continue
 			}
-			if audioTrack == nil || len(aev.Unit.Payload) == 0 {
+			if audioTrack == nil || len(aev.Unit.Payload) == 0 || aev.Params.Codec != media.Opus {
 				continue
 			}
 
@@ -542,19 +553,6 @@ func (s *Service) runViewer(
 				}
 				return
 			}
-		}
-	}
-}
-
-func drainUnitCh(ch <-chan ringbuf.UnitEvent) (closed bool) {
-	for {
-		select {
-		case _, ok := <-ch:
-			if !ok {
-				return true
-			}
-		default:
-			return false
 		}
 	}
 }

@@ -30,8 +30,10 @@ type GOP struct {
 func (g GOP) Start() time.Duration { return g.Units[0].Arrival }
 
 // UnitEvent is one live video unit delivered to unit subscribers, stamped
-// with the stream parameter sets active when it arrived.
+// with a monotonic per-buffer sequence number and the stream parameter sets
+// active when it arrived.
 type UnitEvent struct {
+	Seq    uint64
 	Params media.Params
 	Unit   media.Unit
 }
@@ -74,6 +76,7 @@ type Buffer struct {
 	unitSubs            map[int]chan UnitEvent
 	audioSubs           map[int]chan AudioUnitEvent
 	nextSub             int
+	nextUnitSeq         uint64
 	latestKeyframe      media.Unit
 	latestKeyframeParam media.Params
 	hasLatestKeyframe   bool
@@ -175,7 +178,8 @@ func (b *Buffer) Push(u media.Unit) {
 	}
 	b.evict()
 	if len(b.unitSubs) > 0 {
-		ev := UnitEvent{Params: b.params, Unit: u}
+		b.nextUnitSeq++
+		ev := UnitEvent{Seq: b.nextUnitSeq, Params: b.params, Unit: u}
 		for _, ch := range b.unitSubs {
 			select {
 			case ch <- ev:

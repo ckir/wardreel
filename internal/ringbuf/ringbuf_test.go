@@ -448,3 +448,49 @@ func TestRingbufAudioSubscribeNonBlocking(t *testing.T) {
 		t.Fatal("clamped audio channel still open after cancel")
 	}
 }
+
+func TestRingbufUnitEventSeqIsolation(t *testing.T) {
+	b := New(time.Hour, 1<<20)
+	b.SetParams(media.Params{Codec: media.H264, SPS: []byte{7}, PPS: []byte{8}})
+
+	fastCh, fastCancel := b.SubscribeUnits(16)
+	defer fastCancel()
+	slowCh, slowCancel := b.SubscribeUnits(1)
+	defer slowCancel()
+
+	const total = 10
+	for i := range total {
+		b.Push(unit(i*33, i == 0, 16))
+	}
+
+	if s := b.Stats(); s.UnitDropped != total-1 {
+		t.Fatalf("UnitDropped = %d, want %d", s.UnitDropped, total-1)
+	}
+
+	for i := range total {
+		select {
+		case ev := <-fastCh:
+			wantSeq := uint64(i + 1)
+			if ev.Seq != wantSeq {
+				t.Fatalf("fastCh unit %d: Seq = %d, want %d", i, ev.Seq, wantSeq)
+			}
+		default:
+			t.Fatalf("fastCh unit %d missing", i)
+		}
+	}
+
+	// Slow subscriber only retained unit 1 and missed 2..10; next unit carries Seq 11.
+	slowEv := <-slowCh
+	if slowEv.Seq != 1 {
+		t.Fatalf("slowCh first buffered Seq = %d, want 1", slowEv.Seq)
+	}
+	b.Push(unit(total*33, false, 16))
+	slowNext := <-slowCh
+	if slowNext.Seq != total+1 {
+		t.Fatalf("slowCh post-drop Seq = %d, want %d", slowNext.Seq, total+1)
+	}
+	fastNext := <-fastCh
+	if fastNext.Seq != total+1 {
+		t.Fatalf("fastCh next Seq = %d, want %d", fastNext.Seq, total+1)
+	}
+}
