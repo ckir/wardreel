@@ -106,9 +106,23 @@ export async function mountCameraView(container, ctx, cameraId) {
       const res = await fetch(`/api/v1/segments/${segId}`, {
         method: 'GET',
         credentials: 'same-origin',
+        headers: {
+          Range: 'bytes=0-0',
+        },
       });
+      if (disposed) return;
       if (res.status === 401) {
         ctx.onUnauthorized();
+        return;
+      }
+      if (res.ok) {
+        if (res.body && typeof res.body.cancel === 'function') {
+          res.body.cancel().catch(() => {});
+        }
+        setPlaybackStatus(
+          'error',
+          `Segment #${segId} failed to decode in browser (media codec may be unsupported; HTTP ${res.status}).`,
+        );
         return;
       }
       const retryAfter = res.headers.get('Retry-After');
@@ -126,7 +140,9 @@ export async function mountCameraView(container, ctx, cameraId) {
       }
       setPlaybackStatus('error', msg);
     } catch {
-      setPlaybackStatus('error', `Failed to fetch segment #${segId}${fallbackStatus ? ` (${fallbackStatus})` : ''}.`);
+      if (!disposed) {
+        setPlaybackStatus('error', `Failed to fetch segment #${segId}${fallbackStatus ? ` (${fallbackStatus})` : ''}.`);
+      }
     }
   }
 

@@ -168,7 +168,13 @@ function startSSE() {
     try {
       const payload = JSON.parse(rawEvent.data);
       if (payload.system) latestSystemSummary = payload.system;
-      if (payload.cameras) {
+      if (payload.cameras && typeof payload.cameras === 'object') {
+        const presentIds = new Set(Object.keys(payload.cameras));
+        for (const id of [...cameraStatuses.keys()]) {
+          if (!presentIds.has(id)) {
+            cameraStatuses.delete(id);
+          }
+        }
         for (const [id, st] of Object.entries(payload.cameras)) {
           cameraStatuses.set(id, st);
         }
@@ -520,6 +526,31 @@ async function mountCamerasView(container, appCtx) {
     const refs = cardRefs.get(camId);
     if (!refs) return;
 
+    if (refs.cam && refs.cam.removed) {
+      refs.connBadge.style.display = '';
+      refs.connBadge.className = 'badge warn';
+      refs.connBadge.textContent = 'Removed';
+      refs.recVal.textContent = 'removed';
+      refs.motionVal.textContent = 'removed';
+      refs.mediaVal.textContent = 'Removed — recordings only';
+      refs.countersVal.textContent = 'Reconnects: 0 | Dropped: 0 | FFmpeg restarts: 0';
+      clearEl(refs.alertsBox);
+      return;
+    }
+
+    if (refs.cam && !refs.cam.enabled) {
+      refs.connBadge.style.display = 'none';
+      refs.connBadge.className = 'badge';
+      refs.connBadge.textContent = '';
+      refs.recVal.textContent = 'disabled';
+      refs.motionVal.textContent = 'disabled';
+      refs.mediaVal.textContent = 'Camera disabled';
+      refs.countersVal.textContent = 'Reconnects: 0 | Dropped: 0 | FFmpeg restarts: 0';
+      clearEl(refs.alertsBox);
+      return;
+    }
+
+    refs.connBadge.style.display = '';
     const connected = !!(st && st.connected);
     refs.connBadge.className = `badge ${connected ? 'ok' : 'danger'}`;
     refs.connBadge.textContent = connected ? 'Connected' : 'Disconnected';
@@ -947,8 +978,9 @@ async function mountCamerasView(container, appCtx) {
           alertsBox,
         );
 
-        cardRefs.set(cam.id, { connBadge, recVal, motionVal, mediaVal, countersVal, alertsBox });
-        updateCardStatus(cam.id, getCameraStatus(cam.id) || cam.status);
+        const initialStatus = (!cam.enabled || cam.removed) ? null : (getCameraStatus(cam.id) || cam.status);
+        cardRefs.set(cam.id, { cam, connBadge, recVal, motionVal, mediaVal, countersVal, alertsBox });
+        updateCardStatus(cam.id, initialStatus);
         list.appendChild(card);
       }
       container.appendChild(list);
@@ -1000,8 +1032,8 @@ async function mountCamerasView(container, appCtx) {
     if (ev.type === 'camera_status' && ev.camera_id) {
       updateCardStatus(ev.camera_id, ev.status);
     } else if ((ev.type === 'status' || ev.type === 'system_status') && ev.cameras) {
-      for (const [id, st] of Object.entries(ev.cameras)) {
-        updateCardStatus(id, st);
+      for (const id of cardRefs.keys()) {
+        updateCardStatus(id, ev.cameras[id] || null);
       }
     }
   });
@@ -1021,65 +1053,157 @@ async function mountCamerasView(container, appCtx) {
 async function mountSystemView(container) {
   let disposed = false;
   let sysData = null;
+  let statusRefs = null;
+  let formRefs = null;
 
-  function render() {
+  function updateStatusCards() {
+    if (disposed || !sysData || !statusRefs) return;
+
+    const { storage, ffmpeg } = statusRefs;
+    storage.badge.className = `badge ${sysData.storage_available ? 'ok' : 'danger'}`;
+    storage.badge.textContent = sysData.storage_available ? 'Available' : 'Unavailable';
+
+    clearEl(storage.alertsBox);
+    if (sysData.storage_error) {
+      storage.alertsBox.appendChild(el('div', { className: 'alert error', text: sysData.storage_error }));
+    }
+    if (sysData.floor_paused) {
+      storage.alertsBox.appendChild(el('div', { className: 'alert warn', text: 'Free-space floor reached: continuous fallback paused.' }));
+    }
+
+    storage.dirVal.textContent = sysData.storage_dir || '(not configured)';
+    storage.usedVal.textContent = formatBytes(sysData.total_segment_bytes);
+    storage.freeVal.textContent = sysData.free_bytes !== null && sysData.free_bytes !== undefined
+      ? formatBytes(sysData.free_bytes)
+      : 'Unknown';
+    storage.floorVal.textContent = formatBytes(sysData.min_free_bytes);
+    storage.unfinVal.textContent = String(sysData.unfinalised_count);
+    storage.dmgVal.textContent = String(sysData.damaged_count);
+    storage.mismatchVal.textContent = String(sysData.keyframe_mismatches);
+
+    const dec = (sysData.ffmpeg_info && sysData.ffmpeg_info.decoders) || {};
+    ffmpeg.badge.className = `badge ${sysData.ffmpeg_available ? 'ok' : 'warn'}`;
+    ffmpeg.badge.textContent = sysData.ffmpeg_available ? 'Available' : 'Unavailable';
+
+    clearEl(ffmpeg.alertsBox);
+    if (sysData.ffmpeg_error) {
+      ffmpeg.alertsBox.appendChild(el('div', { className: 'alert warn', text: sysData.ffmpeg_error }));
+    }
+    if (sysData.ffmpeg_install_hint) {
+      ffmpeg.alertsBox.appendChild(el('div', { className: 'alert', text: sysData.ffmpeg_install_hint }));
+    }
+
+    ffmpeg.wardreelVerVal.textContent = sysData.version || 'dev';
+    ffmpeg.ffmpegVerVal.textContent = (sysData.ffmpeg_info && sysData.ffmpeg_info.version) || 'n/a';
+    ffmpeg.h264Val.textContent = dec.h264 ? 'Yes' : 'No';
+    ffmpeg.h265Val.textContent = dec.h265 ? 'Yes' : 'No';
+  }
+
+  function populateSettingsForm() {
+    if (disposed || !sysData || !formRefs) return;
+    formRefs.storageDirInput.value = sysData.storage_dir || '';
+    formRefs.minFreeInput.value = sysData.min_free_bytes;
+    formRefs.segLenInput.value = sysData.segment_len_sec;
+    formRefs.slotBytesInput.value = sysData.slot_bytes;
+  }
+
+  function renderShell() {
     if (disposed || !sysData) return;
     clearEl(container);
 
-    const storageBadge = el('span', {
-      className: `badge ${sysData.storage_available ? 'ok' : 'danger'}`,
-      text: sysData.storage_available ? 'Available' : 'Unavailable',
-    });
-    const ffmpegBadge = el('span', {
-      className: `badge ${sysData.ffmpeg_available ? 'ok' : 'warn'}`,
-      text: sysData.ffmpeg_available ? 'Available' : 'Unavailable',
-    });
+    const kvRow = (k) => {
+      const valEl = el('span', { className: 'mono' });
+      const row = el('div', { className: 'kv-item' },
+        el('span', { className: 'muted', text: k }),
+        valEl,
+      );
+      return { row, valEl };
+    };
 
-    const kv = (k, v) => el('div', { className: 'kv-item' },
-      el('span', { className: 'muted', text: k }),
-      el('span', { className: 'mono', text: v }),
-    );
+    const storageBadge = el('span', { className: 'badge' });
+    const storageAlertsBox = el('div', {});
+    const dirRow = kvRow('Directory');
+    const usedRow = kvRow('Used by Segments');
+    const freeRow = kvRow('Free Space');
+    const floorRow = kvRow('Min Free Floor');
+    const unfinRow = kvRow('Unfinalised Segments');
+    const dmgRow = kvRow('Damaged Segments');
+    const mismatchRow = kvRow('Keyframe Mismatches');
 
     const storageCard = el('div', { className: 'card' },
       el('div', { className: 'page-header', style: 'margin-bottom:10px;' },
         el('h3', { style: 'margin:0', text: 'Storage' }),
         storageBadge,
       ),
-      sysData.storage_error ? el('div', { className: 'alert error', text: sysData.storage_error }) : null,
-      sysData.floor_paused ? el('div', { className: 'alert warn', text: 'Free-space floor reached: continuous fallback paused.' }) : null,
+      storageAlertsBox,
       el('div', { className: 'kv-list' },
-        kv('Directory', sysData.storage_dir || '(not configured)'),
-        kv('Used by Segments', formatBytes(sysData.total_segment_bytes)),
-        kv('Free Space', sysData.free_bytes !== null && sysData.free_bytes !== undefined ? formatBytes(sysData.free_bytes) : 'Unknown'),
-        kv('Min Free Floor', formatBytes(sysData.min_free_bytes)),
-        kv('Unfinalised Segments', String(sysData.unfinalised_count)),
-        kv('Damaged Segments', String(sysData.damaged_count)),
-        kv('Keyframe Mismatches', String(sysData.keyframe_mismatches)),
+        dirRow.row,
+        usedRow.row,
+        freeRow.row,
+        floorRow.row,
+        unfinRow.row,
+        dmgRow.row,
+        mismatchRow.row,
       ),
     );
 
-    const dec = (sysData.ffmpeg_info && sysData.ffmpeg_info.decoders) || {};
+    const ffmpegBadge = el('span', { className: 'badge' });
+    const ffmpegAlertsBox = el('div', {});
+    const wardreelVerRow = kvRow('wardreel Version');
+    const ffmpegVerRow = kvRow('FFmpeg Version');
+    const h264Row = kvRow('H.264 Decoder');
+    const h265Row = kvRow('H.265 Decoder');
+
     const ffmpegCard = el('div', { className: 'card' },
       el('div', { className: 'page-header', style: 'margin-bottom:10px;' },
         el('h3', { style: 'margin:0', text: 'FFmpeg & Build' }),
         ffmpegBadge,
       ),
-      sysData.ffmpeg_error ? el('div', { className: 'alert warn', text: sysData.ffmpeg_error }) : null,
-      sysData.ffmpeg_install_hint ? el('div', { className: 'alert', text: sysData.ffmpeg_install_hint }) : null,
+      ffmpegAlertsBox,
       el('div', { className: 'kv-list' },
-        kv('wardreel Version', sysData.version || 'dev'),
-        kv('FFmpeg Version', (sysData.ffmpeg_info && sysData.ffmpeg_info.version) || 'n/a'),
-        kv('H.264 Decoder', dec.h264 ? 'Yes' : 'No'),
-        kv('H.265 Decoder', dec.h265 ? 'Yes' : 'No'),
+        wardreelVerRow.row,
+        ffmpegVerRow.row,
+        h264Row.row,
+        h265Row.row,
       ),
     );
 
-    const storageDirInput = el('input', { type: 'text', value: sysData.storage_dir || '' });
-    const minFreeInput = el('input', { type: 'number', min: 0, value: sysData.min_free_bytes });
-    const segLenInput = el('input', { type: 'number', min: 10, max: 3600, value: sysData.segment_len_sec });
-    const slotBytesInput = el('input', { type: 'number', min: 0, value: sysData.slot_bytes });
+    statusRefs = {
+      storage: {
+        badge: storageBadge,
+        alertsBox: storageAlertsBox,
+        dirVal: dirRow.valEl,
+        usedVal: usedRow.valEl,
+        freeVal: freeRow.valEl,
+        floorVal: floorRow.valEl,
+        unfinVal: unfinRow.valEl,
+        dmgVal: dmgRow.valEl,
+        mismatchVal: mismatchRow.valEl,
+      },
+      ffmpeg: {
+        badge: ffmpegBadge,
+        alertsBox: ffmpegAlertsBox,
+        wardreelVerVal: wardreelVerRow.valEl,
+        ffmpegVerVal: ffmpegVerRow.valEl,
+        h264Val: h264Row.valEl,
+        h265Val: h265Row.valEl,
+      },
+    };
+
+    const storageDirInput = el('input', { type: 'text' });
+    const minFreeInput = el('input', { type: 'number', min: 0 });
+    const segLenInput = el('input', { type: 'number', min: 10, max: 3600 });
+    const slotBytesInput = el('input', { type: 'number', min: 0 });
     const formErr = el('div', { className: 'alert error', style: 'display:none' });
     const saveBtn = el('button', { type: 'submit', className: 'primary', text: 'Save Settings' });
+
+    formRefs = {
+      storageDirInput,
+      minFreeInput,
+      segLenInput,
+      slotBytesInput,
+      formErr,
+    };
 
     const settingsForm = el('form', {
       className: 'form-grid',
@@ -1101,7 +1225,8 @@ async function mountSystemView(container) {
             body: payload,
           });
           showToast('System settings saved.', 'ok');
-          render();
+          updateStatusCards();
+          populateSettingsForm();
         } catch (err) {
           formErr.style.display = '';
           formErr.textContent = err.message;
@@ -1129,14 +1254,19 @@ async function mountSystemView(container) {
       el('h3', { style: 'margin-top:0', text: 'Storage & Segment Settings' }),
       settingsForm,
     ));
+
+    updateStatusCards();
+    populateSettingsForm();
   }
 
   async function load() {
+    statusRefs = null;
+    formRefs = null;
     clearEl(container);
     container.appendChild(el('div', { className: 'muted', text: 'Loading system status...' }));
     try {
       sysData = await apiFetch('/api/v1/system');
-      if (!disposed) render();
+      if (!disposed) renderShell();
     } catch (err) {
       if (!disposed) {
         clearEl(container);
@@ -1159,12 +1289,7 @@ async function mountSystemView(container) {
         ffmpeg_available: ev.system.ffmpeg_available,
         ffmpeg_error: ev.system.ffmpeg_error,
       };
-      // Avoid resetting active settings form inputs while user may be typing;
-      // refresh only when no input inside the settings form is focused.
-      const activeEl = document.activeElement;
-      if (!activeEl || !container.contains(activeEl) || activeEl.tagName !== 'INPUT') {
-        render();
-      }
+      updateStatusCards();
     }
   });
 
