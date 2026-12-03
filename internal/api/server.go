@@ -132,7 +132,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/cameras/{id}/zones", s.handleGetZones)
 	s.mux.HandleFunc("PUT /api/v1/cameras/{id}/zones", s.handlePutZones)
 	s.mux.HandleFunc("GET /api/v1/cameras/{id}/snapshot", s.handleSnapshot)
+	s.mux.HandleFunc("GET /api/v1/cameras/{id}/timeline", s.handleCameraTimeline)
 	s.mux.HandleFunc("POST /api/v1/cameras/{id}/live/offer", s.handleLiveOffer)
+	s.mux.HandleFunc("GET /api/v1/segments/{id}", s.handleGetSegment)
 
 	s.mux.HandleFunc("GET /api/v1/events/stream", s.handleEventsStream)
 
