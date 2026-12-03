@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -247,11 +248,20 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 	if err != nil {
 		return "", fmt.Errorf("live: create video track: %w", err)
 	}
-	if _, err := pc.AddTrack(videoTrack); err != nil {
+	videoSender, err := pc.AddTrack(videoTrack)
+	if err != nil {
 		return "", fmt.Errorf("live: add video track: %w", err)
+	}
+	if videoTr := findTransceiverBySender(pc.GetTransceivers(), videoSender); videoTr != nil {
+		if prefs := preferredVideoCodecs(videoMime); len(prefs) > 0 {
+			if err := videoTr.SetCodecPreferences(prefs); err != nil {
+				return "", fmt.Errorf("live: set video codec preferences: %w", err)
+			}
+		}
 	}
 
 	var audioTrack *webrtc.TrackLocalStaticSample
+	var audioSender *webrtc.RTPSender
 	if hasOpus {
 		// RFC 7587 requires Opus SDP/RTP channel count to be 2 regardless of mono/stereo payload.
 		audioTrack, err = webrtc.NewTrackLocalStaticSample(
@@ -262,7 +272,8 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 		if err != nil {
 			return "", fmt.Errorf("live: create audio track: %w", err)
 		}
-		if _, err := pc.AddTrack(audioTrack); err != nil {
+		audioSender, err = pc.AddTrack(audioTrack)
+		if err != nil {
 			return "", fmt.Errorf("live: add audio track: %w", err)
 		}
 	}
@@ -274,25 +285,48 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 		return "", fmt.Errorf("%w: %v", ErrInvalidOffer, err)
 	}
 
-	// Deactivate any unmatched audio transceiver (e.g. client offered m=audio recvonly
-	// for a video-only/AAC camera) so the SDP answer carries a=inactive instead of a=sendonly.
-	if audioTrack == nil {
-		for _, tr := range pc.GetTransceivers() {
-			if tr.Kind() == webrtc.RTPCodecTypeAudio && tr.Sender() == nil {
-				if err := tr.Stop(); err != nil {
-					return "", fmt.Errorf("live: stop unmatched audio transceiver: %w", err)
-				}
+	transceivers := pc.GetTransceivers()
+	videoTr := findTransceiverBySender(transceivers, videoSender)
+	if videoTr == nil || videoTr.Mid() == "" || !isSendableDirection(videoTr.Direction()) {
+		return "", fmt.Errorf("%w: offer has no receivable video media section", ErrInvalidOffer)
+	}
+
+	audioMatched := false
+	for _, tr := range transceivers {
+		if tr.Kind() != webrtc.RTPCodecTypeAudio {
+			continue
+		}
+		if audioSender != nil && tr.Sender() == audioSender {
+			if tr.Mid() != "" && isSendableDirection(tr.Direction()) {
+				audioMatched = true
+			} else {
+				_ = tr.Stop()
+			}
+		} else if tr.Sender() == nil {
+			// Deactivate unmatched audio transceivers (e.g. client offered m=audio recvonly
+			// for a video-only/AAC camera) so the answer carries a=inactive instead of a=sendonly.
+			if err := tr.Stop(); err != nil {
+				return "", fmt.Errorf("live: stop unmatched audio transceiver: %w", err)
 			}
 		}
 	}
 
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
+		if errors.Is(err, webrtc.ErrUnsupportedCodec) {
+			return "", fmt.Errorf("%w: %v", ErrInvalidOffer, err)
+		}
 		return "", fmt.Errorf("live: create answer: %w", err)
+	}
+	if !sdpMediaSectionSendable(answer.SDP, videoTr.Mid()) {
+		return "", fmt.Errorf("%w: offer has no compatible %s codec", ErrInvalidOffer, videoMime)
 	}
 
 	gatherComplete := webrtc.GatheringCompletePromise(pc)
 	if err := pc.SetLocalDescription(answer); err != nil {
+		if errors.Is(err, webrtc.ErrUnsupportedCodec) {
+			return "", fmt.Errorf("%w: %v", ErrInvalidOffer, err)
+		}
 		return "", fmt.Errorf("live: set local description: %w", err)
 	}
 
@@ -335,7 +369,7 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 		v,
 		buf,
 		videoParams.Codec,
-		hasOpus,
+		audioMatched,
 		videoTrack,
 		audioTrack,
 		pc,
@@ -352,6 +386,27 @@ func (s *Service) ActiveViewers(cameraID string) int {
 	return len(s.viewers[cameraID])
 }
 
+// DisconnectCamera closes and removes all active or negotiating viewers for cameraID.
+func (s *Service) DisconnectCamera(cameraID string) {
+	if cameraID == "" {
+		return
+	}
+	s.mu.Lock()
+	camViewers := s.viewers[cameraID]
+	if len(camViewers) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	active := make([]*viewer, 0, len(camViewers))
+	for v := range camViewers {
+		active = append(active, v)
+	}
+	delete(s.viewers, cameraID)
+	s.mu.Unlock()
+
+	closeViewers(active)
+}
+
 // Close stops all active viewers, closes their peer connections, and waits for
 // all in-flight Offer calls and streaming goroutines to exit. Close is idempotent.
 func (s *Service) Close() {
@@ -366,6 +421,11 @@ func (s *Service) Close() {
 	}
 	s.mu.Unlock()
 
+	closeViewers(active)
+	s.wg.Wait()
+}
+
+func closeViewers(active []*viewer) {
 	for _, v := range active {
 		v.cancel()
 		v.mu.Lock()
@@ -375,8 +435,6 @@ func (s *Service) Close() {
 			_ = pc.Close()
 		}
 	}
-
-	s.wg.Wait()
 }
 
 func (s *Service) isClosed() bool {
@@ -430,15 +488,18 @@ func (s *Service) runViewer(
 	v *viewer,
 	buf *ringbuf.Buffer,
 	videoCodec media.Codec,
-	hasOpus bool,
+	hasAudio bool,
 	videoTrack *webrtc.TrackLocalStaticSample,
 	audioTrack *webrtc.TrackLocalStaticSample,
 	pc *webrtc.PeerConnection,
 	connectedCh <-chan struct{},
 ) {
+	defer s.wg.Done()
+
 	var (
 		unitCh     <-chan ringbuf.UnitEvent
 		unsubUnits func()
+		audioCh    <-chan ringbuf.AudioUnitEvent
 		unsubAudio func()
 	)
 	defer func() {
@@ -450,7 +511,6 @@ func (s *Service) runViewer(
 			unsubUnits()
 		}
 		_ = pc.GracefulClose()
-		s.wg.Done()
 	}()
 
 	select {
@@ -460,8 +520,7 @@ func (s *Service) runViewer(
 	}
 
 	unitCh, unsubUnits = buf.SubscribeUnits(unitSubscriberDepth)
-	var audioCh <-chan ringbuf.AudioUnitEvent
-	if hasOpus && audioTrack != nil {
+	if hasAudio && audioTrack != nil {
 		audioCh, unsubAudio = buf.SubscribeAudio(audioSubscriberDepth)
 	}
 
@@ -501,6 +560,9 @@ func (s *Service) runViewer(
 
 			if !sentParams || !ev.Params.Equal(lastParams) {
 				needKeyframe = true
+			}
+			if !hasNonEmptyNALU(ev.Unit.NALUs) {
+				continue
 			}
 			if needKeyframe && (!ev.Unit.Keyframe || !ev.Params.Complete()) {
 				continue
@@ -567,6 +629,104 @@ func (s *Service) runViewer(
 	}
 }
 
+func findTransceiverBySender(transceivers []*webrtc.RTPTransceiver, sender *webrtc.RTPSender) *webrtc.RTPTransceiver {
+	if sender == nil {
+		return nil
+	}
+	for _, tr := range transceivers {
+		if tr.Sender() == sender {
+			return tr
+		}
+	}
+	return nil
+}
+
+func isSendableDirection(dir webrtc.RTPTransceiverDirection) bool {
+	return dir == webrtc.RTPTransceiverDirectionSendonly || dir == webrtc.RTPTransceiverDirectionSendrecv
+}
+
+func sdpMediaSectionSendable(sdpText, mid string) bool {
+	if mid == "" {
+		return false
+	}
+	lines := strings.Split(strings.ReplaceAll(sdpText, "\r\n", "\n"), "\n")
+	var currentMLine string
+	var sectionLines []string
+	checkSection := func() (matched bool, ok bool) {
+		if currentMLine == "" {
+			return false, false
+		}
+		hasMid := false
+		active := false
+		for _, l := range sectionLines {
+			if l == "a=mid:"+mid {
+				hasMid = true
+			}
+			if l == "a=sendonly" || l == "a=sendrecv" {
+				active = true
+			}
+		}
+		if !hasMid {
+			return false, false
+		}
+		fields := strings.Fields(currentMLine)
+		if len(fields) < 2 || fields[1] == "0" {
+			return true, false
+		}
+		return true, active
+	}
+	for _, line := range lines {
+		if strings.HasPrefix(line, "m=") {
+			if matched, ok := checkSection(); matched {
+				return ok
+			}
+			currentMLine = line
+			sectionLines = nil
+			continue
+		}
+		if currentMLine != "" {
+			sectionLines = append(sectionLines, line)
+		}
+	}
+	_, ok := checkSection()
+	return ok
+}
+
+func preferredVideoCodecs(videoMime string) []webrtc.RTPCodecParameters {
+	feedback := []webrtc.RTCPFeedback{
+		{Type: "goog-remb"},
+		{Type: "ccm", Parameter: "fir"},
+		{Type: "nack"},
+		{Type: "nack", Parameter: "pli"},
+	}
+	switch videoMime {
+	case webrtc.MimeTypeH264:
+		return []webrtc.RTPCodecParameters{
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f", RTCPFeedback: feedback}, PayloadType: 102},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=102"}, PayloadType: 103},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", RTCPFeedback: feedback}, PayloadType: 106},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=106"}, PayloadType: 107},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f", RTCPFeedback: feedback}, PayloadType: 127},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=127"}, PayloadType: 125},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f", RTCPFeedback: feedback}, PayloadType: 112},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=112"}, PayloadType: 113},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f", RTCPFeedback: feedback}, PayloadType: 104},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=104"}, PayloadType: 105},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f", RTCPFeedback: feedback}, PayloadType: 108},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=108"}, PayloadType: 109},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=4d001f", RTCPFeedback: feedback}, PayloadType: 39},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=39"}, PayloadType: 40},
+		}
+	case webrtc.MimeTypeH265:
+		return []webrtc.RTPCodecParameters{
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH265, ClockRate: 90000, RTCPFeedback: feedback}, PayloadType: 116},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=116"}, PayloadType: 117},
+		}
+	default:
+		return nil
+	}
+}
+
 func isSupportedVideoParams(p media.Params) bool {
 	return (p.Codec == media.H264 || p.Codec == media.H265) && p.Complete()
 }
@@ -582,22 +742,67 @@ func videoMimeType(codec media.Codec) (string, bool) {
 	}
 }
 
+func hasNonEmptyNALU(nalus [][]byte) bool {
+	for _, n := range nalus {
+		if len(n) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func formatAnnexB(p media.Params, u media.Unit, includeParams bool) []byte {
 	var paramSets [][]byte
 	if includeParams {
+		var hasVPS, hasSPS, hasPPS bool
+		for _, n := range u.NALUs {
+			if len(n) == 0 {
+				continue
+			}
+			typ := media.NALUType(p.Codec, n)
+			switch p.Codec {
+			case media.H265:
+				switch typ {
+				case 32:
+					hasVPS = true
+				case 33:
+					hasSPS = true
+				case 34:
+					hasPPS = true
+				}
+			case media.H264:
+				switch typ {
+				case 7:
+					hasSPS = true
+				case 8:
+					hasPPS = true
+				}
+			}
+		}
 		switch p.Codec {
 		case media.H265:
-			paramSets = [][]byte{p.VPS, p.SPS, p.PPS}
+			if !hasVPS && len(p.VPS) > 0 {
+				paramSets = append(paramSets, p.VPS)
+			}
+			if !hasSPS && len(p.SPS) > 0 {
+				paramSets = append(paramSets, p.SPS)
+			}
+			if !hasPPS && len(p.PPS) > 0 {
+				paramSets = append(paramSets, p.PPS)
+			}
 		case media.H264:
-			paramSets = [][]byte{p.SPS, p.PPS}
+			if !hasSPS && len(p.SPS) > 0 {
+				paramSets = append(paramSets, p.SPS)
+			}
+			if !hasPPS && len(p.PPS) > 0 {
+				paramSets = append(paramSets, p.PPS)
+			}
 		}
 	}
 
 	totalLen := 0
 	for _, ps := range paramSets {
-		if len(ps) > 0 {
-			totalLen += len(annexBStartCode) + len(ps)
-		}
+		totalLen += len(annexBStartCode) + len(ps)
 	}
 	for _, nalu := range u.NALUs {
 		if len(nalu) > 0 {
@@ -610,10 +815,8 @@ func formatAnnexB(p media.Params, u media.Unit, includeParams bool) []byte {
 
 	buf := make([]byte, 0, totalLen)
 	for _, ps := range paramSets {
-		if len(ps) > 0 {
-			buf = append(buf, annexBStartCode...)
-			buf = append(buf, ps...)
-		}
+		buf = append(buf, annexBStartCode...)
+		buf = append(buf, ps...)
 	}
 	for _, nalu := range u.NALUs {
 		if len(nalu) > 0 {

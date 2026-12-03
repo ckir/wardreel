@@ -378,19 +378,23 @@ func TestLiveWebRTCH264VideoAndOpusAudio(t *testing.T) {
 		// and delivers the first RTP packet.
 		waitForVideoStreamReady(t, buf, media.H264, cv.videoPktCh)
 
-		// Push two keyframes separated by a P-frame and verify SPS/PPS are prepended
-		// on EVERY keyframe, not only the first.
-		buf.Push(h264Unit(1000*time.Millisecond, true))
-		buf.Push(h264Unit(1025*time.Millisecond, false))
-		buf.Push(h264Unit(1050*time.Millisecond, true))
+		// Push two distinct tagged keyframes separated by a tagged P-frame and verify
+		// SPS/PPS are prepended on EVERY keyframe, not only the first.
+		idr1 := []byte{0x65, 0x88, 0x84, 0x21, 0x11, 0x11}
+		pFrame1 := []byte{0x41, 0x9a, 0x22, 0x11, 0x12}
+		idr2 := []byte{0x65, 0x88, 0x84, 0x21, 0x22, 0x22}
+		buf.Push(media.Unit{Arrival: 1000 * time.Millisecond, PTS: 90000, DTS: 90000, NALUs: [][]byte{idr1}, Keyframe: true})
+		buf.Push(media.Unit{Arrival: 1025 * time.Millisecond, PTS: 92250, DTS: 92250, NALUs: [][]byte{pFrame1}})
+		buf.Push(media.Unit{Arrival: 1050 * time.Millisecond, PTS: 94500, DTS: 94500, NALUs: [][]byte{idr2}, Keyframe: true})
 		buf.PushAudio(opusUnit(1000 * time.Millisecond))
 
 		var received [][]byte
 		idrCount := 0
 		spsCount := 0
 		ppsCount := 0
+		var gotIDR1, gotPFrame1, gotIDR2 bool
 		deadline := time.After(5 * time.Second)
-		for idrCount < 2 || spsCount < 2 || ppsCount < 2 {
+		for !gotIDR1 || !gotPFrame1 || !gotIDR2 || spsCount < 2 || ppsCount < 2 {
 			select {
 			case pkt := <-cv.videoPktCh:
 				for _, nalu := range depacketizeH264NALUs(t, pkt) {
@@ -406,35 +410,59 @@ func TestLiveWebRTCH264VideoAndOpusAudio(t *testing.T) {
 						}
 					case 5:
 						idrCount++
+						if bytes.Equal(nalu, idr1) {
+							gotIDR1 = true
+						}
+						if bytes.Equal(nalu, idr2) {
+							gotIDR2 = true
+						}
+					case 1:
+						if bytes.Equal(nalu, pFrame1) {
+							gotPFrame1 = true
+						}
 					}
 				}
 			case <-deadline:
-				t.Fatalf("timed out waiting for 2 H.264 keyframes with SPS/PPS; got sps=%d pps=%d idr=%d total=%d",
-					spsCount, ppsCount, idrCount, len(received))
+				t.Fatalf("timed out waiting for 2 tagged H.264 keyframes with SPS/PPS; got sps=%d pps=%d idr=%d idr1=%v p1=%v idr2=%v total=%d",
+					spsCount, ppsCount, idrCount, gotIDR1, gotPFrame1, gotIDR2, len(received))
 			}
 		}
 
-		// Now change parameter sets, push a P-frame (skipped) then a keyframe,
-		// and verify the new SPS/PPS bytes arrive.
+		// Now change parameter sets, push a tagged P-frame (0xde, must be skipped),
+		// then a tagged keyframe (idr3) and tagged P-frame (0xdf, must arrive).
 		p2 := h264ParamsUpdated()
+		skippedP := []byte{0x41, 0x9a, 0xde, 0xde}
+		idr3 := []byte{0x65, 0x88, 0x84, 0x21, 0x33, 0x33}
+		postP2 := []byte{0x41, 0x9a, 0xdf, 0xdf}
 		buf.SetParams(p2)
-		buf.Push(h264Unit(1075*time.Millisecond, false))
-		buf.Push(h264Unit(1100*time.Millisecond, true))
+		buf.Push(media.Unit{Arrival: 1075 * time.Millisecond, PTS: 96750, DTS: 96750, NALUs: [][]byte{skippedP}})
+		buf.Push(media.Unit{Arrival: 1100 * time.Millisecond, PTS: 99000, DTS: 99000, NALUs: [][]byte{idr3}, Keyframe: true})
+		buf.Push(media.Unit{Arrival: 1125 * time.Millisecond, PTS: 101250, DTS: 101250, NALUs: [][]byte{postP2}})
 
-		var gotUpdatedSPS, gotUpdatedPPS bool
+		var gotUpdatedSPS, gotUpdatedPPS, gotIDR3, gotPostP2 bool
 		deadline = time.After(5 * time.Second)
-		for !gotUpdatedSPS || !gotUpdatedPPS {
+		for !gotUpdatedSPS || !gotUpdatedPPS || !gotIDR3 || !gotPostP2 {
 			select {
 			case pkt := <-cv.videoPktCh:
 				nalus := depacketizeH264NALUs(t, pkt)
+				if containsNALU(nalus, skippedP) {
+					t.Fatalf("received post-SetParams skipped P-frame %x before keyframe", skippedP)
+				}
 				if containsNALU(nalus, p2.SPS) {
 					gotUpdatedSPS = true
 				}
 				if containsNALU(nalus, p2.PPS) {
 					gotUpdatedPPS = true
 				}
+				if containsNALU(nalus, idr3) {
+					gotIDR3 = true
+				}
+				if containsNALU(nalus, postP2) {
+					gotPostP2 = true
+				}
 			case <-deadline:
-				t.Fatalf("timed out waiting for updated SPS/PPS (gotSPS=%v gotPPS=%v)", gotUpdatedSPS, gotUpdatedPPS)
+				t.Fatalf("timed out waiting for updated SPS/PPS/IDR/P (sps=%v pps=%v idr3=%v postP2=%v)",
+					gotUpdatedSPS, gotUpdatedPPS, gotIDR3, gotPostP2)
 			}
 		}
 
@@ -821,9 +849,12 @@ func TestLiveViewerCapAndSlowViewerIsolation(t *testing.T) {
 	}
 
 	// Verify Close() waits for an in-flight Offer waiting on params and cancels it cleanly.
+	lookupEntered := make(chan struct{})
+	var lookupOnce sync.Once
 	slowWaitSvc := NewService(Options{
 		BufferLookup: func(id string) (*ringbuf.Buffer, bool) {
 			if id == "empty" {
+				lookupOnce.Do(func() { close(lookupEntered) })
 				return emptyBuf, true
 			}
 			return nil, false
@@ -836,7 +867,7 @@ func TestLiveViewerCapAndSlowViewerIsolation(t *testing.T) {
 		_, err := slowWaitSvc.Offer(context.Background(), "empty", dummySDP)
 		inFlightDone <- err
 	}()
-	time.Sleep(40 * time.Millisecond)
+	<-lookupEntered
 	closeDone := make(chan struct{})
 	go func() {
 		slowWaitSvc.Close()
@@ -868,7 +899,7 @@ func TestLiveViewerCapAndSlowViewerIsolation(t *testing.T) {
 	}
 
 	for _, v := range viewers {
-		_ = v.pc.Close()
+		_ = v.pc.GracefulClose()
 	}
 
 	// Allow pion background goroutines to settle and verify no sustained leak.
@@ -1071,4 +1102,436 @@ func TestLiveSlowWebRTCViewerOwnSeqGapIsolation(t *testing.T) {
 				slowGotSPS, slowGotPPS, slowGotRecoveryIDR)
 		}
 	}
+	_ = slowClient.pc.GracefulClose()
+	_ = fastClient.pc.GracefulClose()
+}
+
+func createCustomOfferSDP(t *testing.T, vp8Only bool, videoDir *webrtc.RTPTransceiverDirection, withAudio bool) string {
+	t.Helper()
+	me := &webrtc.MediaEngine{}
+	if vp8Only {
+		if err := me.RegisterCodec(webrtc.RTPCodecParameters{
+			RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000},
+			PayloadType:        96,
+		}, webrtc.RTPCodecTypeVideo); err != nil {
+			t.Fatalf("RegisterCodec(VP8): %v", err)
+		}
+	} else if err := me.RegisterDefaultCodecs(); err != nil {
+		t.Fatalf("RegisterDefaultCodecs: %v", err)
+	}
+	api := webrtc.NewAPI(webrtc.WithMediaEngine(me))
+	pc, err := api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("NewPeerConnection: %v", err)
+	}
+	defer pc.GracefulClose()
+
+	if videoDir != nil {
+		if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{
+			Direction: *videoDir,
+		}); err != nil {
+			t.Fatalf("AddTransceiverFromKind(video): %v", err)
+		}
+	}
+	if withAudio {
+		if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{
+			Direction: webrtc.RTPTransceiverDirectionRecvonly,
+		}); err != nil {
+			t.Fatalf("AddTransceiverFromKind(audio): %v", err)
+		}
+	}
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatalf("CreateOffer: %v", err)
+	}
+	return offer.SDP
+}
+
+func TestLiveOfferValidationInBandParamsOpusClampingAndLifecycle(t *testing.T) {
+	t.Run("RejectInvalidVideoOffersWithoutSlotLeak", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 1<<20)
+		buf.SetParams(h264Params())
+		buf.SetAudioParams(media.AudioParams{Codec: media.Opus, SampleRate: 48000, Channels: 2})
+
+		svc := NewService(Options{
+			BufferLookup: func(id string) (*ringbuf.Buffer, bool) {
+				if id == "cam" {
+					return buf, true
+				}
+				return nil, false
+			},
+			Log: discardLogger(),
+		})
+		defer svc.Close()
+
+		// Audio-only offer.
+		audioOnlySDP := createCustomOfferSDP(t, false, nil, true)
+		if _, err := svc.Offer(context.Background(), "cam", audioOnlySDP); !errors.Is(err, ErrInvalidOffer) {
+			t.Fatalf("audio-only offer err = %v, want ErrInvalidOffer", err)
+		}
+
+		// sendonly video offer (client offers to send, not receive).
+		sendOnly := webrtc.RTPTransceiverDirectionSendonly
+		sendOnlySDP := createCustomOfferSDP(t, false, &sendOnly, false)
+		if _, err := svc.Offer(context.Background(), "cam", sendOnlySDP); !errors.Is(err, ErrInvalidOffer) {
+			t.Fatalf("sendonly video offer err = %v, want ErrInvalidOffer", err)
+		}
+
+		// VP8-only offer against H.264 camera.
+		recvOnly := webrtc.RTPTransceiverDirectionRecvonly
+		vp8OnlySDP := createCustomOfferSDP(t, true, &recvOnly, false)
+		if _, err := svc.Offer(context.Background(), "cam", vp8OnlySDP); !errors.Is(err, ErrInvalidOffer) {
+			t.Fatalf("VP8-only offer err = %v, want ErrInvalidOffer", err)
+		}
+
+		if got := svc.ActiveViewers("cam"); got != 0 {
+			t.Fatalf("ActiveViewers(cam) = %d after rejected offers, want 0", got)
+		}
+	})
+
+	t.Run("InBandParamDedupAndEmptyNALUGating_H264", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 1<<20)
+		p1 := h264Params()
+		p2 := h264ParamsUpdated()
+		buf.SetParams(p1)
+
+		svc := NewService(Options{
+			BufferLookup: func(id string) (*ringbuf.Buffer, bool) {
+				if id == "cam" {
+					return buf, true
+				}
+				return nil, false
+			},
+			Log: discardLogger(),
+		})
+		defer svc.Close()
+
+		cv := dialClientViewer(t, svc, "cam", true, false)
+		defer cv.pc.GracefulClose()
+		waitForVideoStreamReady(t, buf, media.H264, cv.videoPktCh)
+
+		// In-band [SEI, SPS, PPS, IDR] must emit exactly 1 SPS and 1 PPS (no duplication).
+		sei := []byte{0x06, 0x05, 0x01, 0xaa}
+		idr := []byte{0x65, 0x88, 0x84, 0x21, 0x55, 0x66}
+		buf.Push(media.Unit{
+			Arrival:  500 * time.Millisecond,
+			PTS:      45000,
+			DTS:      45000,
+			NALUs:    [][]byte{sei, p1.SPS, p1.PPS, idr},
+			Keyframe: true,
+		})
+
+		var spsCount, ppsCount int
+		var gotSEI, gotIDR bool
+		deadline := time.After(5 * time.Second)
+		for !gotSEI || !gotIDR {
+			select {
+			case pkt := <-cv.videoPktCh:
+				for _, nalu := range depacketizeH264NALUs(t, pkt) {
+					switch {
+					case bytes.Equal(nalu, p1.SPS):
+						spsCount++
+					case bytes.Equal(nalu, p1.PPS):
+						ppsCount++
+					case bytes.Equal(nalu, sei):
+						gotSEI = true
+					case bytes.Equal(nalu, idr):
+						gotIDR = true
+					}
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for in-band H.264 keyframe: gotSEI=%v gotIDR=%v sps=%d pps=%d",
+					gotSEI, gotIDR, spsCount, ppsCount)
+			}
+		}
+		// Give any trailing aggregated/extra packet a brief moment to arrive before asserting count == 1.
+		time.Sleep(30 * time.Millisecond)
+		for len(cv.videoPktCh) > 0 {
+			for _, nalu := range depacketizeH264NALUs(t, <-cv.videoPktCh) {
+				if bytes.Equal(nalu, p1.SPS) {
+					spsCount++
+				}
+				if bytes.Equal(nalu, p1.PPS) {
+					ppsCount++
+				}
+			}
+		}
+		if spsCount != 1 || ppsCount != 1 {
+			t.Fatalf("in-band H.264 keyframe emitted sps=%d pps=%d, want 1 and 1", spsCount, ppsCount)
+		}
+
+		// Degenerate empty-NALU keyframe after SetParams(p2) must NOT clear keyframe
+		// gating: a subsequent tagged P-frame (0xee) must be skipped until a real keyframe.
+		buf.SetParams(p2)
+		buf.Push(media.Unit{
+			Arrival:  600 * time.Millisecond,
+			PTS:      54000,
+			DTS:      54000,
+			NALUs:    [][]byte{{}},
+			Keyframe: true,
+		})
+		buf.Push(media.Unit{
+			Arrival: 633 * time.Millisecond,
+			PTS:     57000,
+			DTS:     57000,
+			NALUs:   [][]byte{{0x41, 0x9a, 0xee, 0x11}},
+		})
+		select {
+		case pkt := <-cv.videoPktCh:
+			t.Fatalf("unexpected RTP packet emitted after empty-NALU keyframe: %v", depacketizeH264NALUs(t, pkt))
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		realIDR := []byte{0x65, 0x88, 0x84, 0x21, 0x77, 0x88}
+		postP := []byte{0x41, 0x9a, 0x33, 0x44}
+		buf.Push(media.Unit{
+			Arrival:  666 * time.Millisecond,
+			PTS:      60000,
+			DTS:      60000,
+			NALUs:    [][]byte{realIDR},
+			Keyframe: true,
+		})
+		buf.Push(media.Unit{
+			Arrival: 700 * time.Millisecond,
+			PTS:     63000,
+			DTS:     63000,
+			NALUs:   [][]byte{postP},
+		})
+
+		var gotP2SPS, gotP2PPS, gotRealIDR, gotPostP bool
+		deadline = time.After(5 * time.Second)
+		for !gotP2SPS || !gotP2PPS || !gotRealIDR || !gotPostP {
+			select {
+			case pkt := <-cv.videoPktCh:
+				for _, nalu := range depacketizeH264NALUs(t, pkt) {
+					switch {
+					case bytes.Equal(nalu, p2.SPS):
+						gotP2SPS = true
+					case bytes.Equal(nalu, p2.PPS):
+						gotP2PPS = true
+					case bytes.Equal(nalu, realIDR):
+						gotRealIDR = true
+					case bytes.Equal(nalu, postP):
+						gotPostP = true
+					}
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for p2 keyframe+P: sps=%v pps=%v idr=%v p=%v",
+					gotP2SPS, gotP2PPS, gotRealIDR, gotPostP)
+			}
+		}
+	})
+
+	t.Run("InBandParamDedup_H265", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 1<<20)
+		p := h265Params()
+		buf.SetParams(p)
+
+		svc := NewService(Options{
+			BufferLookup: func(id string) (*ringbuf.Buffer, bool) {
+				if id == "cam" {
+					return buf, true
+				}
+				return nil, false
+			},
+			Log: discardLogger(),
+		})
+		defer svc.Close()
+
+		cv := dialClientViewer(t, svc, "cam", true, false)
+		defer cv.pc.GracefulClose()
+		waitForVideoStreamReady(t, buf, media.H265, cv.videoPktCh)
+
+		idr := []byte{0x26, 0x01, 0xaf, 0x06, 0x77, 0x88}
+		buf.Push(media.Unit{
+			Arrival:  500 * time.Millisecond,
+			PTS:      45000,
+			DTS:      45000,
+			NALUs:    [][]byte{p.VPS, p.SPS, p.PPS, idr},
+			Keyframe: true,
+		})
+
+		var vpsCount, spsCount, ppsCount int
+		var gotIDR bool
+		deadline := time.After(5 * time.Second)
+		for !gotIDR {
+			select {
+			case pkt := <-cv.videoPktCh:
+				for _, nalu := range depacketizeH265NALUs(t, pkt) {
+					switch {
+					case bytes.Equal(nalu, p.VPS):
+						vpsCount++
+					case bytes.Equal(nalu, p.SPS):
+						spsCount++
+					case bytes.Equal(nalu, p.PPS):
+						ppsCount++
+					case bytes.Equal(nalu, idr):
+						gotIDR = true
+					}
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for in-band H.265 keyframe: vps=%d sps=%d pps=%d idr=%v",
+					vpsCount, spsCount, ppsCount, gotIDR)
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+		for len(cv.videoPktCh) > 0 {
+			for _, nalu := range depacketizeH265NALUs(t, <-cv.videoPktCh) {
+				if bytes.Equal(nalu, p.VPS) {
+					vpsCount++
+				}
+				if bytes.Equal(nalu, p.SPS) {
+					spsCount++
+				}
+				if bytes.Equal(nalu, p.PPS) {
+					ppsCount++
+				}
+			}
+		}
+		if vpsCount != 1 || spsCount != 1 || ppsCount != 1 {
+			t.Fatalf("in-band H.265 keyframe emitted vps=%d sps=%d pps=%d, want 1 each", vpsCount, spsCount, ppsCount)
+		}
+	})
+
+	t.Run("OpusDurationClampingAndAACRecovery", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 1<<20)
+		buf.SetParams(h264Params())
+		buf.SetAudioParams(media.AudioParams{Codec: media.Opus, SampleRate: 48000, Channels: 2})
+
+		svc := NewService(Options{
+			BufferLookup: func(id string) (*ringbuf.Buffer, bool) {
+				if id == "cam" {
+					return buf, true
+				}
+				return nil, false
+			},
+			Log: discardLogger(),
+		})
+		defer svc.Close()
+
+		cv := dialClientViewer(t, svc, "cam", true, true)
+		defer cv.pc.GracefulClose()
+		waitForVideoStreamReady(t, buf, media.H264, cv.videoPktCh)
+
+		// Push Opus units exercising: initial (20ms), delta <1ms (500us -> clamped 1ms),
+		// delta == 0 (clamped 20ms), delta >1s (2s -> clamped 1s).
+		opusPayloads := [][]byte{
+			{0xf8, 0xff, 0xfe, 0x01},
+			{0xf8, 0xff, 0xfe, 0x02},
+			{0xf8, 0xff, 0xfe, 0x03},
+			{0xf8, 0xff, 0xfe, 0x04},
+		}
+		arrivals := []time.Duration{
+			100 * time.Millisecond,
+			100*time.Millisecond + 500*time.Microsecond,
+			100*time.Millisecond + 500*time.Microsecond,
+			2500 * time.Millisecond,
+		}
+		for i, pl := range opusPayloads {
+			buf.PushAudio(media.AudioUnit{Arrival: arrivals[i], Payload: pl})
+		}
+
+		var gotTS []uint32
+		for i, want := range opusPayloads {
+			select {
+			case pkt := <-cv.audioPktCh:
+				if !bytes.Equal(pkt.Payload, want) {
+					t.Fatalf("opus pkt %d payload = %x, want %x", i, pkt.Payload, want)
+				}
+				gotTS = append(gotTS, pkt.Timestamp)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for opus pkt %d", i)
+			}
+		}
+		// Verify RTP timestamp deltas match clamped durations at 48 kHz:
+		// pkt0->pkt1 (default 20ms = 960 ticks), pkt1->pkt2 (<1ms clamped 1ms = 48 ticks),
+		// pkt2->pkt3 (==0 defaulted 20ms = 960 ticks).
+		if gotTS[1]-gotTS[0] != 960 {
+			t.Fatalf("opus ts delta[0->1] = %d, want 960 (20ms)", gotTS[1]-gotTS[0])
+		}
+		if gotTS[2]-gotTS[1] != 48 {
+			t.Fatalf("opus ts delta[1->2] = %d, want 48 (1ms clamped)", gotTS[2]-gotTS[1])
+		}
+		if gotTS[3]-gotTS[2] != 960 {
+			t.Fatalf("opus ts delta[2->3] = %d, want 960 (zero-delta 20ms)", gotTS[3]-gotTS[2])
+		}
+
+		// Transition Opus -> AAC (ignored) -> Opus (recovers).
+		buf.SetAudioParams(media.AudioParams{Codec: media.AAC, SampleRate: 48000, Channels: 2, Config: []byte{0x11, 0x90}})
+		buf.PushAudio(media.AudioUnit{Arrival: 2600 * time.Millisecond, Payload: []byte{0xaa, 0xbb, 0xcc}})
+		select {
+		case pkt := <-cv.audioPktCh:
+			t.Fatalf("unexpected AAC packet delivered on Opus track: %x", pkt.Payload)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		buf.SetAudioParams(media.AudioParams{Codec: media.Opus, SampleRate: 48000, Channels: 2})
+		recoveredOpus := []byte{0xf8, 0xff, 0xfe, 0x77}
+		buf.PushAudio(media.AudioUnit{Arrival: 5000 * time.Millisecond, Payload: recoveredOpus})
+		select {
+		case pkt := <-cv.audioPktCh:
+			if !bytes.Equal(pkt.Payload, recoveredOpus) {
+				t.Fatalf("recovered opus payload = %x, want %x", pkt.Payload, recoveredOpus)
+			}
+			// Prior gap from 2500ms -> 5000ms (>1s) must clamp to 1s (48000 ticks at 48kHz).
+			// Note pkt3 carried the 20ms duration from pkt2->pkt3 wait? Actually TrackLocalStaticSample
+			// advances timestamp by the PREVIOUS sample's duration: pkt3 used 2500ms-100.5ms >1s -> 48000 ticks!
+			if pkt.Timestamp-gotTS[3] != 48000 {
+				t.Fatalf("opus ts delta[3->4] = %d, want 48000 (1s max clamped)", pkt.Timestamp-gotTS[3])
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for recovered Opus packet after AAC transition")
+		}
+	})
+
+	t.Run("CodecChangeAndDisconnectCamera", func(t *testing.T) {
+		buf1 := ringbuf.New(10*time.Second, 1<<20)
+		buf1.SetParams(h264Params())
+		buf2 := ringbuf.New(10*time.Second, 1<<20)
+		buf2.SetParams(h264Params())
+
+		svc := NewService(Options{
+			BufferLookup: func(id string) (*ringbuf.Buffer, bool) {
+				switch id {
+				case "cam1":
+					return buf1, true
+				case "cam2":
+					return buf2, true
+				default:
+					return nil, false
+				}
+			},
+			Log: discardLogger(),
+		})
+		defer svc.Close()
+
+		cv1 := dialClientViewer(t, svc, "cam1", true, false)
+		defer cv1.pc.GracefulClose()
+		waitForVideoStreamReady(t, buf1, media.H264, cv1.videoPktCh)
+
+		cv2 := dialClientViewer(t, svc, "cam2", true, false)
+		defer cv2.pc.GracefulClose()
+		waitForVideoStreamReady(t, buf2, media.H264, cv2.videoPktCh)
+
+		// Mid-stream codec change (H.264 -> H.265) on cam1 tears down cv1 and frees slot.
+		buf1.SetParams(h265Params())
+		buf1.Push(h265Unit(500*time.Millisecond, true))
+
+		deadline := time.Now().Add(5 * time.Second)
+		for svc.ActiveViewers("cam1") != 0 && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if got := svc.ActiveViewers("cam1"); got != 0 {
+			t.Fatalf("ActiveViewers(cam1) after codec change = %d, want 0", got)
+		}
+		if got := svc.ActiveViewers("cam2"); got != 1 {
+			t.Fatalf("ActiveViewers(cam2) = %d, want 1", got)
+		}
+
+		// DisconnectCamera("cam2") drops cam2 viewers cleanly without affecting anything else.
+		svc.DisconnectCamera("cam2")
+		if got := svc.ActiveViewers("cam2"); got != 0 {
+			t.Fatalf("ActiveViewers(cam2) after DisconnectCamera = %d, want 0", got)
+		}
+	})
 }
