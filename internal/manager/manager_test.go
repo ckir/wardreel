@@ -20,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ckir/wardreel/internal/finalise"
 	"github.com/ckir/wardreel/internal/framesource"
 	"github.com/ckir/wardreel/internal/media"
 	"github.com/ckir/wardreel/internal/recorder"
@@ -1616,7 +1615,7 @@ func TestManagerPeriodicRetentionAndRemoveCameraEvents(t *testing.T) {
 		Enabled:            true,
 		RecordMode:         "continuous",
 		MotionMode:         "disabled",
-		RetentionMaxAgeSec: 2,
+		RetentionMaxAgeSec: 60,
 	}, []store.Stream{
 		{Role: "main", RTSPURL: srv.URL(), Transport: "tcp"},
 	}); err != nil {
@@ -1624,7 +1623,7 @@ func TestManagerPeriodicRetentionAndRemoveCameraEvents(t *testing.T) {
 	}
 
 	// Seed an expired closed segment (matching segment.ParsePath grammar) and an expired event.
-	oldTime := time.Now().UTC().Add(-30 * time.Second).Truncate(time.Second)
+	oldTime := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second)
 	oldPath := filepath.Join(
 		storageDir,
 		"cam1",
@@ -1709,24 +1708,21 @@ func TestManagerPeriodicRetentionAndRemoveCameraEvents(t *testing.T) {
 		t.Fatalf("InsertEvent fresh: %v", err)
 	}
 
-	var release func()
-	waitFor(t, 5*time.Second, "acquire BeginDelete lease after finalise releases", func() bool {
-		var err error
-		release, err = mgr.Leases().BeginDelete(context.Background(), closed[0].Path)
-		if errors.Is(err, finalise.ErrBusy) {
-			return false
-		}
-		if err != nil {
-			t.Fatalf("BeginDelete: %v", err)
-		}
-		return true
-	})
+	release, err := mgr.Leases().BeginDelete(context.Background(), closed[0].Path)
+	if err != nil {
+		t.Fatalf("BeginDelete: %v", err)
+	}
+	var leaseWG sync.WaitGroup
+	leaseWG.Add(1)
 	go func() {
-		time.Sleep(120 * time.Millisecond)
+		defer leaseWG.Done()
+		time.Sleep(250 * time.Millisecond)
 		release()
 	}()
 
-	if err := mgr.RemoveCamera(context.Background(), "cam1", true); err != nil {
+	err = mgr.RemoveCamera(context.Background(), "cam1", true)
+	leaseWG.Wait()
+	if err != nil {
 		t.Fatalf("RemoveCamera(delete): %v", err)
 	}
 	if _, _, err := st.GetCamera("cam1"); !errors.Is(err, store.ErrNotFound) {
