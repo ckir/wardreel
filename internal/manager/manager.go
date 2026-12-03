@@ -872,41 +872,50 @@ func (m *Manager) UpdateSettings(ctx context.Context, storageDir string, minFree
 		return err
 	}
 
+	m.mu.Lock()
+	running := m.started && !m.stopped
+	m.mu.Unlock()
+
+	needRestart := cfg.StorageDir != prevDir || cfg.StorageMarker != prevMarker ||
+		cfg.SegmentLenSec != prevSegLen || cfg.SlotBytes != prevSlot
+
+	if running && needRestart {
+		for _, r := range m.snapshotRunners() {
+			m.stopRunner(r.cam.ID)
+		}
+	}
+
 	m.storageMu.Lock()
 	m.storageDir = cfg.StorageDir
 	m.storageMarker = cfg.StorageMarker
 	m.storageMu.Unlock()
 
 	m.mu.Lock()
-	running := m.started && !m.stopped
+	running = m.started && !m.stopped
 	m.segmentLen = time.Duration(segmentLenSec) * time.Second
 	m.slotBytes = slotBytes
 	m.mu.Unlock()
 
 	if running {
+		var reconcileErr error
 		if cfg.StorageDir != "" && cfg.StorageMarker != "" {
 			if cerr := storage.CheckMarker(cfg.StorageDir, cfg.StorageMarker); cerr != nil {
 				m.setStorageState(false, cerr.Error())
-				m.setRunnersStoragePaused(true)
 			} else if cfg.StorageDir != prevDir || cfg.StorageMarker != prevMarker || !m.storageAvailable() {
 				if _, rerr := recovery.Reconcile(ctx, m.store, cfg.StorageDir, cfg.StorageMarker, m.Queue(), m.leases, m.log); rerr != nil {
 					if errors.Is(rerr, storage.ErrMissing) {
 						m.setStorageState(false, rerr.Error())
-						m.setRunnersStoragePaused(true)
 					} else {
-						return fmt.Errorf("manager: reconcile updated storage: %w", rerr)
+						m.setStorageState(false, rerr.Error())
+						reconcileErr = fmt.Errorf("manager: reconcile updated storage: %w", rerr)
 					}
 				} else {
 					m.setStorageState(true, "")
-					m.setRunnersStoragePaused(false)
 				}
 			}
 		}
 
-		if cfg.StorageDir != prevDir || cfg.SegmentLenSec != prevSegLen || cfg.SlotBytes != prevSlot {
-			for _, r := range m.snapshotRunners() {
-				m.stopRunner(r.cam.ID)
-			}
+		if needRestart {
 			cams, streamMap, lerr := m.store.ListCameras(false)
 			if lerr != nil {
 				return fmt.Errorf("manager: reload cameras after settings update: %w", lerr)
@@ -920,6 +929,12 @@ func (m *Manager) UpdateSettings(ctx context.Context, storageDir string, minFree
 				}
 			}
 			m.mu.Unlock()
+		}
+		m.setRunnersStoragePaused(!m.storageAvailable())
+
+		if reconcileErr != nil {
+			m.emitSystemStatus()
+			return reconcileErr
 		}
 	}
 
@@ -941,6 +956,7 @@ func (m *Manager) RemoveCamera(ctx context.Context, id string, deleteRecordings 
 			return err
 		}
 		m.refreshSecrets()
+		m.emitSystemStatus()
 		return nil
 	}
 
@@ -992,6 +1008,7 @@ func (m *Manager) RemoveCamera(ctx context.Context, id string, deleteRecordings 
 		return err
 	}
 	m.refreshSecrets()
+	m.emitSystemStatus()
 	return nil
 }
 

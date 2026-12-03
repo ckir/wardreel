@@ -2168,6 +2168,106 @@ func TestManagerLiveAPIZonesSettingsAndTestRTSP(t *testing.T) {
 		evCancel() // idempotent
 	})
 
+	t.Run("update_settings_switch_storage_dir_and_remove_camera_sse", func(t *testing.T) {
+		clip := testclip.Make(t, media.H264)
+		srv, err := rtsptest.Start(clip, media.H264, 10)
+		if err != nil {
+			t.Fatalf("rtsptest: %v", err)
+		}
+		defer srv.Close()
+
+		// Start with missing storage marker in prevDir.
+		st, prevDir, _ := openTestEnv(t, false)
+		for _, id := range []string{"cam-soft", "cam-hard"} {
+			if err := st.CreateCamera(store.Camera{
+				ID:         id,
+				Name:       id,
+				Enabled:    true,
+				RecordMode: "continuous",
+				MotionMode: "disabled",
+			}, []store.Stream{
+				{Role: "main", RTSPURL: srv.URL(), Transport: "tcp"},
+			}); err != nil {
+				t.Fatalf("CreateCamera(%q): %v", id, err)
+			}
+		}
+
+		mgr, err := New(Options{
+			Store:               st,
+			DataDir:             t.TempDir(),
+			Log:                 discardLogger(),
+			StoragePollInterval: 50 * time.Millisecond,
+			RetryMin:            100 * time.Millisecond,
+			RetryMax:            500 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := mgr.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer mgr.Stop()
+
+		waitFor(t, 10*time.Second, "cameras connected while storage unavailable", func() bool {
+			s, err := mgr.Status()
+			return err == nil && !s.StorageAvailable && s.Cameras["cam-soft"].Connected && s.Cameras["cam-hard"].Connected
+		})
+
+		newDir := filepath.Join(t.TempDir(), "healthy-storage")
+		if err := mgr.UpdateSettings(context.Background(), newDir, 0, 10, 0); err != nil {
+			t.Fatalf("UpdateSettings switch storage dir: %v", err)
+		}
+
+		waitFor(t, 20*time.Second, "newDir healthy and both cameras record closed segments in newDir", func() bool {
+			s, err := mgr.Status()
+			if err != nil || !s.StorageAvailable {
+				return false
+			}
+			return len(closedSegments(t, st, "cam-soft")) >= 1 && len(closedSegments(t, st, "cam-hard")) >= 1
+		})
+
+		if prevMP4s := listMP4Files(t, prevDir); len(prevMP4s) != 0 {
+			t.Fatalf("unexpected mp4 files written to prevDir %q after switch: %v", prevDir, prevMP4s)
+		}
+		for _, id := range []string{"cam-soft", "cam-hard"} {
+			for _, seg := range closedSegments(t, st, id) {
+				rel, rerr := filepath.Rel(newDir, seg.Path)
+				if rerr != nil || strings.HasPrefix(rel, "..") {
+					t.Fatalf("segment %q for %s not inside newDir %q", seg.Path, id, newDir)
+				}
+			}
+		}
+
+		// Subscribe fresh before RemoveCamera calls and verify each emits system_status.
+		waitSystemStatus := func(evCh <-chan StatusEvent, op string) {
+			t.Helper()
+			deadline := time.After(2 * time.Second)
+			for {
+				select {
+				case ev := <-evCh:
+					if ev.Type == "system_status" {
+						return
+					}
+				case <-deadline:
+					t.Fatalf("timed out waiting for system_status event after %s", op)
+				}
+			}
+		}
+
+		evCh, evCancel := mgr.SubscribeStatus()
+		defer evCancel()
+
+		if err := mgr.RemoveCamera(context.Background(), "cam-soft", false); err != nil {
+			t.Fatalf("RemoveCamera(soft): %v", err)
+		}
+		waitSystemStatus(evCh, "soft RemoveCamera")
+
+		if err := mgr.RemoveCamera(context.Background(), "cam-hard", true); err != nil {
+			t.Fatalf("RemoveCamera(hard): %v", err)
+		}
+		waitSystemStatus(evCh, "hard RemoveCamera")
+	})
+
 	t.Run("test_rtsp_success_bframes_scheme_redaction_busy_and_timeout", func(t *testing.T) {
 		clip := makeMotionClip(t)
 		srv, err := rtsptest.StartWith(rtsptest.Options{
