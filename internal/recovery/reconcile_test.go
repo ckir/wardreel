@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -776,17 +777,22 @@ func TestReindexDeadlineExceededDuringRepair(t *testing.T) {
 
 	bigInfo := writeBigOpenSegment(t, storageDir, "cam1", base)
 
-	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(40*time.Millisecond))
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(750*time.Millisecond))
 	defer cancel()
 
 	// Wait for the deadline to expire inside Repair's free-space check so Rewrite
 	// returns context.DeadlineExceeded.
+	var waitCalled atomic.Bool
 	waitForDeadline := func(string) (uint64, error) {
+		waitCalled.Store(true)
 		<-ctx.Done()
 		return 1 << 40, nil
 	}
 
 	report, err := Reindex(ctx, st, storageDir, marker, waitForDeadline, testLogger())
+	if !waitCalled.Load() {
+		t.Fatal("deadline expired before Repair free-space check")
+	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Reindex err = %v, want context.DeadlineExceeded", err)
 	}

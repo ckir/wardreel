@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ckir/wardreel/internal/finalise"
 	"github.com/ckir/wardreel/internal/framesource"
 	"github.com/ckir/wardreel/internal/media"
 	"github.com/ckir/wardreel/internal/recorder"
@@ -1708,10 +1709,18 @@ func TestManagerPeriodicRetentionAndRemoveCameraEvents(t *testing.T) {
 		t.Fatalf("InsertEvent fresh: %v", err)
 	}
 
-	release, err := mgr.Leases().BeginDelete(context.Background(), closed[0].Path)
-	if err != nil {
-		t.Fatalf("BeginDelete: %v", err)
-	}
+	var release func()
+	waitFor(t, 5*time.Second, "acquire BeginDelete lease after finalise releases", func() bool {
+		var err error
+		release, err = mgr.Leases().BeginDelete(context.Background(), closed[0].Path)
+		if errors.Is(err, finalise.ErrBusy) {
+			return false
+		}
+		if err != nil {
+			t.Fatalf("BeginDelete: %v", err)
+		}
+		return true
+	})
 	go func() {
 		time.Sleep(120 * time.Millisecond)
 		release()
