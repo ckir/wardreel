@@ -313,6 +313,7 @@ func TestFFmpegSourceBoundedQueueAndIsolation(t *testing.T) {
 	dir := t.TempDir()
 	unblockPath := filepath.Join(dir, "unblock")
 	tracePath := filepath.Join(dir, "stdin.bin")
+	markerPath := filepath.Join(dir, "seq14.seen")
 
 	buf := ringbuf.New(10*time.Second, 32<<20)
 	params := testH264Params(0x11)
@@ -323,12 +324,14 @@ func TestFFmpegSourceBoundedQueueAndIsolation(t *testing.T) {
 		Buffer:         buf,
 		DataDir:        dir,
 		QueueSpan:      time.Second,
-		WatchdogPeriod: 5 * time.Second,
+		WatchdogPeriod: 15 * time.Second,
 		CommandBuilder: func(_ media.Codec, w, h int) *exec.Cmd {
 			if childCount.Add(1) == 1 {
 				return helperCmd("y4m_gated_trace",
 					"WARDREEL_HELPER_UNBLOCK="+unblockPath,
 					"WARDREEL_HELPER_TRACE="+tracePath,
+					"WARDREEL_HELPER_MARKER_PATH="+markerPath,
+					"WARDREEL_HELPER_MARKER_SEQ=14",
 					fmt.Sprintf("WARDREEL_HELPER_W=%d", w),
 					fmt.Sprintf("WARDREEL_HELPER_H=%d", h),
 				)
@@ -344,16 +347,17 @@ func TestFFmpegSourceBoundedQueueAndIsolation(t *testing.T) {
 	}
 	defer func() { _ = src.Close() }()
 
-	// Push large units quickly while the child is blocked before reading stdin.
-	// 128 KiB per unit quickly saturates the OS pipe buffer so stdinWriter blocks,
-	// forcing the 1s bounded queue to overflow without blocking ringbuf.Push.
-	const payloadSize = 128 * 1024
-	startPush := time.Now()
-	buf.Push(makeTaggedUnit(0, true, 0, payloadSize))
-	// Give supervisor a brief moment to start child 1 and block stdinWriter on pipe write.
-	waitForCondition(t, 2*time.Second, "child 1 started", func() bool { return childCount.Load() >= 1 })
-	time.Sleep(50 * time.Millisecond)
+	// Push a small initial keyframe so child 1 starts and receives seq 0 without blocking stdinWriter.
+	buf.Push(makeTaggedUnit(0, true, 0, 1024))
+	waitForCondition(t, 5*time.Second, "initial keyframe fed", func() bool {
+		return src.Status().FramesFed >= 1
+	})
 
+	// Push large units quickly while child 1 is blocked before reading stdin.
+	// 256 KiB per unit quickly saturates the OS pipe buffer so stdinWriter blocks,
+	// forcing the 1s bounded queue to overflow without blocking ringbuf.Push.
+	const payloadSize = 256 * 1024
+	startPush := time.Now()
 	for seq := uint32(1); seq <= 11; seq++ {
 		buf.Push(makeTaggedUnit(time.Duration(seq)*100*time.Millisecond, false, seq, payloadSize))
 	}
@@ -362,7 +366,7 @@ func TestFFmpegSourceBoundedQueueAndIsolation(t *testing.T) {
 	// Unit 13 is still non-keyframe and must also be dropped while waitingForKeyframe.
 	buf.Push(makeTaggedUnit(1300*time.Millisecond, false, 13, payloadSize))
 	// Unit 14 is the resumed keyframe: must clear waitingForKeyframe and trigger AnnexBWriter.Reset().
-	buf.Push(makeTaggedUnit(1400*time.Millisecond, true, 14, payloadSize))
+	buf.Push(makeTaggedUnit(1400*time.Millisecond, true, 14, 1024))
 
 	if pushElapsed := time.Since(startPush); pushElapsed > time.Second {
 		t.Fatalf("ringbuf.Push took %v, expected non-blocking", pushElapsed)
@@ -379,12 +383,16 @@ func TestFFmpegSourceBoundedQueueAndIsolation(t *testing.T) {
 	if err := os.WriteFile(unblockPath, []byte("go"), 0o600); err != nil {
 		t.Fatalf("write unblock file: %v", err)
 	}
-	waitForCondition(t, 3*time.Second, "resumed keyframe fed to child 1", func() bool {
-		return src.Status().FramesFed >= 2
+	waitForCondition(t, 5*time.Second, "resumed keyframe fed and seen by child 1", func() bool {
+		_, err := os.Stat(markerPath)
+		return err == nil && src.Status().FramesFed >= 2
 	})
 	// Close src so child 1 receives EOF on stdin and writes tracePath.
 	if err := src.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+	if got := childCount.Load(); got != 1 {
+		t.Fatalf("childCount = %d, want 1", got)
 	}
 
 	raw, err := os.ReadFile(tracePath)
