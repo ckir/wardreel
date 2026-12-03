@@ -263,7 +263,7 @@ func TestListSegmentsForRangeIncludesUnknownDuration(t *testing.T) {
 		t.Fatalf("InsertSegment old: %v", err)
 	}
 
-	got, err := st.ListSegmentsForRange("front", base.Add(20*time.Second), base.Add(60*time.Second))
+	got, err := st.ListSegmentsForRange("front", base.Add(20*time.Second), base.Add(60*time.Second), true)
 	if err != nil {
 		t.Fatalf("ListSegmentsForRange: %v", err)
 	}
@@ -279,7 +279,7 @@ func TestListSegmentsForRangeIncludesUnknownDuration(t *testing.T) {
 		{base, base},
 		{base.Add(time.Minute), base},
 	} {
-		empty, err := st.ListSegmentsForRange("front", r[0], r[1])
+		empty, err := st.ListSegmentsForRange("front", r[0], r[1], true)
 		if err != nil || len(empty) != 0 {
 			t.Errorf("ListSegmentsForRange(%v, %v) = (len %d, %v), want empty, nil", r[0], r[1], len(empty), err)
 		}
@@ -316,8 +316,8 @@ func TestListSegmentsForRangeIncludesUnknownDuration(t *testing.T) {
 		t.Fatalf("sub-second sort order = %+v, want [zero.mp4, half.mp4]", byCam)
 	}
 
-	// Range [12:00:00.000Z, 12:00:00.500Z) should include zero.mp4 and exclude half.mp4.
-	subGot, err := st.ListSegmentsForRange("subsec", t0, tHalf)
+	// Range [12:00:00.000Z, 12:00:00.500Z) should include zero.mp4 and exclude half.mp4 when includeOpen=true.
+	subGot, err := st.ListSegmentsForRange("subsec", t0, tHalf, true)
 	if err != nil {
 		t.Fatalf("ListSegmentsForRange sub-second: %v", err)
 	}
@@ -574,6 +574,147 @@ func TestSegmentRetentionQueries(t *testing.T) {
 			if got[i].Path != wp {
 				t.Errorf("ListOldestSegments(%q, %v)[%d].Path = %q, want %q", tc.cameraID, tc.fallbackOnly, i, got[i].Path, wp)
 			}
+		}
+	}
+}
+
+func TestSegmentLookupRangeAndTotalBytes(t *testing.T) {
+	st := openTestStore(t)
+	mustCreateTestCamera(t, st, "cam1")
+	mustCreateTestCamera(t, st, "cam2")
+
+	// TotalAllSegmentBytes on empty DB.
+	total, err := st.TotalAllSegmentBytes()
+	if err != nil || total != 0 {
+		t.Fatalf("TotalAllSegmentBytes empty = (%d, %v), want (0, nil)", total, err)
+	}
+
+	// GetSegmentByID missing returns ErrNotFound.
+	if _, err := st.GetSegmentByID(99999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetSegmentByID missing err = %v, want ErrNotFound", err)
+	}
+
+	// ListSegmentsForRange rejects empty cameraID even when range is empty.
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	if _, err := st.ListSegmentsForRange("", base, base.Add(time.Minute), false); err == nil {
+		t.Fatal("ListSegmentsForRange empty cameraID expected error, got nil")
+	}
+	if _, err := st.ListSegmentsForRange("", base, base, false); err == nil {
+		t.Fatal("ListSegmentsForRange empty cameraID inverted range expected error, got nil")
+	}
+
+	// Insert segments covering boundary, overlap, unknown duration, open state, and backward clock jump.
+	insert := func(seg Segment) int64 {
+		t.Helper()
+		id, err := st.InsertSegment(seg)
+		if err != nil {
+			t.Fatalf("InsertSegment(%q): %v", seg.Path, err)
+		}
+		return id
+	}
+
+	// Ends exactly at from (10:01:00) -> excluded.
+	insert(Segment{
+		CameraID: "cam1", Path: "cam1/ends_at_from.mp4",
+		Start: base, Duration: time.Minute, DurationKnown: true, Bytes: 100, State: segment.Closed,
+	})
+	// Starts before from (10:00:30), duration 60s -> ends 10:01:30 > from -> included.
+	idOverlap := insert(Segment{
+		CameraID: "cam1", Path: "cam1/overlap_before_from.mp4",
+		Start: base.Add(30 * time.Second), Duration: time.Minute, DurationKnown: true, Bytes: 200, State: segment.Closed,
+	})
+	// Starts exactly at from (10:01:00), duration 30s -> included.
+	insert(Segment{
+		CameraID: "cam1", Path: "cam1/exact_from.mp4",
+		Start: base.Add(time.Minute), Duration: 30 * time.Second, DurationKnown: true, Bytes: 300, State: segment.Closed,
+	})
+	// Unknown duration, non-open (unfinalised), starts inside [from, to) -> included.
+	insert(Segment{
+		CameraID: "cam1", Path: "cam1/unknown_unfin.mp4",
+		Start: base.Add(90 * time.Second), DurationKnown: false, Bytes: 400, State: segment.Unfinalised,
+	})
+	// Unknown duration, non-open (damaged), starts before from -> excluded.
+	insert(Segment{
+		CameraID: "cam1", Path: "cam1/unknown_before.mp4",
+		Start: base.Add(45 * time.Second), DurationKnown: false, Bytes: 500, State: segment.Damaged,
+	})
+	// Open segment inside range -> excluded when includeOpen=false, included when includeOpen=true.
+	insert(Segment{
+		CameraID: "cam1", Path: "cam1/open_in_range.mp4",
+		Start: base.Add(2 * time.Minute), Duration: time.Minute, DurationKnown: true, Bytes: 600, State: segment.Open,
+	})
+	// Backward clock jump: inserted AFTER later segments, starts earlier (10:01:00) with later ID -> must not be dropped, sorts after exact_from by id ASC.
+	insert(Segment{
+		CameraID: "cam1", Path: "cam1/clock_jump_back.mp4",
+		Start: base.Add(time.Minute), Duration: 45 * time.Second, DurationKnown: true, Bytes: 700, State: segment.Closed,
+	})
+	// Starts exactly at to (10:03:00) -> excluded.
+	insert(Segment{
+		CameraID: "cam1", Path: "cam1/exact_to.mp4",
+		Start: base.Add(3 * time.Minute), Duration: time.Minute, DurationKnown: true, Bytes: 800, State: segment.Closed,
+	})
+	// Another camera -> excluded from cam1 range, included in TotalAllSegmentBytes.
+	insert(Segment{
+		CameraID: "cam2", Path: "cam2/other.mp4",
+		Start: base.Add(time.Minute), Duration: time.Minute, DurationKnown: true, Bytes: 900, State: segment.Closed,
+	})
+
+	// Verify GetSegmentByID returns exact row.
+	gotByID, err := st.GetSegmentByID(idOverlap)
+	if err != nil {
+		t.Fatalf("GetSegmentByID(%d): %v", idOverlap, err)
+	}
+	if gotByID.ID != idOverlap || gotByID.Path != "cam1/overlap_before_from.mp4" || gotByID.Bytes != 200 {
+		t.Fatalf("GetSegmentByID = %+v", gotByID)
+	}
+
+	// Verify TotalAllSegmentBytes sums all rows across cameras and states: 100+200+300+400+500+600+700+800+900 = 4500.
+	total, err = st.TotalAllSegmentBytes()
+	if err != nil || total != 4500 {
+		t.Fatalf("TotalAllSegmentBytes = (%d, %v), want (4500, nil)", total, err)
+	}
+
+	// Query [10:01:00, 10:03:00) using non-UTC offset to check UTC normalization.
+	loc := time.FixedZone("UTC-4", -4*3600)
+	from := base.Add(time.Minute).In(loc)
+	to := base.Add(3 * time.Minute).In(loc)
+
+	closedOnly, err := st.ListSegmentsForRange("cam1", from, to, false)
+	if err != nil {
+		t.Fatalf("ListSegmentsForRange(includeOpen=false): %v", err)
+	}
+	wantClosed := []string{
+		"cam1/overlap_before_from.mp4",
+		"cam1/exact_from.mp4",
+		"cam1/clock_jump_back.mp4",
+		"cam1/unknown_unfin.mp4",
+	}
+	if len(closedOnly) != len(wantClosed) {
+		t.Fatalf("closedOnly len = %d, want %d (%+v)", len(closedOnly), len(wantClosed), closedOnly)
+	}
+	for i, wp := range wantClosed {
+		if closedOnly[i].Path != wp {
+			t.Errorf("closedOnly[%d].Path = %q, want %q", i, closedOnly[i].Path, wp)
+		}
+	}
+
+	withOpen, err := st.ListSegmentsForRange("cam1", from, to, true)
+	if err != nil {
+		t.Fatalf("ListSegmentsForRange(includeOpen=true): %v", err)
+	}
+	wantWithOpen := []string{
+		"cam1/overlap_before_from.mp4",
+		"cam1/exact_from.mp4",
+		"cam1/clock_jump_back.mp4",
+		"cam1/unknown_unfin.mp4",
+		"cam1/open_in_range.mp4",
+	}
+	if len(withOpen) != len(wantWithOpen) {
+		t.Fatalf("withOpen len = %d, want %d (%+v)", len(withOpen), len(wantWithOpen), withOpen)
+	}
+	for i, wp := range wantWithOpen {
+		if withOpen[i].Path != wp {
+			t.Errorf("withOpen[%d].Path = %q, want %q", i, withOpen[i].Path, wp)
 		}
 	}
 }

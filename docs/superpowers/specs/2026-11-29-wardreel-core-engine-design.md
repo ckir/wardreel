@@ -741,7 +741,9 @@ lives; the table is what proves coverage.
   `pion/webrtc`. Every further dependency's licence is checked before it is added and recorded in the
   repository. Permissive licences (MIT, BSD, Apache-2.0, ISC) are acceptable; copyleft licences are not.
 - `abema/go-mp4` v1.7.4: MIT, checked on 2026-12-02. Used by tests only, as a second MP4 parser.
-- `golang.org/x/sys` v0.50.0: BSD-3-Clause, checked on 2026-12-02. Used to read free disc space.
+- `golang.org/x/crypto` v0.59.0: BSD-3-Clause, checked on 2026-12-03. Used for `argon2id` password hashing.
+- `golang.org/x/sys` v0.50.0: BSD-3-Clause, checked on 2026-12-02. Used to read free disc space and open files with Windows delete sharing.
+- `github.com/pion/webrtc/v4` v4.2.29: MIT, checked on 2026-12-03. Used for WebRTC live view.
 - `modernc.org/sqlite` v1.64.0: BSD-3-Clause, checked on 2026-12-02. Pure-Go SQLite driver.
 - FFmpeg is a separate program the user installs. wardreel does not link, bundle or download it.
 - The name "wardreel" was checked against GitHub accounts, repository names and a web search on 2026-11-29.

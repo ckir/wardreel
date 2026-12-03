@@ -200,6 +200,20 @@ func (s *Store) InsertSegment(seg Segment) (int64, error) {
 	return id, nil
 }
 
+// GetSegmentByID returns the segment with the given id, or ErrNotFound.
+func (s *Store) GetSegmentByID(id int64) (Segment, error) {
+	seg, err := scanSegment(s.db.QueryRow(
+		`SELECT `+segmentSelectCols+` FROM segments WHERE id = ?`, id,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Segment{}, ErrNotFound
+	}
+	if err != nil {
+		return Segment{}, fmt.Errorf("store: get segment id %d: %w", id, err)
+	}
+	return seg, nil
+}
+
 // GetSegmentByPath returns the segment with the given path, or ErrNotFound.
 func (s *Store) GetSegmentByPath(path string) (Segment, error) {
 	seg, err := scanSegment(s.db.QueryRow(
@@ -434,19 +448,28 @@ func (s *Store) ListDueRetries(now time.Time) ([]Segment, error) {
 }
 
 // ListSegmentsForRange returns segments for cameraID overlapping [from, to),
-// ordered by start_utc ascending, then id ascending. Segments with unknown
-// duration are matched by their start time alone (spec section 6.8).
-func (s *Store) ListSegmentsForRange(cameraID string, from, to time.Time) ([]Segment, error) {
+// ordered by start_utc ascending, then id ascending. When includeOpen is false,
+// segments with state = 'open' are excluded. Segments with unknown duration are
+// matched by their start time alone (spec section 6.8).
+func (s *Store) ListSegmentsForRange(cameraID string, from, to time.Time, includeOpen bool) ([]Segment, error) {
+	if cameraID == "" {
+		return nil, errors.New("store: cameraID must not be empty")
+	}
 	fromUTC := from.UTC()
 	toUTC := to.UTC()
 	if !fromUTC.Before(toUTC) {
 		return nil, nil
 	}
 
+	stateFilter := ""
+	if !includeOpen {
+		stateFilter = "\n\t\t  AND state != 'open'"
+	}
+
 	rows, err := s.db.Query(`
 		SELECT `+segmentSelectCols+`
 		FROM segments
-		WHERE camera_id = ?
+		WHERE camera_id = ?`+stateFilter+`
 		  AND start_utc < ?
 		  AND (
 		    start_utc >= ?
@@ -468,6 +491,9 @@ func (s *Store) ListSegmentsForRange(cameraID string, from, to time.Time) ([]Seg
 		seg, err := scanSegment(rows)
 		if err != nil {
 			return nil, fmt.Errorf("store: scan segment: %w", err)
+		}
+		if !includeOpen && seg.State == segment.Open {
+			continue
 		}
 		if seg.DurationKnown && seg.Duration > 0 {
 			if seg.Start.Before(toUTC) && seg.Start.Add(seg.Duration).After(fromUTC) {
@@ -513,6 +539,11 @@ func segmentFilterClause(cameraID string, fallbackOnly bool) (string, []any) {
 		return "", nil
 	}
 	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+// TotalAllSegmentBytes returns the sum of bytes across all segments.
+func (s *Store) TotalAllSegmentBytes() (int64, error) {
+	return s.TotalSegmentBytes("", false)
 }
 
 // TotalSegmentBytes returns the sum of bytes across segments, optionally
