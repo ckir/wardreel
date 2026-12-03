@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -252,13 +253,6 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 	if err != nil {
 		return "", fmt.Errorf("live: add video track: %w", err)
 	}
-	if videoTr := findTransceiverBySender(pc.GetTransceivers(), videoSender); videoTr != nil {
-		if prefs := preferredVideoCodecs(videoMime); len(prefs) > 0 {
-			if err := videoTr.SetCodecPreferences(prefs); err != nil {
-				return "", fmt.Errorf("live: set video codec preferences: %w", err)
-			}
-		}
-	}
 
 	var audioTrack *webrtc.TrackLocalStaticSample
 	var audioSender *webrtc.RTPSender
@@ -291,6 +285,14 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 		return "", fmt.Errorf("%w: offer has no receivable video media section", ErrInvalidOffer)
 	}
 
+	filteredCodecs := filterVideoCodecs(videoSender.GetParameters().Codecs, videoMime)
+	if len(filteredCodecs) == 0 {
+		return "", fmt.Errorf("%w: offer has no compatible %s codec", ErrInvalidOffer, videoMime)
+	}
+	if err := videoTr.SetCodecPreferences(filteredCodecs); err != nil {
+		return "", fmt.Errorf("live: set video codec preferences: %w", err)
+	}
+
 	audioMatched := false
 	for _, tr := range transceivers {
 		if tr.Kind() != webrtc.RTPCodecTypeAudio {
@@ -299,8 +301,8 @@ func (s *Service) Offer(ctx context.Context, cameraID string, offerSDP string) (
 		if audioSender != nil && tr.Sender() == audioSender {
 			if tr.Mid() != "" && isSendableDirection(tr.Direction()) {
 				audioMatched = true
-			} else {
-				_ = tr.Stop()
+			} else if err := tr.Stop(); err != nil {
+				return "", fmt.Errorf("live: stop unsendable audio transceiver: %w", err)
 			}
 		} else if tr.Sender() == nil {
 			// Deactivate unmatched audio transceivers (e.g. client offered m=audio recvonly
@@ -692,39 +694,47 @@ func sdpMediaSectionSendable(sdpText, mid string) bool {
 	return ok
 }
 
-func preferredVideoCodecs(videoMime string) []webrtc.RTPCodecParameters {
-	feedback := []webrtc.RTCPFeedback{
-		{Type: "goog-remb"},
-		{Type: "ccm", Parameter: "fir"},
-		{Type: "nack"},
-		{Type: "nack", Parameter: "pli"},
+func filterVideoCodecs(negotiated []webrtc.RTPCodecParameters, videoMime string) []webrtc.RTPCodecParameters {
+	var preferred, fallback []webrtc.RTPCodecParameters
+	for _, c := range negotiated {
+		if !strings.EqualFold(c.MimeType, videoMime) {
+			continue
+		}
+		if strings.EqualFold(videoMime, webrtc.MimeTypeH264) && hasFMTPParam(c.SDPFmtpLine, "packetization-mode", "1") {
+			preferred = append(preferred, c)
+		} else {
+			fallback = append(fallback, c)
+		}
 	}
-	switch videoMime {
-	case webrtc.MimeTypeH264:
-		return []webrtc.RTPCodecParameters{
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f", RTCPFeedback: feedback}, PayloadType: 102},
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=102"}, PayloadType: 103},
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", RTCPFeedback: feedback}, PayloadType: 106},
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=106"}, PayloadType: 107},
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f", RTCPFeedback: feedback}, PayloadType: 127},
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=127"}, PayloadType: 125},
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f", RTCPFeedback: feedback}, PayloadType: 112},
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=112"}, PayloadType: 113},
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f", RTCPFeedback: feedback}, PayloadType: 104},
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=104"}, PayloadType: 105},
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f", RTCPFeedback: feedback}, PayloadType: 108},
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=108"}, PayloadType: 109},
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=4d001f", RTCPFeedback: feedback}, PayloadType: 39},
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=39"}, PayloadType: 40},
-		}
-	case webrtc.MimeTypeH265:
-		return []webrtc.RTPCodecParameters{
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH265, ClockRate: 90000, RTCPFeedback: feedback}, PayloadType: 116},
-			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=116"}, PayloadType: 117},
-		}
-	default:
+	primaries := append(preferred, fallback...)
+	if len(primaries) == 0 {
 		return nil
 	}
+
+	out := make([]webrtc.RTPCodecParameters, 0, len(primaries)*2)
+	for _, primary := range primaries {
+		out = append(out, primary)
+		aptVal := strconv.Itoa(int(primary.PayloadType))
+		for _, c := range negotiated {
+			if strings.EqualFold(c.MimeType, webrtc.MimeTypeRTX) && hasFMTPParam(c.SDPFmtpLine, "apt", aptVal) {
+				out = append(out, c)
+			}
+		}
+	}
+	return out
+}
+
+func hasFMTPParam(fmtpLine, key, wantVal string) bool {
+	for _, part := range strings.Split(fmtpLine, ";") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(kv[0]), key) && strings.TrimSpace(kv[1]) == wantVal {
+			return true
+		}
+	}
+	return false
 }
 
 func isSupportedVideoParams(p media.Params) bool {

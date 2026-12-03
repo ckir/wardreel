@@ -1535,3 +1535,158 @@ func TestLiveOfferValidationInBandParamsOpusClampingAndLifecycle(t *testing.T) {
 		}
 	})
 }
+
+func TestLiveCustomPayloadTypeNegotiation(t *testing.T) {
+	t.Run("H264_CustomPayloadTypesPreferPacketizationMode1", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 1<<20)
+		buf.SetParams(h264Params())
+
+		svc := NewService(Options{
+			BufferLookup: func(id string) (*ringbuf.Buffer, bool) {
+				if id == "cam-h264-pt" {
+					return buf, true
+				}
+				return nil, false
+			},
+			Log: discardLogger(),
+		})
+		defer svc.Close()
+
+		me := &webrtc.MediaEngine{}
+		fb := []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}}
+		for _, c := range []webrtc.RTPCodecParameters{
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000, RTCPFeedback: fb}, PayloadType: 102},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f", RTCPFeedback: fb}, PayloadType: 98},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=98"}, PayloadType: 99},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", RTCPFeedback: fb}, PayloadType: 100},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=100"}, PayloadType: 101},
+		} {
+			if err := me.RegisterCodec(c, webrtc.RTPCodecTypeVideo); err != nil {
+				t.Fatalf("RegisterCodec(%d): %v", c.PayloadType, err)
+			}
+		}
+
+		api := webrtc.NewAPI(webrtc.WithMediaEngine(me))
+		pc, err := api.NewPeerConnection(webrtc.Configuration{})
+		if err != nil {
+			t.Fatalf("NewPeerConnection: %v", err)
+		}
+		defer pc.GracefulClose()
+
+		if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{
+			Direction: webrtc.RTPTransceiverDirectionRecvonly,
+		}); err != nil {
+			t.Fatalf("AddTransceiverFromKind: %v", err)
+		}
+		offer, err := pc.CreateOffer(nil)
+		if err != nil {
+			t.Fatalf("CreateOffer: %v", err)
+		}
+		if err := pc.SetLocalDescription(offer); err != nil {
+			t.Fatalf("SetLocalDescription: %v", err)
+		}
+
+		answerSDP, err := svc.Offer(context.Background(), "cam-h264-pt", offer.SDP)
+		if err != nil {
+			t.Fatalf("svc.Offer: %v", err)
+		}
+
+		// Answer must negotiate H.264 PT 100 (packetization-mode=1) first, preserve
+		// its RTX PT 101 (apt=100) and fmtp, and NOT emit Pion default PT 102/103.
+		if !strings.Contains(answerSDP, "a=rtpmap:100 H264/90000") {
+			t.Fatalf("answer SDP missing custom H.264 PT 100:\n%s", answerSDP)
+		}
+		if !strings.Contains(answerSDP, "a=fmtp:100 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f") {
+			t.Fatalf("answer SDP did not preserve PT 100 fmtp:\n%s", answerSDP)
+		}
+		if !strings.Contains(answerSDP, "a=rtpmap:101 rtx/90000") || !strings.Contains(answerSDP, "a=fmtp:101 apt=100") {
+			t.Fatalf("answer SDP missing RTX PT 101 -> apt=100:\n%s", answerSDP)
+		}
+		if strings.Contains(answerSDP, "a=rtpmap:102 ") || strings.Contains(answerSDP, "a=rtpmap:103 ") {
+			t.Fatalf("answer SDP leaked default/VP8 PT 102/103:\n%s", answerSDP)
+		}
+		// Check m=video format list prioritizes PT 100 before PT 98.
+		for _, line := range strings.Split(strings.ReplaceAll(answerSDP, "\r\n", "\n"), "\n") {
+			if strings.HasPrefix(line, "m=video ") {
+				idx100 := strings.Index(line, " 100")
+				idx98 := strings.Index(line, " 98")
+				if idx100 < 0 || (idx98 >= 0 && idx100 > idx98) {
+					t.Fatalf("m=video line %q did not prioritize PT 100 (packetization-mode=1) before PT 98", line)
+				}
+			}
+		}
+
+		if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answerSDP}); err != nil {
+			t.Fatalf("client SetRemoteDescription failed with answer SDP: %v", err)
+		}
+	})
+
+	t.Run("H265_CustomPayloadTypeAndFMTP", func(t *testing.T) {
+		buf := ringbuf.New(10*time.Second, 1<<20)
+		buf.SetParams(h265Params())
+
+		svc := NewService(Options{
+			BufferLookup: func(id string) (*ringbuf.Buffer, bool) {
+				if id == "cam-h265-pt" {
+					return buf, true
+				}
+				return nil, false
+			},
+			Log: discardLogger(),
+		})
+		defer svc.Close()
+
+		me := &webrtc.MediaEngine{}
+		fb := []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}}
+		for _, c := range []webrtc.RTPCodecParameters{
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH265, ClockRate: 90000, SDPFmtpLine: "level-id=93;profile-id=1", RTCPFeedback: fb}, PayloadType: 96},
+			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=96"}, PayloadType: 97},
+		} {
+			if err := me.RegisterCodec(c, webrtc.RTPCodecTypeVideo); err != nil {
+				t.Fatalf("RegisterCodec(%d): %v", c.PayloadType, err)
+			}
+		}
+
+		api := webrtc.NewAPI(webrtc.WithMediaEngine(me))
+		pc, err := api.NewPeerConnection(webrtc.Configuration{})
+		if err != nil {
+			t.Fatalf("NewPeerConnection: %v", err)
+		}
+		defer pc.GracefulClose()
+
+		if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{
+			Direction: webrtc.RTPTransceiverDirectionRecvonly,
+		}); err != nil {
+			t.Fatalf("AddTransceiverFromKind: %v", err)
+		}
+		offer, err := pc.CreateOffer(nil)
+		if err != nil {
+			t.Fatalf("CreateOffer: %v", err)
+		}
+		if err := pc.SetLocalDescription(offer); err != nil {
+			t.Fatalf("SetLocalDescription: %v", err)
+		}
+
+		answerSDP, err := svc.Offer(context.Background(), "cam-h265-pt", offer.SDP)
+		if err != nil {
+			t.Fatalf("svc.Offer: %v", err)
+		}
+
+		if !strings.Contains(answerSDP, "a=rtpmap:96 H265/90000") {
+			t.Fatalf("answer SDP missing custom H.265 PT 96:\n%s", answerSDP)
+		}
+		if !strings.Contains(answerSDP, "a=fmtp:96 level-id=93;profile-id=1") {
+			t.Fatalf("answer SDP did not preserve H.265 PT 96 fmtp:\n%s", answerSDP)
+		}
+		if !strings.Contains(answerSDP, "a=rtpmap:97 rtx/90000") || !strings.Contains(answerSDP, "a=fmtp:97 apt=96") {
+			t.Fatalf("answer SDP missing RTX PT 97 -> apt=96:\n%s", answerSDP)
+		}
+		if strings.Contains(answerSDP, "a=rtpmap:116 ") || strings.Contains(answerSDP, "a=rtpmap:117 ") {
+			t.Fatalf("answer SDP leaked default H.265 PT 116/117:\n%s", answerSDP)
+		}
+
+		if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answerSDP}); err != nil {
+			t.Fatalf("client SetRemoteDescription failed with answer SDP: %v", err)
+		}
+	})
+}
