@@ -26,7 +26,13 @@ const (
 	defaultPreTrigger  = 5 * time.Second
 	defaultPostTrigger = 10 * time.Second
 	defaultStartDelay  = 500 * time.Millisecond
+	bitrateWindow      = 5 * time.Second
 )
+
+type bitrateSample struct {
+	arrival time.Duration
+	bytes   int
+}
 
 type cameraRunner struct {
 	mgr         *Manager
@@ -75,11 +81,18 @@ type cameraRunner struct {
 	lastAvail     bool
 	lastReason    string
 
-	metaMu       sync.Mutex
-	codec        string
-	lastErr      string
-	subErr       string
-	audioWarning string
+	metaMu             sync.Mutex
+	codec              string
+	width              int
+	height             int
+	audioCodec         string
+	hasBFrames         bool
+	lastErr            string
+	subErr             string
+	audioWarning       string
+	bitrateSamples     []bitrateSample
+	bitrateWindowStart time.Duration
+	hasBitrateStart    bool
 }
 
 type pendingEventStop struct {
@@ -264,34 +277,163 @@ func (r *cameraRunner) stop() {
 	<-r.done
 }
 
-func (r *cameraRunner) setCodec(codec string) {
-	if codec == "" || codec == "unknown" {
+func (r *cameraRunner) emitStatus() {
+	if r.mgr == nil {
 		return
 	}
+	cs := r.status()
+	r.mgr.emitStatusEvent(StatusEvent{
+		Type:      "camera_status",
+		CameraID:  r.cam.ID,
+		Status:    &cs,
+		Timestamp: time.Now().UTC(),
+	})
+}
+
+func (r *cameraRunner) setParamsMeta(p media.Params) {
+	codec := p.Codec.String()
+	w, h, ok := parseSPSDimensions(p)
+
 	r.metaMu.Lock()
-	r.codec = codec
+	changed := false
+	if codec != "" && codec != "unknown" && r.codec != codec {
+		r.codec = codec
+		changed = true
+	}
+	if ok && (r.width != w || r.height != h) {
+		r.width = w
+		r.height = h
+		changed = true
+	}
+	r.metaMu.Unlock()
+
+	if changed {
+		r.emitStatus()
+	}
+}
+
+func (r *cameraRunner) setAudioCodec(p media.AudioParams) {
+	var ac string
+	if p.Codec != media.AudioNone {
+		ac = p.Codec.String()
+	}
+	r.metaMu.Lock()
+	changed := r.audioCodec != ac
+	r.audioCodec = ac
+	r.metaMu.Unlock()
+	if changed {
+		r.emitStatus()
+	}
+}
+
+func (r *cameraRunner) recordMainUnit(codec media.Codec, u media.Unit) {
+	r.metaMu.Lock()
+	bframeTransition := false
+	if codec == media.H264 && u.PTS != u.DTS && !r.hasBFrames {
+		r.hasBFrames = true
+		bframeTransition = true
+	}
+	if !r.hasBitrateStart {
+		r.hasBitrateStart = true
+		r.bitrateWindowStart = u.Arrival
+	}
+	r.bitrateSamples = append(r.bitrateSamples, bitrateSample{
+		arrival: u.Arrival,
+		bytes:   u.Size(),
+	})
+	r.pruneBitrateLocked(u.Arrival)
+	r.metaMu.Unlock()
+
+	if bframeTransition {
+		r.emitStatus()
+	}
+}
+
+func (r *cameraRunner) pruneBitrateLocked(now time.Duration) {
+	cutoff := now - bitrateWindow
+	drop := 0
+	for drop < len(r.bitrateSamples) && r.bitrateSamples[drop].arrival < cutoff {
+		drop++
+	}
+	if drop == 0 {
+		return
+	}
+	if drop == len(r.bitrateSamples) {
+		r.bitrateSamples = r.bitrateSamples[:0]
+		return
+	}
+	copy(r.bitrateSamples, r.bitrateSamples[drop:])
+	r.bitrateSamples = r.bitrateSamples[:len(r.bitrateSamples)-drop]
+}
+
+func (r *cameraRunner) bitrateBpsLocked(now time.Duration) int64 {
+	r.pruneBitrateLocked(now)
+	if len(r.bitrateSamples) == 0 || !r.hasBitrateStart {
+		return 0
+	}
+	var totalBytes int64
+	for _, s := range r.bitrateSamples {
+		totalBytes += int64(s.bytes)
+	}
+	elapsed := now - r.bitrateWindowStart
+	if elapsed > bitrateWindow {
+		elapsed = bitrateWindow
+	}
+	if elapsed < time.Second {
+		elapsed = time.Second
+	}
+	return int64(float64(totalBytes*8) / elapsed.Seconds())
+}
+
+func (r *cameraRunner) resetSessionStreamMeta() {
+	r.metaMu.Lock()
+	r.audioWarning = ""
+	r.hasBFrames = false
+	r.bitrateSamples = r.bitrateSamples[:0]
+	r.hasBitrateStart = false
+	r.bitrateWindowStart = 0
+	r.metaMu.Unlock()
+}
+
+func (r *cameraRunner) clearBitrateOnDisconnect() {
+	r.metaMu.Lock()
+	r.bitrateSamples = r.bitrateSamples[:0]
+	r.hasBitrateStart = false
+	r.bitrateWindowStart = 0
 	r.metaMu.Unlock()
 }
 
 func (r *cameraRunner) setLastError(errMsg string) {
 	errMsg = r.mgr.secrets.RedactString(errMsg)
 	r.metaMu.Lock()
+	changed := r.lastErr != errMsg
 	r.lastErr = errMsg
 	r.metaMu.Unlock()
+	if changed {
+		r.emitStatus()
+	}
 }
 
 func (r *cameraRunner) setSubError(errMsg string) {
 	errMsg = r.mgr.secrets.RedactString(errMsg)
 	r.metaMu.Lock()
+	changed := r.subErr != errMsg
 	r.subErr = errMsg
 	r.metaMu.Unlock()
+	if changed {
+		r.emitStatus()
+	}
 }
 
 func (r *cameraRunner) setAudioWarning(warn string) {
 	warn = r.mgr.secrets.RedactString(warn)
 	r.metaMu.Lock()
+	changed := r.audioWarning != warn
 	r.audioWarning = warn
 	r.metaMu.Unlock()
+	if changed {
+		r.emitStatus()
+	}
 }
 
 func (r *cameraRunner) subUnavailableReason() string {
@@ -324,8 +466,6 @@ func (r *cameraRunner) setSubMotionAvail(avail bool, reason string, log *slog.Lo
 
 func (r *cameraRunner) syncMotionAvailability(log *slog.Logger) {
 	r.availUpdateMu.Lock()
-	defer r.availUpdateMu.Unlock()
-
 	r.availMu.Lock()
 	avail := r.ffmpegAvail && (!r.hasSub || r.subAvail)
 	var reason string
@@ -339,6 +479,7 @@ func (r *cameraRunner) syncMotionAvailability(log *slog.Logger) {
 	changed := avail != r.lastAvail || reason != r.lastReason
 	if !changed {
 		r.availMu.Unlock()
+		r.availUpdateMu.Unlock()
 		return
 	}
 	wasAvail := r.lastAvail
@@ -354,16 +495,19 @@ func (r *cameraRunner) syncMotionAvailability(log *slog.Logger) {
 		if err := r.machine.SetMotionAvailable(false, reason); err != nil {
 			log.Warn("failed to update motion unavailability", "reason", reason, "err", err)
 		}
+		r.availUpdateMu.Unlock()
+		r.emitStatus()
 		return
 	}
 
 	if err := r.machine.SetMotionAvailable(true, ""); err != nil {
 		log.Warn("failed to restore motion availability", "err", err)
 	}
+	r.availUpdateMu.Unlock()
+	r.emitStatus()
 }
 
-func (r *cameraRunner) flushMotion(now time.Time, log *slog.Logger) {
-	r.motionMu.Lock()
+func (r *cameraRunner) flushMotionLocked(now time.Time) []pendingEventStop {
 	r.motionEpoch++
 	var toFinish []pendingEventStop
 	if r.det != nil {
@@ -390,6 +534,13 @@ func (r *cameraRunner) flushMotion(now time.Time, log *slog.Logger) {
 		delete(r.openEventIDs, zone)
 	}
 	r.motionActive.Store(false)
+	return toFinish
+}
+
+func (r *cameraRunner) flushMotion(now time.Time, log *slog.Logger) {
+	r.motionMu.Lock()
+	wasActive := r.motionActive.Load()
+	toFinish := r.flushMotionLocked(now)
 	r.motionMu.Unlock()
 
 	for _, item := range toFinish {
@@ -397,13 +548,59 @@ func (r *cameraRunner) flushMotion(now time.Time, log *slog.Logger) {
 			log.Error("failed to finish flushed motion event", "id", item.id, "zone", item.zone, "err", err)
 		}
 	}
+	if wasActive || len(toFinish) > 0 {
+		r.emitStatus()
+	}
+}
+
+func (r *cameraRunner) reloadZones(zones []store.Zone, log *slog.Logger) error {
+	if r.cam.MotionMode == "disabled" {
+		return nil
+	}
+	keyframeOnly := r.cam.MotionMode == "keyframe"
+	det, err := motion.NewDetector(motion.Config{
+		CameraID:       r.cam.ID,
+		Zones:          zones,
+		PixelThreshold: r.cam.MotionPixelThreshold,
+		ZonePercent:    r.cam.MotionZonePercent,
+		StartDelay:     r.startDelay,
+		StopQuiet:      r.postQuietDuration(),
+		KeyframeOnly:   keyframeOnly,
+	})
+	if err != nil {
+		return err
+	}
+
+	now := time.Now()
+	r.motionMu.Lock()
+	toFinish := r.flushMotionLocked(now)
+	r.det = det
+	r.motionMu.Unlock()
+
+	for _, item := range toFinish {
+		if item.id > 0 {
+			if ferr := r.mgr.store.FinishEvent(item.id, item.end.UTC(), item.peakScore); ferr != nil {
+				log.Error("failed to finish motion event on zone reload", "id", item.id, "zone", item.zone, "err", ferr)
+			}
+		}
+		r.machine.OnMotionStop(item.zone, item.end.Sub(r.start))
+	}
+
+	r.emitStatus()
+	return nil
 }
 
 func (r *cameraRunner) status() CameraStatus {
 	machStatus := r.machine.Status()
 
+	now := r.clock()
 	r.metaMu.Lock()
 	codec := r.codec
+	width := r.width
+	height := r.height
+	bitrateBps := r.bitrateBpsLocked(now)
+	audioCodec := r.audioCodec
+	hasBFrames := r.hasBFrames
 	lastErr := r.lastErr
 	subErr := r.subErr
 	audioWarn := r.audioWarning
@@ -412,6 +609,14 @@ func (r *cameraRunner) status() CameraStatus {
 	r.availMu.Lock()
 	subAvail := r.subAvail
 	r.availMu.Unlock()
+
+	r.motionMu.Lock()
+	det := r.det
+	r.motionMu.Unlock()
+	var motionScores map[string]float64
+	if det != nil {
+		motionScores = det.Levels()
+	}
 
 	if lastErr == "" && r.hasSub && subErr != "" {
 		lastErr = "sub-stream: " + subErr
@@ -464,16 +669,25 @@ func (r *cameraRunner) status() CameraStatus {
 	if audioWarn != "" {
 		warnings = append(warnings, audioWarn)
 	}
+	if hasBFrames {
+		warnings = append(warnings, "live view unsupported")
+	}
 
 	return CameraStatus{
 		CameraID:            r.cam.ID,
 		Connected:           r.connected.Load(),
 		Codec:               codec,
+		Width:               width,
+		Height:              height,
+		BitrateBps:          bitrateBps,
+		AudioCodec:          audioCodec,
+		HasBFrames:          hasBFrames,
 		LastError:           lastErr,
 		RecordingState:      machStatus.RecordingState,
 		FallbackStartedAt:   machStatus.FallbackStartedAt,
 		MotionState:         motionState,
 		MotionReason:        motionReason,
+		MotionScores:        motionScores,
 		Warnings:            warnings,
 		Reconnects:          r.reconnects.Load(),
 		MotionFramesDropped: framesDropped,
@@ -483,16 +697,27 @@ func (r *cameraRunner) status() CameraStatus {
 
 type session struct {
 	*ringbuf.Buffer
-	first    atomic.Int64
-	last     atomic.Int64
-	onFirst  func()
-	onParams func(media.Params)
+	codec         media.Codec
+	first         atomic.Int64
+	last          atomic.Int64
+	onFirst       func()
+	onParams      func(media.Params)
+	onAudioParams func(media.AudioParams)
+	onUnit        func(media.Codec, media.Unit)
 }
 
 func (s *session) SetParams(p media.Params) {
+	s.codec = p.Codec
 	s.Buffer.SetParams(p)
 	if s.onParams != nil {
 		s.onParams(p)
+	}
+}
+
+func (s *session) SetAudioParams(p media.AudioParams) {
+	s.Buffer.SetAudioParams(p)
+	if s.onAudioParams != nil {
+		s.onAudioParams(p)
 	}
 }
 
@@ -502,6 +727,9 @@ func (s *session) Push(u media.Unit) {
 		s.onFirst()
 	}
 	s.last.Store(at)
+	if s.onUnit != nil {
+		s.onUnit(s.codec, u)
+	}
 	s.Buffer.Push(u)
 }
 
@@ -530,6 +758,7 @@ func (r *cameraRunner) startWriterLoop(log *slog.Logger) (gopsCancel func(), rot
 	writerDone := make(chan struct{})
 
 	writeGOP := func(g ringbuf.GOP) {
+		prevState := r.machine.Status().RecordingState
 		if err := r.machine.OnGOP(g); err != nil {
 			if errors.Is(err, retention.ErrFloorReached) || errors.Is(err, recorder.ErrFallbackPausedAtFloor) {
 				log.Debug("segment creation paused at storage floor", "err", err)
@@ -538,6 +767,9 @@ func (r *cameraRunner) startWriterLoop(log *slog.Logger) (gopsCancel func(), rot
 			} else {
 				log.Error("segment write failed", "err", err)
 			}
+		}
+		if r.machine.Status().RecordingState != prevState {
+			r.emitStatus()
 		}
 	}
 
@@ -624,16 +856,23 @@ func (r *cameraRunner) runMainIngest(ctx context.Context, log *slog.Logger, rota
 	delay := m.opts.RetryMin
 
 	for ctx.Err() == nil {
-		r.setAudioWarning("")
+		r.resetSessionStreamMeta()
 		s := &session{
 			Buffer: r.mainBuf,
 			onFirst: func() {
 				r.connected.Store(true)
 				r.setLastError("")
 				log.Info("receiving video")
+				r.emitStatus()
 			},
 			onParams: func(p media.Params) {
-				r.setCodec(p.Codec.String())
+				r.setParamsMeta(p)
+			},
+			onAudioParams: func(p media.AudioParams) {
+				r.setAudioCodec(p)
+			},
+			onUnit: func(codec media.Codec, u media.Unit) {
+				r.recordMainUnit(codec, u)
 			},
 		}
 		drops, lastDrop := 0, ""
@@ -651,7 +890,8 @@ func (r *cameraRunner) runMainIngest(ctx context.Context, log *slog.Logger, rota
 			},
 		}, s)
 
-		r.connected.Store(false)
+		wasConnected := r.connected.Swap(false)
+		r.clearBitrateOnDisconnect()
 		r.mainBuf.Flush()
 		ack := make(chan struct{})
 		rotate <- ack
@@ -661,10 +901,16 @@ func (r *cameraRunner) runMainIngest(ctx context.Context, log *slog.Logger, rota
 			log.Warn("pictures were discarded on this connection", "count", drops, "last_reason", lastDrop)
 		}
 		if ctx.Err() != nil {
+			if wasConnected {
+				r.emitStatus()
+			}
 			break
 		}
 		if err != nil {
 			r.setLastError(err.Error())
+		}
+		if wasConnected {
+			r.emitStatus()
 		}
 		r.reconnects.Add(1)
 
@@ -925,8 +1171,10 @@ func (r *cameraRunner) processMotionFrame(frame framesource.Frame, log *slog.Log
 		return
 	}
 	epoch := r.motionEpoch
+	wasActive := r.motionActive.Load()
 	events := r.det.Process(frame)
-	r.motionActive.Store(len(r.det.ActiveZones()) > 0)
+	nowActive := len(r.det.ActiveZones()) > 0
+	r.motionActive.Store(nowActive)
 
 	var (
 		starts []motion.Event
@@ -1006,5 +1254,9 @@ func (r *cameraRunner) processMotionFrame(frame framesource.Frame, log *slog.Log
 				log.Error("motion reach-back write failed", "zone", ev.ZoneName, "err", err)
 			}
 		}
+	}
+
+	if wasActive != nowActive || len(starts) > 0 || len(stops) > 0 {
+		r.emitStatus()
 	}
 }

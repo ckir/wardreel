@@ -36,15 +36,23 @@ type UnitEvent struct {
 	Unit   media.Unit
 }
 
+// AudioUnitEvent is one live audio unit delivered to audio subscribers, stamped
+// with the stream audio parameter sets active when it arrived.
+type AudioUnitEvent struct {
+	Params media.AudioParams
+	Unit   media.AudioUnit
+}
+
 // Stats describes the buffer's current contents.
 type Stats struct {
-	Groups      int           // closed groups held
-	Bytes       int           // bytes held, open group included
-	Span        time.Duration // arrival time covered, open group included
-	CapHit      bool          // the byte cap forced a drop below the wanted span
-	Dropped     uint64        // groups not delivered to a slow subscriber
-	UnitDropped uint64        // units not delivered to a slow unit subscriber
-	Aborted     uint64        // open groups discarded because one group alone exceeded the byte cap
+	Groups       int           // closed groups held
+	Bytes        int           // bytes held, open group included
+	Span         time.Duration // arrival time covered, open group included
+	CapHit       bool          // the byte cap forced a drop below the wanted span
+	Dropped      uint64        // groups not delivered to a slow subscriber
+	UnitDropped  uint64        // units not delivered to a slow unit subscriber
+	AudioDropped uint64        // audio units not delivered to a slow audio subscriber
+	Aborted      uint64        // open groups discarded because one group alone exceeded the byte cap
 }
 
 // Buffer is safe for one writer and any number of readers.
@@ -60,9 +68,11 @@ type Buffer struct {
 	capHit              bool
 	dropped             uint64
 	unitDropped         uint64
+	audioDropped        uint64
 	aborted             uint64
 	subs                map[int]chan GOP
 	unitSubs            map[int]chan UnitEvent
+	audioSubs           map[int]chan AudioUnitEvent
 	nextSub             int
 	latestKeyframe      media.Unit
 	latestKeyframeParam media.Params
@@ -76,10 +86,11 @@ type Buffer struct {
 // New returns a buffer that keeps at least maxSpan of video and at most maxBytes.
 func New(maxSpan time.Duration, maxBytes int) *Buffer {
 	return &Buffer{
-		maxSpan:  maxSpan,
-		maxBytes: maxBytes,
-		subs:     map[int]chan GOP{},
-		unitSubs: map[int]chan UnitEvent{},
+		maxSpan:   maxSpan,
+		maxBytes:  maxBytes,
+		subs:      map[int]chan GOP{},
+		unitSubs:  map[int]chan UnitEvent{},
+		audioSubs: map[int]chan AudioUnitEvent{},
 	}
 }
 
@@ -97,11 +108,22 @@ func (b *Buffer) SetAudioParams(p media.AudioParams) {
 	b.mu.Unlock()
 }
 
-// PushAudio adds one audio unit to the currently open keyframe group. Audio
-// before the first keyframe is discarded.
+// PushAudio adds one audio unit to the currently open keyframe group and
+// forwards it non-blockingly to any live audio subscribers. Audio before the
+// first keyframe is discarded from the GOP ring.
 func (b *Buffer) PushAudio(u media.AudioUnit) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if len(b.audioSubs) > 0 {
+		ev := AudioUnitEvent{Params: b.audioParams, Unit: u}
+		for _, ch := range b.audioSubs {
+			select {
+			case ch <- ev:
+			default:
+				b.audioDropped++
+			}
+		}
+	}
 	if b.open == nil {
 		return
 	}
@@ -284,6 +306,34 @@ func (b *Buffer) SubscribeUnits(depth int) (<-chan UnitEvent, func()) {
 	}
 }
 
+// SubscribeAudio returns a channel that receives every audio unit pushed to the
+// buffer, stamped with the active audio parameter sets. A subscriber that falls
+// more than depth units behind loses units; the loss is counted in
+// Stats.AudioDropped and never blocks PushAudio. Call cancel to stop.
+func (b *Buffer) SubscribeAudio(depth int) (<-chan AudioUnitEvent, func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	id := b.nextSub
+	b.nextSub++
+	ch := make(chan AudioUnitEvent, max(1, depth))
+	b.audioSubs[id] = ch
+	return ch, func() {
+		b.mu.Lock()
+		if _, ok := b.audioSubs[id]; ok {
+			delete(b.audioSubs, id)
+			close(ch)
+		}
+		b.mu.Unlock()
+	}
+}
+
+// LatestParams returns the most recently configured video and audio parameter sets.
+func (b *Buffer) LatestParams() (media.Params, media.AudioParams) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.params, b.audioParams
+}
+
 // LatestKeyframe returns the most recently pushed keyframe and its parameter
 // sets, or zero values and false if no keyframe has been pushed yet.
 func (b *Buffer) LatestKeyframe() (media.Params, media.Unit, bool) {
@@ -339,12 +389,13 @@ func (b *Buffer) Stats() Stats {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return Stats{
-		Groups:      len(b.closed),
-		Bytes:       b.bytes,
-		Span:        b.span(),
-		CapHit:      b.capHit,
-		Dropped:     b.dropped,
-		UnitDropped: b.unitDropped,
-		Aborted:     b.aborted,
+		Groups:       len(b.closed),
+		Bytes:        b.bytes,
+		Span:         b.span(),
+		CapHit:       b.capHit,
+		Dropped:      b.dropped,
+		UnitDropped:  b.unitDropped,
+		AudioDropped: b.audioDropped,
+		Aborted:      b.aborted,
 	}
 }

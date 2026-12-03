@@ -1858,3 +1858,464 @@ func TestManagerStatusRedactsCredentials(t *testing.T) {
 		t.Errorf("Warnings = %v, want redacted sub-stream URL warning", cs.Warnings)
 	}
 }
+
+func TestManagerLiveAPIZonesSettingsAndTestRTSP(t *testing.T) {
+	t.Run("main_buffer_sps_bitrate_audio_and_motion_scores", func(t *testing.T) {
+		clip := makeMotionClip(t)
+		srv, err := rtsptest.StartWith(rtsptest.Options{
+			Addr:       "127.0.0.1:0",
+			Path:       clip,
+			Codec:      media.H264,
+			FPS:        10,
+			AudioCodec: media.Opus,
+		})
+		if err != nil {
+			t.Fatalf("rtsptest: %v", err)
+		}
+		defer srv.Close()
+
+		st, _, _ := openTestEnv(t, true)
+		if err := st.CreateCamera(store.Camera{
+			ID:         "cam1",
+			Name:       "Live Cam",
+			Enabled:    true,
+			RecordMode: "continuous",
+			MotionMode: "full",
+		}, []store.Stream{
+			{Role: "main", RTSPURL: srv.URL(), Transport: "tcp"},
+		}); err != nil {
+			t.Fatalf("CreateCamera: %v", err)
+		}
+		if err := st.ReplaceZones("cam1", []store.Zone{
+			{
+				CameraID:   "cam1",
+				Name:       "roi",
+				PointsJSON: `[[0.1,0.1],[0.9,0.1],[0.9,0.9],[0.1,0.9]]`,
+				Mode:       "include",
+			},
+		}); err != nil {
+			t.Fatalf("ReplaceZones: %v", err)
+		}
+
+		mgr, err := New(Options{
+			Store:               st,
+			DataDir:             t.TempDir(),
+			Log:                 discardLogger(),
+			StoragePollInterval: 50 * time.Millisecond,
+			RetryMin:            100 * time.Millisecond,
+			RetryMax:            500 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := mgr.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer mgr.Stop()
+
+		buf, ok := mgr.MainBuffer("cam1")
+		if !ok || buf == nil {
+			t.Fatalf("MainBuffer(cam1) = (%v, %v), want non-nil, true", buf, ok)
+		}
+		if nilBuf, nilOK := mgr.MainBuffer("nonexistent"); nilOK || nilBuf != nil {
+			t.Fatalf("MainBuffer(nonexistent) = (%v, %v), want nil, false", nilBuf, nilOK)
+		}
+
+		waitFor(t, 15*time.Second, "cam1 SPS dimensions, bitrate, audio codec, and motion score", func() bool {
+			s, err := mgr.Status()
+			if err != nil {
+				return false
+			}
+			cs, ok := s.Cameras["cam1"]
+			if !ok || !cs.Connected {
+				return false
+			}
+			_, hasROI := cs.MotionScores["roi"]
+			return cs.Codec == "h264" &&
+				cs.Width == 320 && cs.Height == 180 &&
+				cs.BitrateBps > 0 &&
+				cs.AudioCodec == "opus" &&
+				!cs.HasBFrames &&
+				!slices.Contains(cs.Warnings, "live view unsupported") &&
+				hasROI
+		})
+	})
+
+	t.Run("bframes_warning_and_flag", func(t *testing.T) {
+		c := testclip.MakeCoded(t, media.H264, testclip.CodedOptions{Seconds: 2, FPS: 10, BFrames: 2})
+		pts := make([]int64, len(c.Times))
+		for i, x := range c.Times {
+			pts[i] = x.PTS
+		}
+		srv, err := rtsptest.StartWith(rtsptest.Options{
+			Addr:  "127.0.0.1:0",
+			Path:  c.Path,
+			Codec: media.H264,
+			FPS:   10,
+			PTS:   pts,
+		})
+		if err != nil {
+			t.Fatalf("rtsptest: %v", err)
+		}
+		defer srv.Close()
+
+		st, _, _ := openTestEnv(t, true)
+		if err := st.CreateCamera(store.Camera{
+			ID:         "cam-bf",
+			Name:       "BFrame Cam",
+			Enabled:    true,
+			RecordMode: "continuous",
+			MotionMode: "disabled",
+		}, []store.Stream{
+			{Role: "main", RTSPURL: srv.URL(), Transport: "tcp"},
+		}); err != nil {
+			t.Fatalf("CreateCamera: %v", err)
+		}
+
+		mgr, err := New(Options{
+			Store:               st,
+			DataDir:             t.TempDir(),
+			Log:                 discardLogger(),
+			StoragePollInterval: 50 * time.Millisecond,
+			RetryMin:            100 * time.Millisecond,
+			RetryMax:            500 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := mgr.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer mgr.Stop()
+
+		waitFor(t, 15*time.Second, "cam-bf HasBFrames and live view unsupported warning", func() bool {
+			s, err := mgr.Status()
+			if err != nil {
+				return false
+			}
+			cs, ok := s.Cameras["cam-bf"]
+			return ok && cs.Connected && cs.HasBFrames && slices.Contains(cs.Warnings, "live view unsupported")
+		})
+	})
+
+	t.Run("add_camera_replace_zones_update_settings_and_sse", func(t *testing.T) {
+		clip := makeMotionClip(t)
+		srv, err := rtsptest.Start(clip, media.H264, 10)
+		if err != nil {
+			t.Fatalf("rtsptest: %v", err)
+		}
+		defer srv.Close()
+
+		st, _, _ := openTestEnv(t, true)
+		const savedHash = "$argon2id$v=19$m=65536,t=1,p=4$c2FsdA$aGFzaA"
+		okHash, err := st.SetAdminHashIfEmpty(savedHash)
+		if err != nil || !okHash {
+			t.Fatalf("SetAdminHashIfEmpty: ok=%v err=%v", okHash, err)
+		}
+
+		mgr, err := New(Options{
+			Store:               st,
+			DataDir:             t.TempDir(),
+			Log:                 discardLogger(),
+			StoragePollInterval: 50 * time.Millisecond,
+			RetryMin:            100 * time.Millisecond,
+			RetryMax:            500 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := mgr.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer mgr.Stop()
+
+		evCh, evCancel := mgr.SubscribeStatus()
+		defer evCancel()
+		slowCh, slowCancel := mgr.SubscribeStatus()
+		defer slowCancel()
+
+		// Reject camera missing main stream.
+		if err := mgr.AddCamera(context.Background(), store.Camera{ID: "bad1", Enabled: true}, []store.Stream{
+			{Role: "sub", RTSPURL: srv.URL()},
+		}); err == nil {
+			t.Fatal("AddCamera without main stream succeeded, want error")
+		}
+
+		// Reject camera breaking ValidateBufferSpan for full motion mode.
+		if err := mgr.AddCamera(context.Background(), store.Camera{
+			ID:            "bad2",
+			Enabled:       true,
+			RecordMode:    "motion",
+			MotionMode:    "full",
+			PreTriggerSec: 5,
+			BufferSpanSec: 4,
+		}, []store.Stream{
+			{Role: "main", RTSPURL: srv.URL()},
+		}); err == nil {
+			t.Fatal("AddCamera with BufferSpanSec < PreTrigger+StartDelay+LagBound succeeded, want error")
+		}
+
+		// Add valid camera and verify it starts running.
+		if err := mgr.AddCamera(context.Background(), store.Camera{
+			ID:         "cam-dyn",
+			Name:       "Dynamic Cam",
+			Enabled:    true,
+			RecordMode: "continuous",
+			MotionMode: "full",
+		}, []store.Stream{
+			{Role: "main", RTSPURL: srv.URL(), Transport: "tcp"},
+		}); err != nil {
+			t.Fatalf("AddCamera valid: %v", err)
+		}
+
+		waitFor(t, 15*time.Second, "dynamically added cam-dyn connects", func() bool {
+			s, err := mgr.Status()
+			if err != nil {
+				return false
+			}
+			cs, ok := s.Cameras["cam-dyn"]
+			return ok && cs.Connected
+		})
+
+		// Seed valid initial zone.
+		initZones := []store.Zone{
+			{Name: "initial", PointsJSON: `[[0.0,0.0],[0.5,0.0],[0.5,0.5],[0.0,0.5]]`, Mode: "include"},
+		}
+		if err := mgr.ReplaceZones(context.Background(), "cam-dyn", initZones); err != nil {
+			t.Fatalf("ReplaceZones initial: %v", err)
+		}
+
+		// Reject invalid zones without overwriting existing ones.
+		for _, badZones := range [][]store.Zone{
+			{{Name: "", PointsJSON: `[[0,0],[1,0],[1,1]]`, Mode: "include"}},
+			{{Name: "z1", PointsJSON: `[[0,0],[1,0],[1,1]]`, Mode: "bogus"}},
+			{{Name: "z1", PointsJSON: `[[0,0],[1,1]]`, Mode: "include"}},
+		} {
+			if err := mgr.ReplaceZones(context.Background(), "cam-dyn", badZones); err == nil {
+				t.Fatalf("ReplaceZones accepted invalid zone set %+v", badZones)
+			}
+		}
+		kept, err := st.ListZones("cam-dyn")
+		if err != nil || len(kept) != 1 || kept[0].Name != "initial" {
+			t.Fatalf("zones after rejected ReplaceZones = %+v (err=%v), want [initial]", kept, err)
+		}
+
+		// Hot-reload valid replacement zones and verify live MotionScores updates.
+		newZones := []store.Zone{
+			{Name: "driveway", PointsJSON: `[[0.1,0.1],[0.9,0.1],[0.9,0.9],[0.1,0.9]]`, Mode: "include"},
+			{Name: "tree", PointsJSON: `[[0.7,0.7],[0.9,0.7],[0.9,0.9]]`, Mode: "exclude"},
+		}
+		if err := mgr.ReplaceZones(context.Background(), "cam-dyn", newZones); err != nil {
+			t.Fatalf("ReplaceZones valid: %v", err)
+		}
+		waitFor(t, 10*time.Second, "live MotionScores reflects reloaded zone driveway", func() bool {
+			s, err := mgr.Status()
+			if err != nil {
+				return false
+			}
+			_, hasDriveway := s.Cameras["cam-dyn"].MotionScores["driveway"]
+			_, hasInitial := s.Cameras["cam-dyn"].MotionScores["initial"]
+			return hasDriveway && !hasInitial
+		})
+
+		// UpdateSettings validation.
+		newStorage := filepath.Join(t.TempDir(), "new-storage")
+		if err := mgr.UpdateSettings(context.Background(), newStorage, 0, 5, 0); err == nil {
+			t.Fatal("UpdateSettings accepted segmentLenSec < 10")
+		}
+		if err := mgr.UpdateSettings(context.Background(), newStorage, 0, 3601, 0); err == nil {
+			t.Fatal("UpdateSettings accepted segmentLenSec > 3600")
+		}
+		if err := mgr.UpdateSettings(context.Background(), newStorage, -1, 30, 0); err == nil {
+			t.Fatal("UpdateSettings accepted minFreeBytes < 0")
+		}
+		if err := mgr.UpdateSettings(context.Background(), newStorage, 0, 30, segment.MinSlot-1); err == nil {
+			t.Fatal("UpdateSettings accepted slotBytes < MinSlot")
+		}
+
+		if err := mgr.UpdateSettings(context.Background(), newStorage, 64<<20, 30, segment.MinSlot); err != nil {
+			t.Fatalf("UpdateSettings valid: %v", err)
+		}
+		gotCfg, err := st.GetSettings()
+		if err != nil {
+			t.Fatalf("GetSettings: %v", err)
+		}
+		if gotCfg.AdminHash != savedHash {
+			t.Fatalf("AdminHash = %q, want %q preserved", gotCfg.AdminHash, savedHash)
+		}
+		if gotCfg.StorageDir != newStorage || gotCfg.StorageMarker == "" ||
+			gotCfg.MinFreeBytes != 64<<20 || gotCfg.SegmentLenSec != 30 || gotCfg.SlotBytes != segment.MinSlot {
+			t.Fatalf("updated settings mismatch: %+v", gotCfg)
+		}
+		if err := storage.CheckMarker(gotCfg.StorageDir, gotCfg.StorageMarker); err != nil {
+			t.Fatalf("CheckMarker after UpdateSettings: %v", err)
+		}
+
+		// Verify SSE status events arrived cleanly even with slowCh unread.
+		var sawCamStatus bool
+		for !sawCamStatus {
+			select {
+			case ev := <-evCh:
+				if ev.Type == "camera_status" && ev.CameraID == "cam-dyn" && ev.Status != nil {
+					sawCamStatus = true
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for SSE StatusEvent on evCh")
+			}
+		}
+		_ = slowCh
+		evCancel()
+		evCancel() // idempotent
+	})
+
+	t.Run("test_rtsp_success_bframes_scheme_redaction_busy_and_timeout", func(t *testing.T) {
+		clip := makeMotionClip(t)
+		srv, err := rtsptest.StartWith(rtsptest.Options{
+			Addr:       "127.0.0.1:0",
+			Path:       clip,
+			Codec:      media.H264,
+			FPS:        10,
+			AudioCodec: media.Opus,
+		})
+		if err != nil {
+			t.Fatalf("rtsptest: %v", err)
+		}
+		defer srv.Close()
+
+		bfClip := testclip.MakeCoded(t, media.H264, testclip.CodedOptions{Seconds: 2, FPS: 10, BFrames: 2})
+		pts := make([]int64, len(bfClip.Times))
+		for i, x := range bfClip.Times {
+			pts[i] = x.PTS
+		}
+		bfSrv, err := rtsptest.StartWith(rtsptest.Options{
+			Addr:  "127.0.0.1:0",
+			Path:  bfClip.Path,
+			Codec: media.H264,
+			FPS:   10,
+			PTS:   pts,
+		})
+		if err != nil {
+			t.Fatalf("rtsptest bf: %v", err)
+		}
+		defer bfSrv.Close()
+
+		st, _, _ := openTestEnv(t, true)
+		mgr, err := New(Options{
+			Store:           st,
+			DataDir:         t.TempDir(),
+			Log:             discardLogger(),
+			RTSPTestTimeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		// 1. Success.
+		res, err := mgr.TestRTSP(context.Background(), srv.URL(), "tcp")
+		if err != nil {
+			t.Fatalf("TestRTSP success: %v", err)
+		}
+		if res.Codec != "h264" || res.Width != 320 || res.Height != 180 || res.AudioCodec != "opus" || res.HasBFrames {
+			t.Fatalf("TestRTSP result = %+v, want h264 320x180 opus HasBFrames=false", res)
+		}
+
+		// 2. B-frames detection.
+		bfRes, err := mgr.TestRTSP(context.Background(), bfSrv.URL(), "")
+		if err != nil {
+			t.Fatalf("TestRTSP bframes: %v", err)
+		}
+		if !bfRes.HasBFrames || !slices.Contains(bfRes.Warnings, "live view unsupported") {
+			t.Fatalf("TestRTSP bframes = %+v, want HasBFrames=true and live view unsupported warning", bfRes)
+		}
+
+		// 3. Non-RTSP scheme rejected & credentials redacted.
+		const secret1 = "SchemeSecretPass99!"
+		_, err = mgr.TestRTSP(context.Background(), "http://admin:"+secret1+"@127.0.0.1:8080/live", "tcp")
+		if err == nil {
+			t.Fatal("TestRTSP accepted http:// scheme")
+		}
+		if strings.Contains(err.Error(), secret1) {
+			t.Fatalf("TestRTSP scheme error leaked password: %v", err)
+		}
+
+		// 4. Invalid transport rejected.
+		if _, err := mgr.TestRTSP(context.Background(), srv.URL(), "sctp"); err == nil {
+			t.Fatal("TestRTSP accepted invalid transport")
+		}
+
+		// 5. Dial error redacts embedded password.
+		lnClosed, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		closedAddr := lnClosed.Addr().String()
+		_ = lnClosed.Close()
+
+		const secret2 = "DialSecretPass88!"
+		_, err = mgr.TestRTSP(context.Background(), "rtsp://camuser:"+secret2+"@"+closedAddr+"/stream", "tcp")
+		if err == nil {
+			t.Fatal("TestRTSP against closed port succeeded")
+		}
+		if strings.Contains(err.Error(), secret2) {
+			t.Fatalf("TestRTSP dial error leaked password: %v", err)
+		}
+
+		// 6. Single-flight ErrTestBusy and timeout on silent server.
+		timeoutMgr, err := New(Options{
+			Store:           st,
+			DataDir:         t.TempDir(),
+			Log:             discardLogger(),
+			RTSPTestTimeout: 350 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("New timeoutMgr: %v", err)
+		}
+
+		silentLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("silent listen: %v", err)
+		}
+		defer silentLn.Close()
+		accepted := make(chan struct{})
+		go func() {
+			for {
+				c, aerr := silentLn.Accept()
+				if aerr != nil {
+					return
+				}
+				select {
+				case <-accepted:
+				default:
+					close(accepted)
+				}
+				t.Cleanup(func() { _ = c.Close() })
+			}
+		}()
+
+		errCh := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			_, terr := timeoutMgr.TestRTSP(context.Background(), "rtsp://"+silentLn.Addr().String()+"/hung", "tcp")
+			errCh <- terr
+		}()
+
+		select {
+		case <-accepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("silent listener did not accept TestRTSP connection")
+		}
+
+		if _, busyErr := timeoutMgr.TestRTSP(context.Background(), srv.URL(), "tcp"); !errors.Is(busyErr, ErrTestBusy) {
+			t.Fatalf("concurrent TestRTSP = %v, want ErrTestBusy", busyErr)
+		}
+
+		timeoutErr := <-errCh
+		elapsed := time.Since(start)
+		if timeoutErr == nil {
+			t.Fatal("TestRTSP against silent server succeeded, want timeout error")
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("TestRTSP timeout took %s, expected ~350ms", elapsed)
+		}
+	})
+}

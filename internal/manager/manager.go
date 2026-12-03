@@ -9,12 +9,15 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/ckir/wardreel/internal/finalise"
 	"github.com/ckir/wardreel/internal/framesource"
+	"github.com/ckir/wardreel/internal/motion"
 	"github.com/ckir/wardreel/internal/recorder"
 	"github.com/ckir/wardreel/internal/recovery"
 	"github.com/ckir/wardreel/internal/retention"
@@ -32,6 +35,7 @@ const (
 	defaultBufferSpan          = 15 * time.Second
 	defaultBufferBytes         = 64 << 20
 	defaultProbeTimeout        = 5 * time.Second
+	defaultRTSPTestTimeout     = 10 * time.Second
 	deleteRetryInterval        = 25 * time.Millisecond
 	stableAfter                = 10 * time.Second
 )
@@ -51,6 +55,7 @@ type Options struct {
 	SubStreamWatchdog   time.Duration
 	SubStreamReturnHold time.Duration
 	ShutdownLimit       time.Duration
+	RTSPTestTimeout     time.Duration
 	RetryMin            time.Duration
 	RetryMax            time.Duration
 	FreeSpace           segment.FreeSpace
@@ -62,16 +67,31 @@ type CameraStatus struct {
 	CameraID            string
 	Connected           bool
 	Codec               string
+	Width               int
+	Height              int
+	BitrateBps          int64
+	AudioCodec          string
+	HasBFrames          bool
 	LastError           string
 	RecordingState      recorder.State
 	FallbackStartedAt   time.Time
 	FallbackBytes       int64
 	MotionState         string
 	MotionReason        string
+	MotionScores        map[string]float64
 	Warnings            []string
 	Reconnects          int64
 	MotionFramesDropped uint64
 	FFmpegRestarts      int64
+}
+
+// StatusEvent represents a live camera or system status change for SSE
+// subscribers.
+type StatusEvent struct {
+	Type      string        `json:"type"`
+	CameraID  string        `json:"camera_id,omitempty"`
+	Status    *CameraStatus `json:"status,omitempty"`
+	Timestamp time.Time     `json:"timestamp"`
 }
 
 // SystemStatus reports the manager's storage availability, FFmpeg status,
@@ -107,7 +127,13 @@ type Manager struct {
 
 	floorReached atomic.Bool
 
-	opMu sync.Mutex // serializes Start, Stop, EditCamera, and RemoveCamera
+	opMu sync.Mutex // serializes Start, Stop, AddCamera, EditCamera, RemoveCamera, ReplaceZones, and UpdateSettings
+
+	testRTSPMu sync.Mutex
+
+	statusSubMu   sync.Mutex
+	nextStatusSub int
+	statusSubs    map[int]chan StatusEvent
 
 	mu          sync.Mutex
 	started     bool
@@ -159,6 +185,9 @@ func New(opts Options) (*Manager, error) {
 	if opts.ShutdownLimit <= 0 {
 		opts.ShutdownLimit = finalise.DefaultShutdownLimit
 	}
+	if opts.RTSPTestTimeout <= 0 {
+		opts.RTSPTestTimeout = defaultRTSPTestTimeout
+	}
 	if opts.RetryMin <= 0 {
 		opts.RetryMin = defaultRetryMin
 	}
@@ -183,6 +212,7 @@ func New(opts Options) (*Manager, error) {
 		secrets:       secrets,
 		leases:        finalise.NewLeaseManager(),
 		storageLostCh: make(chan struct{}, 1),
+		statusSubs:    make(map[int]chan StatusEvent),
 		runners:       make(map[string]*cameraRunner),
 	}
 	m.refreshSecrets()
@@ -199,6 +229,61 @@ func (m *Manager) Queue() *finalise.Queue {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.queue
+}
+
+// MainBuffer returns the live main-stream ring buffer for cameraID, or nil and
+// false if the camera is not currently running.
+func (m *Manager) MainBuffer(cameraID string) (*ringbuf.Buffer, bool) {
+	m.mu.Lock()
+	started := m.started
+	stopped := m.stopped
+	r := m.runners[cameraID]
+	m.mu.Unlock()
+	if !started || stopped || r == nil || r.mainBuf == nil {
+		return nil, false
+	}
+	return r.mainBuf, true
+}
+
+// SubscribeStatus registers a non-blocking subscriber for live camera and
+// system status events. Slow subscribers drop events rather than blocking
+// camera runners or Manager. Call cancel to stop.
+func (m *Manager) SubscribeStatus() (<-chan StatusEvent, func()) {
+	m.statusSubMu.Lock()
+	defer m.statusSubMu.Unlock()
+	id := m.nextStatusSub
+	m.nextStatusSub++
+	ch := make(chan StatusEvent, 64)
+	m.statusSubs[id] = ch
+	return ch, func() {
+		m.statusSubMu.Lock()
+		if _, ok := m.statusSubs[id]; ok {
+			delete(m.statusSubs, id)
+			close(ch)
+		}
+		m.statusSubMu.Unlock()
+	}
+}
+
+func (m *Manager) emitStatusEvent(ev StatusEvent) {
+	if ev.Timestamp.IsZero() {
+		ev.Timestamp = time.Now().UTC()
+	}
+	m.statusSubMu.Lock()
+	for _, ch := range m.statusSubs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	m.statusSubMu.Unlock()
+}
+
+func (m *Manager) emitSystemStatus() {
+	m.emitStatusEvent(StatusEvent{
+		Type:      "system_status",
+		Timestamp: time.Now().UTC(),
+	})
 }
 
 type ffmpegSetup struct {
@@ -549,10 +634,119 @@ func (m *Manager) Status() (SystemStatus, error) {
 	}, nil
 }
 
-// EditCamera persists updated camera configuration and streams, refreshes the
-// secret registry, stops any running worker for cam.ID, and restarts it if the
-// camera is enabled, not removed, and has a main stream.
+func validateCameraAndStreams(cam store.Camera, streams []store.Stream) error {
+	if err := store.ValidCameraID(cam.ID); err != nil {
+		return err
+	}
+	switch cam.RecordMode {
+	case "", recorder.ModeContinuous, recorder.ModeMotion:
+	default:
+		return fmt.Errorf("manager: invalid record mode %q", cam.RecordMode)
+	}
+	switch cam.FallbackMode {
+	case "", recorder.FallbackContinuous, recorder.FallbackPause:
+	default:
+		return fmt.Errorf("manager: invalid fallback mode %q", cam.FallbackMode)
+	}
+	switch cam.MotionMode {
+	case "", "full", "keyframe", "disabled":
+	default:
+		return fmt.Errorf("manager: invalid motion mode %q", cam.MotionMode)
+	}
+	if cam.BufferSpanSec < 0 || cam.PreTriggerSec < 0 || cam.PostTriggerSec < 0 || cam.MotionStartDelayMs < 0 {
+		return errors.New("manager: timing parameters must not be negative")
+	}
+
+	var hasMain bool
+	seenRoles := make(map[string]struct{}, len(streams))
+	for _, st := range streams {
+		switch st.Role {
+		case "main":
+			hasMain = true
+		case "sub":
+		default:
+			return fmt.Errorf("manager: invalid stream role %q (must be main or sub)", st.Role)
+		}
+		if _, dup := seenRoles[st.Role]; dup {
+			return fmt.Errorf("manager: duplicate stream role %q", st.Role)
+		}
+		seenRoles[st.Role] = struct{}{}
+		if _, _, _, err := store.SplitRTSPCredentials(st.RTSPURL); err != nil {
+			return fmt.Errorf("manager: stream %q: %w", st.Role, err)
+		}
+		switch st.Transport {
+		case "", "tcp", "udp":
+		default:
+			return fmt.Errorf("manager: stream %q has invalid transport %q", st.Role, st.Transport)
+		}
+	}
+	if !hasMain {
+		return errors.New("manager: camera must include a main stream")
+	}
+
+	motionMode := cam.MotionMode
+	if motionMode == "" {
+		motionMode = "full"
+	}
+	if motionMode == "full" {
+		span := defaultBufferSpan
+		if cam.BufferSpanSec > 0 {
+			span = time.Duration(cam.BufferSpanSec) * time.Second
+		}
+		pre := defaultPreTrigger
+		if cam.PreTriggerSec > 0 {
+			pre = time.Duration(cam.PreTriggerSec) * time.Second
+		}
+		delay := defaultStartDelay
+		if cam.MotionStartDelayMs > 0 {
+			delay = time.Duration(cam.MotionStartDelayMs) * time.Millisecond
+		}
+		if err := ringbuf.ValidateBufferSpan(span, pre, delay, framesource.DefaultLagBound); err != nil {
+			return fmt.Errorf("manager: %w", err)
+		}
+	}
+	return nil
+}
+
+// AddCamera validates cam and streams, persists them, refreshes the secret
+// registry, and starts the camera runner if the manager is running and the
+// camera is enabled and not removed.
+func (m *Manager) AddCamera(_ context.Context, cam store.Camera, streams []store.Stream) error {
+	if err := validateCameraAndStreams(cam, streams); err != nil {
+		return err
+	}
+
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	if err := m.store.CreateCamera(cam, streams); err != nil {
+		return err
+	}
+	m.refreshSecrets()
+
+	createdCam, createdStreams, err := m.store.GetCamera(cam.ID)
+	if err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	if m.started && !m.stopped && createdCam.Enabled && !createdCam.Removed {
+		m.startRunnerLocked(createdCam, createdStreams)
+	}
+	m.mu.Unlock()
+
+	m.emitSystemStatus()
+	return nil
+}
+
+// EditCamera validates and persists updated camera configuration and streams,
+// refreshes the secret registry, stops any running worker for cam.ID, and
+// restarts it if the camera is enabled, not removed, and has a main stream.
 func (m *Manager) EditCamera(_ context.Context, cam store.Camera, streams []store.Stream) error {
+	if err := validateCameraAndStreams(cam, streams); err != nil {
+		return err
+	}
+
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
@@ -569,14 +763,167 @@ func (m *Manager) EditCamera(_ context.Context, cam store.Camera, streams []stor
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.started || m.stopped {
-		return nil
+	if m.started && !m.stopped && updatedCam.Enabled && !updatedCam.Removed {
+		m.startRunnerLocked(updatedCam, updatedStreams)
 	}
-	if !updatedCam.Enabled || updatedCam.Removed {
-		return nil
+	m.mu.Unlock()
+
+	m.emitSystemStatus()
+	return nil
+}
+
+// ReplaceZones validates all zones before persisting them and hot-reloads the
+// active camera runner's motion detector if running.
+func (m *Manager) ReplaceZones(_ context.Context, cameraID string, zones []store.Zone) error {
+	seenInclude := make(map[string]struct{}, len(zones))
+	for _, z := range zones {
+		if strings.TrimSpace(z.Name) == "" {
+			return errors.New("manager: zone name must not be empty")
+		}
+		switch z.Mode {
+		case "include", "exclude":
+		default:
+			return fmt.Errorf("manager: zone %q has invalid mode %q", z.Name, z.Mode)
+		}
+		if _, err := motion.ParsePolygon(z.PointsJSON); err != nil {
+			return fmt.Errorf("manager: zone %q: %w", z.Name, err)
+		}
+		if z.Mode == "include" {
+			if _, dup := seenInclude[z.Name]; dup {
+				return fmt.Errorf("manager: duplicate include zone name %q", z.Name)
+			}
+			seenInclude[z.Name] = struct{}{}
+		}
 	}
-	m.startRunnerLocked(updatedCam, updatedStreams)
+
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	if err := m.store.ReplaceZones(cameraID, zones); err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	r := m.runners[cameraID]
+	m.mu.Unlock()
+	if r != nil {
+		if err := r.reloadZones(zones, m.log.With("camera", cameraID)); err != nil {
+			return fmt.Errorf("manager: reload zones for %q: %w", cameraID, err)
+		}
+	}
+	return nil
+}
+
+// UpdateSettings validates and updates storage and segment settings while
+// preserving AdminHash, initializes or reads the storage marker if needed, and
+// restarts active camera runners if storage dir, segment length, or slot size
+// changed.
+func (m *Manager) UpdateSettings(ctx context.Context, storageDir string, minFreeBytes int64, segmentLenSec int, slotBytes int64) error {
+	if segmentLenSec < 10 || segmentLenSec > 3600 {
+		return fmt.Errorf("manager: segment_len_sec %d must be between 10 and 3600", segmentLenSec)
+	}
+	if slotBytes != 0 && (slotBytes < segment.MinSlot || slotBytes > segment.MaxSlot) {
+		return fmt.Errorf("manager: slot_bytes %d must be 0 or between %d and %d", slotBytes, segment.MinSlot, segment.MaxSlot)
+	}
+	if minFreeBytes < 0 {
+		return fmt.Errorf("manager: min_free_bytes %d must be >= 0", minFreeBytes)
+	}
+
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	cfg, err := m.store.GetSettings()
+	if err != nil {
+		return fmt.Errorf("manager: load settings: %w", err)
+	}
+	prevDir, prevMarker := cfg.StorageDir, cfg.StorageMarker
+	prevSegLen, prevSlot := cfg.SegmentLenSec, cfg.SlotBytes
+
+	if storageDir != "" {
+		storageDir = filepath.Clean(storageDir)
+		if storageDir != cfg.StorageDir || cfg.StorageMarker == "" {
+			marker, rerr := storage.ReadMarker(storageDir)
+			switch {
+			case rerr == nil:
+				cfg.StorageDir = storageDir
+				cfg.StorageMarker = marker
+			case errors.Is(rerr, storage.ErrMissing):
+				if _, stErr := os.Stat(filepath.Join(storageDir, storage.MarkerFile)); errors.Is(stErr, os.ErrNotExist) {
+					marker, ierr := storage.InitMarker(storageDir)
+					if ierr != nil {
+						return fmt.Errorf("manager: init storage marker: %w", ierr)
+					}
+					cfg.StorageDir = storageDir
+					cfg.StorageMarker = marker
+				} else {
+					return fmt.Errorf("manager: read storage marker: %w", rerr)
+				}
+			default:
+				return fmt.Errorf("manager: read storage marker: %w", rerr)
+			}
+		}
+	}
+
+	cfg.MinFreeBytes = minFreeBytes
+	cfg.SegmentLenSec = segmentLenSec
+	cfg.SlotBytes = slotBytes
+
+	if err := m.store.UpdateSettings(cfg); err != nil {
+		return err
+	}
+
+	m.storageMu.Lock()
+	m.storageDir = cfg.StorageDir
+	m.storageMarker = cfg.StorageMarker
+	m.storageMu.Unlock()
+
+	m.mu.Lock()
+	running := m.started && !m.stopped
+	m.segmentLen = time.Duration(segmentLenSec) * time.Second
+	m.slotBytes = slotBytes
+	m.mu.Unlock()
+
+	if running {
+		if cfg.StorageDir != "" && cfg.StorageMarker != "" {
+			if cerr := storage.CheckMarker(cfg.StorageDir, cfg.StorageMarker); cerr != nil {
+				m.setStorageState(false, cerr.Error())
+				m.setRunnersStoragePaused(true)
+			} else if cfg.StorageDir != prevDir || cfg.StorageMarker != prevMarker || !m.storageAvailable() {
+				if _, rerr := recovery.Reconcile(ctx, m.store, cfg.StorageDir, cfg.StorageMarker, m.Queue(), m.leases, m.log); rerr != nil {
+					if errors.Is(rerr, storage.ErrMissing) {
+						m.setStorageState(false, rerr.Error())
+						m.setRunnersStoragePaused(true)
+					} else {
+						return fmt.Errorf("manager: reconcile updated storage: %w", rerr)
+					}
+				} else {
+					m.setStorageState(true, "")
+					m.setRunnersStoragePaused(false)
+				}
+			}
+		}
+
+		if cfg.StorageDir != prevDir || cfg.SegmentLenSec != prevSegLen || cfg.SlotBytes != prevSlot {
+			for _, r := range m.snapshotRunners() {
+				m.stopRunner(r.cam.ID)
+			}
+			cams, streamMap, lerr := m.store.ListCameras(false)
+			if lerr != nil {
+				return fmt.Errorf("manager: reload cameras after settings update: %w", lerr)
+			}
+			m.mu.Lock()
+			if m.started && !m.stopped {
+				for _, cam := range cams {
+					if cam.Enabled && !cam.Removed {
+						m.startRunnerLocked(cam, streamMap[cam.ID])
+					}
+				}
+			}
+			m.mu.Unlock()
+		}
+	}
+
+	m.emitSystemStatus()
 	return nil
 }
 
@@ -663,7 +1010,10 @@ func (m *Manager) acquireDeleteLease(ctx context.Context, path string) (func(), 
 }
 
 func (m *Manager) setFloorReached(reached bool) {
-	m.floorReached.Store(reached)
+	prev := m.floorReached.Swap(reached)
+	if prev != reached {
+		m.emitSystemStatus()
+	}
 }
 
 func (m *Manager) storageAvailable() bool {
@@ -682,9 +1032,13 @@ func (m *Manager) storageConfig() (dir, marker string) {
 
 func (m *Manager) setStorageState(ok bool, errMsg string) {
 	m.storageMu.Lock()
+	changed := m.storageOK != ok || m.storageErr != errMsg
 	m.storageOK = ok
 	m.storageErr = errMsg
 	m.storageMu.Unlock()
+	if changed {
+		m.emitSystemStatus()
+	}
 }
 
 func (m *Manager) markStorageMissing(err error) {
@@ -693,9 +1047,14 @@ func (m *Manager) markStorageMissing(err error) {
 	}
 	m.storageMu.Lock()
 	wasOK := m.storageOK
+	errMsg := err.Error()
+	changed := wasOK || m.storageErr != errMsg
 	m.storageOK = false
-	m.storageErr = err.Error()
+	m.storageErr = errMsg
 	m.storageMu.Unlock()
+	if changed {
+		m.emitSystemStatus()
+	}
 	if wasOK {
 		m.log.Warn("storage missing; pausing recording", "err", err)
 		// Signal storageWatchLoop instead of calling SetStoragePaused synchronously
@@ -712,6 +1071,8 @@ func (m *Manager) setRunnersStoragePaused(paused bool) {
 	for _, r := range m.snapshotRunners() {
 		if err := r.machine.SetStoragePaused(paused); err != nil {
 			m.log.Warn("failed to update camera storage pause state", "camera", r.cam.ID, "paused", paused, "err", err)
+		} else {
+			r.emitStatus()
 		}
 	}
 }

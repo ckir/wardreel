@@ -351,3 +351,9 @@ func (d *Detector) LastLevels() map[string]float64 {
 	}
 	return out
 }
+
+// Levels returns a thread-safe copy of the most recent per-zone changed pixel
+// percentage.
+func (d *Detector) Levels() map[string]float64 {
+	return d.LastLevels()
+}

@@ -376,3 +376,75 @@ func TestValidateBufferSpan(t *testing.T) {
 		t.Fatalf("error %q should name configured span %s and required minimum %s", msg, min-time.Millisecond, min)
 	}
 }
+
+func TestRingbufAudioSubscribeNonBlocking(t *testing.T) {
+	b := New(time.Hour, 1<<20)
+	vp := media.Params{Codec: media.H264, SPS: []byte{7}, PPS: []byte{8}}
+	ap := media.AudioParams{Codec: media.Opus, SampleRate: 48000, Channels: 2}
+	b.SetParams(vp)
+	b.SetAudioParams(ap)
+
+	gotVP, gotAP := b.LatestParams()
+	if !gotVP.Equal(vp) || !gotAP.Equal(ap) {
+		t.Fatalf("LatestParams() = (%+v, %+v), want (%+v, %+v)", gotVP, gotAP, vp, ap)
+	}
+
+	fastCh, fastCancel := b.SubscribeAudio(8)
+	defer fastCancel()
+	slowCh, slowCancel := b.SubscribeAudio(1)
+	defer slowCancel()
+	clampedCh, clampedCancel := b.SubscribeAudio(0)
+	defer clampedCancel()
+
+	b.Push(unit(1000, true, 16))
+	pushed := []media.AudioUnit{
+		{Arrival: 1000 * time.Millisecond, PTS: 48000, Payload: []byte{1, 2}},
+		{Arrival: 1020 * time.Millisecond, PTS: 48960, Payload: []byte{3, 4}},
+		{Arrival: 1040 * time.Millisecond, PTS: 49920, Payload: []byte{5, 6}},
+		{Arrival: 1060 * time.Millisecond, PTS: 50880, Payload: []byte{7, 8}},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		for _, au := range pushed {
+			b.PushAudio(au)
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("PushAudio blocked on slow audio subscriber")
+	}
+
+	for i, want := range pushed {
+		select {
+		case ev := <-fastCh:
+			if !ev.Params.Equal(ap) {
+				t.Fatalf("audio unit %d: params = %+v, want %+v", i, ev.Params, ap)
+			}
+			if ev.Unit.Arrival != want.Arrival || ev.Unit.PTS != want.PTS || string(ev.Unit.Payload) != string(want.Payload) {
+				t.Fatalf("audio unit %d: got %+v, want %+v", i, ev.Unit, want)
+			}
+		default:
+			t.Fatalf("audio unit %d: missing from fast subscriber", i)
+		}
+	}
+
+	// slowCh (depth 1) and clampedCh (depth clamped to 1) each buffered 1 and dropped 3.
+	if s := b.Stats(); s.AudioDropped != 6 {
+		t.Fatalf("AudioDropped = %d, want 6", s.AudioDropped)
+	}
+
+	slowCancel()
+	slowCancel() // idempotent
+	<-slowCh
+	if _, ok := <-slowCh; ok {
+		t.Fatal("slow audio channel still open after cancel")
+	}
+	clampedCancel()
+	<-clampedCh
+	if _, ok := <-clampedCh; ok {
+		t.Fatal("clamped audio channel still open after cancel")
+	}
+}
