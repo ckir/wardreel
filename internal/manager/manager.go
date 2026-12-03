@@ -32,6 +32,7 @@ const (
 	defaultBufferSpan          = 15 * time.Second
 	defaultBufferBytes         = 64 << 20
 	defaultProbeTimeout        = 5 * time.Second
+	deleteRetryInterval        = 25 * time.Millisecond
 	stableAfter                = 10 * time.Second
 )
 
@@ -47,6 +48,8 @@ type Options struct {
 	RetentionInterval   time.Duration
 	FloorCheckInterval  time.Duration
 	ResumeMargin        uint64
+	SubStreamWatchdog   time.Duration
+	SubStreamReturnHold time.Duration
 	ShutdownLimit       time.Duration
 	RetryMin            time.Duration
 	RetryMax            time.Duration
@@ -102,7 +105,7 @@ type Manager struct {
 	storageErr    string
 	storageLostCh chan struct{}
 
-	floorPaused atomic.Bool
+	floorReached atomic.Bool
 
 	opMu sync.Mutex // serializes Start, Stop, EditCamera, and RemoveCamera
 
@@ -146,6 +149,12 @@ func New(opts Options) (*Manager, error) {
 	}
 	if opts.ResumeMargin == 0 {
 		opts.ResumeMargin = retention.DefaultResumeMargin
+	}
+	if opts.SubStreamWatchdog <= 0 {
+		opts.SubStreamWatchdog = framesource.DefaultWatchdogPeriod
+	}
+	if opts.SubStreamReturnHold <= 0 {
+		opts.SubStreamReturnHold = framesource.DefaultReturnHold
 	}
 	if opts.ShutdownLimit <= 0 {
 		opts.ShutdownLimit = finalise.DefaultShutdownLimit
@@ -192,6 +201,89 @@ func (m *Manager) Queue() *finalise.Queue {
 	return m.queue
 }
 
+type ffmpegSetup struct {
+	guard *framesource.ChildGuard
+	snap  *framesource.Snapshotter
+	avail bool
+	info  framesource.FFmpegInfo
+	err   string
+	probe error
+}
+
+func (m *Manager) initFFmpegAndSnapshotter(ctx context.Context) (ffmpegSetup, error) {
+	if err := framesource.CleanupOrphanedChildren(m.opts.DataDir); err != nil {
+		m.log.Warn("cleanup orphaned ffmpeg children failed", "err", err)
+	}
+	guard, err := framesource.NewChildGuard(m.opts.DataDir)
+	if err != nil {
+		return ffmpegSetup{}, fmt.Errorf("manager: create child guard: %w", err)
+	}
+
+	probeCtx, probeCancel := context.WithTimeout(ctx, defaultProbeTimeout)
+	info, probeErr := m.opts.ProbeFFmpeg(probeCtx, m.opts.FFmpegPath)
+	probeCancel()
+
+	var (
+		avail  bool
+		errStr string
+	)
+	switch {
+	case probeErr != nil:
+		avail = false
+		errStr = probeErr.Error()
+		m.log.Warn("ffmpeg unavailable; motion detection and snapshots disabled", "err", probeErr)
+	case !info.HasH264 && !info.HasH265:
+		avail = false
+		errStr = "ffmpeg lacks H.264 and H.265 decoders"
+		m.log.Warn("ffmpeg lacks H.264 and H.265 decoders; motion detection and snapshots disabled")
+	default:
+		avail = true
+	}
+
+	var snapInfo *framesource.FFmpegInfo
+	if probeErr == nil {
+		infoCopy := info
+		snapInfo = &infoCopy
+	}
+	snapPath := m.opts.FFmpegPath
+	if snapPath == "" && snapInfo != nil {
+		snapPath = snapInfo.Path
+	}
+	snap := framesource.NewSnapshotter(framesource.SnapshotOptions{
+		FFmpegPath: snapPath,
+		FFmpegInfo: snapInfo,
+		Guard:      guard,
+	})
+
+	return ffmpegSetup{
+		guard: guard,
+		snap:  snap,
+		avail: avail,
+		info:  info,
+		err:   errStr,
+		probe: probeErr,
+	}, nil
+}
+
+func (m *Manager) reconcileAtStart(ctx context.Context, cfg store.Settings, q *finalise.Queue) error {
+	if err := storage.CheckMarker(cfg.StorageDir, cfg.StorageMarker); err != nil {
+		m.setStorageState(false, err.Error())
+		m.log.Warn("storage missing at start-up; recording paused", "dir", cfg.StorageDir, "err", err)
+		return nil
+	}
+	_, rerr := recovery.Reconcile(ctx, m.store, cfg.StorageDir, cfg.StorageMarker, q, m.leases, m.log)
+	if rerr == nil {
+		m.setStorageState(true, "")
+		return nil
+	}
+	if errors.Is(rerr, storage.ErrMissing) {
+		m.setStorageState(false, rerr.Error())
+		m.log.Warn("storage disappeared during start-up reconciliation; recording paused", "dir", cfg.StorageDir, "err", rerr)
+		return nil
+	}
+	return fmt.Errorf("manager: start-up reconcile: %w", rerr)
+}
+
 // Start cleans up orphaned FFmpeg children, probes FFmpeg, loads settings and
 // cameras, starts the shared finalisation queue and retention runner,
 // reconciles storage if available (or starts paused if missing), launches the
@@ -217,49 +309,10 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	m.refreshSecrets()
 
-	if err := framesource.CleanupOrphanedChildren(m.opts.DataDir); err != nil {
-		m.log.Warn("cleanup orphaned ffmpeg children failed", "err", err)
-	}
-	childGuard, err := framesource.NewChildGuard(m.opts.DataDir)
+	ff, err := m.initFFmpegAndSnapshotter(ctx)
 	if err != nil {
-		return fmt.Errorf("manager: create child guard: %w", err)
+		return err
 	}
-
-	probeCtx, probeCancel := context.WithTimeout(ctx, defaultProbeTimeout)
-	ffmpegInfo, probeErr := m.opts.ProbeFFmpeg(probeCtx, m.opts.FFmpegPath)
-	probeCancel()
-
-	var (
-		ffmpegAvail bool
-		ffmpegErr   string
-	)
-	switch {
-	case probeErr != nil:
-		ffmpegAvail = false
-		ffmpegErr = probeErr.Error()
-		m.log.Warn("ffmpeg unavailable; motion detection and snapshots disabled", "err", probeErr)
-	case !ffmpegInfo.HasH264 && !ffmpegInfo.HasH265:
-		ffmpegAvail = false
-		ffmpegErr = "ffmpeg lacks H.264 and H.265 decoders"
-		m.log.Warn("ffmpeg lacks H.264 and H.265 decoders; motion detection and snapshots disabled")
-	default:
-		ffmpegAvail = true
-	}
-
-	var snapInfo *framesource.FFmpegInfo
-	if probeErr == nil {
-		infoCopy := ffmpegInfo
-		snapInfo = &infoCopy
-	}
-	snapPath := m.opts.FFmpegPath
-	if snapPath == "" && snapInfo != nil {
-		snapPath = snapInfo.Path
-	}
-	snap := framesource.NewSnapshotter(framesource.SnapshotOptions{
-		FFmpegPath: snapPath,
-		FFmpegInfo: snapInfo,
-		Guard:      childGuard,
-	})
 
 	segLen := defaultSegmentLen
 	if cfg.SegmentLenSec > 0 {
@@ -272,7 +325,6 @@ func (m *Manager) Start(ctx context.Context) error {
 			enabledCount++
 		}
 	}
-	queueLimit := max(2, 2*enabledCount)
 
 	m.storageMu.Lock()
 	m.storageDir = cfg.StorageDir
@@ -291,7 +343,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	q := finalise.New(finalise.Options{
 		Store:        m.store,
 		Leases:       m.leases,
-		Limit:        queueLimit,
+		Limit:        max(2, 2*enabledCount),
 		FreeSpace:    m.opts.FreeSpace,
 		Log:          m.log,
 		CheckStorage: checkStorage,
@@ -299,25 +351,13 @@ func (m *Manager) Start(ctx context.Context) error {
 
 	cleanupPreStart := func() {
 		q.Stop(m.opts.ShutdownLimit)
-		_ = snap.Close()
-		_ = childGuard.Close()
+		_ = ff.snap.Close()
+		_ = ff.guard.Close()
 	}
 
-	if err := storage.CheckMarker(cfg.StorageDir, cfg.StorageMarker); err != nil {
-		m.setStorageState(false, err.Error())
-		m.log.Warn("storage missing at start-up; recording paused", "dir", cfg.StorageDir, "err", err)
-	} else {
-		if _, rerr := recovery.Reconcile(ctx, m.store, cfg.StorageDir, cfg.StorageMarker, q, m.leases, m.log); rerr != nil {
-			if errors.Is(rerr, storage.ErrMissing) {
-				m.setStorageState(false, rerr.Error())
-				m.log.Warn("storage disappeared during start-up reconciliation; recording paused", "dir", cfg.StorageDir, "err", rerr)
-			} else {
-				cleanupPreStart()
-				return fmt.Errorf("manager: start-up reconcile: %w", rerr)
-			}
-		} else {
-			m.setStorageState(true, "")
-		}
+	if err := m.reconcileAtStart(ctx, cfg, q); err != nil {
+		cleanupPreStart()
+		return err
 	}
 
 	retRunner, err := retention.NewRunner(retention.Options{
@@ -352,13 +392,13 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.segmentLen = segLen
 	m.slotBytes = cfg.SlotBytes
 	m.queue = q
-	m.childGuard = childGuard
-	m.snapshotter = snap
+	m.childGuard = ff.guard
+	m.snapshotter = ff.snap
 	m.ret = retRunner
-	m.ffmpegAvail = ffmpegAvail
-	m.ffmpegInfo = ffmpegInfo
-	m.ffmpegErr = ffmpegErr
-	m.probeErr = probeErr
+	m.ffmpegAvail = ff.avail
+	m.ffmpegInfo = ff.info
+	m.ffmpegErr = ff.err
+	m.probeErr = ff.probe
 
 	for _, cam := range cams {
 		if !cam.Enabled || cam.Removed {
@@ -482,7 +522,6 @@ func (m *Manager) Status() (SystemStatus, error) {
 	}
 
 	cameras := make(map[string]CameraStatus, len(runners))
-	floorPaused := m.floorPaused.Load()
 	for _, r := range runners {
 		cs := r.status()
 		fbBytes, err := m.store.TotalSegmentBytes(r.cam.ID, true)
@@ -490,11 +529,11 @@ func (m *Manager) Status() (SystemStatus, error) {
 			return SystemStatus{}, fmt.Errorf("manager: fallback bytes for %q: %w", r.cam.ID, err)
 		}
 		cs.FallbackBytes = fbBytes
-		if cs.RecordingState == recorder.StateFallbackPausedFloor {
-			floorPaused = true
-		}
 		cameras[r.cam.ID] = cs
 	}
+
+	ctrl := managerCameraController{m: m}
+	floorPaused := m.floorReached.Load() || ctrl.HasPausedFallback()
 
 	return SystemStatus{
 		StorageAvailable:   ok,
@@ -542,8 +581,8 @@ func (m *Manager) EditCamera(_ context.Context, cam store.Camera, streams []stor
 }
 
 // RemoveCamera stops the camera runner for id and either soft-removes it
-// (keeping recordings) or deletes all of its recordings and hard-deletes the
-// camera row.
+// (keeping recordings) or deletes all of its recordings and events and
+// hard-deletes the camera row.
 func (m *Manager) RemoveCamera(ctx context.Context, id string, deleteRecordings bool) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
@@ -583,7 +622,7 @@ func (m *Manager) RemoveCamera(ctx context.Context, id string, deleteRecordings 
 		if q != nil {
 			q.RemovePending(seg.Path)
 		}
-		release, err := m.leases.BeginDelete(ctx, seg.Path)
+		release, err := m.acquireDeleteLease(ctx, seg.Path)
 		if err != nil {
 			return fmt.Errorf("manager: begin delete %q: %w", seg.Path, err)
 		}
@@ -599,6 +638,9 @@ func (m *Manager) RemoveCamera(ctx context.Context, id string, deleteRecordings 
 		release()
 	}
 
+	if _, err := m.store.DeleteEventsByCamera(id); err != nil {
+		return err
+	}
 	if err := m.store.DeleteCamera(id); err != nil {
 		return err
 	}
@@ -606,8 +648,22 @@ func (m *Manager) RemoveCamera(ctx context.Context, id string, deleteRecordings 
 	return nil
 }
 
-func (m *Manager) setFloorPaused(paused bool) {
-	m.floorPaused.Store(paused)
+func (m *Manager) acquireDeleteLease(ctx context.Context, path string) (func(), error) {
+	for {
+		release, err := m.leases.BeginDelete(ctx, path)
+		if !errors.Is(err, finalise.ErrBusy) {
+			return release, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(deleteRetryInterval):
+		}
+	}
+}
+
+func (m *Manager) setFloorReached(reached bool) {
+	m.floorReached.Store(reached)
 }
 
 func (m *Manager) storageAvailable() bool {
@@ -728,9 +784,9 @@ func (m *Manager) retentionLoop(ctx context.Context) {
 			err := m.ret.CheckFloor(ctx)
 			switch {
 			case err == nil:
-				m.setFloorPaused(false)
+				m.setFloorReached(false)
 			case errors.Is(err, retention.ErrFloorReached):
-				m.setFloorPaused(true)
+				m.setFloorReached(true)
 			default:
 				if ctx.Err() == nil && !errors.Is(err, storage.ErrMissing) {
 					m.log.Warn("retention: floor check failed", "err", err)
@@ -821,9 +877,6 @@ func (c *managerCameraController) PauseAllContinuousFallback() (closedPaths []st
 			closedPaths = append(closedPaths, closedPath)
 		}
 	}
-	if pausedCount > 0 {
-		c.m.setFloorPaused(true)
-	}
 	return closedPaths, pausedCount
 }
 
@@ -831,7 +884,7 @@ func (c *managerCameraController) ResumePausedFallback() {
 	for _, r := range c.m.snapshotRunners() {
 		r.machine.ResumeFallbackFromFloor()
 	}
-	c.m.setFloorPaused(false)
+	c.m.setFloorReached(false)
 }
 
 func (c *managerCameraController) HasPausedFallback() bool {

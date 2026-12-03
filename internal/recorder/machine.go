@@ -49,11 +49,16 @@ type Config struct {
 	PreTrigger   time.Duration
 	PostTrigger  time.Duration
 	LagBound     time.Duration
-	// Writer is required. Both Writer.OnClose and Writer.BeforeCreate must be
-	// configured before calling NewMachine because NewMachine wraps them to
-	// track open-segment state and enforce floor-pause guards.
+	// Writer is required. Writer.OnClose, Writer.BeforeCreate, and
+	// Writer.OnCreateAborted must be configured before calling NewMachine
+	// because NewMachine wraps them to track open-segment state and enforce
+	// floor-pause guards.
 	Writer *segment.Writer
-	Now    func() time.Time
+	// OnFloorDiscard is optionally called after CloseDiscard closes an open
+	// fallback segment that was opened concurrently with a floor pause, so the
+	// caller can delete the file and its DB row without finalising.
+	OnFloorDiscard func(path string)
+	Now            func() time.Time
 }
 
 // Status is a snapshot of a Machine's current recording state and metadata.
@@ -80,13 +85,14 @@ type Machine struct {
 	writeMu sync.Mutex
 	mu      sync.Mutex
 
-	mode         string
-	fallbackMode string
-	preTrigger   time.Duration
-	postTrigger  time.Duration
-	lagBound     time.Duration
-	writer       *segment.Writer
-	now          func() time.Time
+	mode           string
+	fallbackMode   string
+	preTrigger     time.Duration
+	postTrigger    time.Duration
+	lagBound       time.Duration
+	writer         *segment.Writer
+	onFloorDiscard func(path string)
+	now            func() time.Time
 
 	motionAvail       bool
 	motionReason      string
@@ -106,8 +112,8 @@ type Machine struct {
 }
 
 // NewMachine constructs and validates a per-camera recording Machine.
-// Both cfg.Writer.OnClose and cfg.Writer.BeforeCreate must already be set
-// before calling NewMachine.
+// cfg.Writer.OnClose, cfg.Writer.BeforeCreate, and cfg.Writer.OnCreateAborted
+// must already be set before calling NewMachine.
 func NewMachine(cfg Config) (*Machine, error) {
 	if cfg.Writer == nil {
 		return nil, fmt.Errorf("recorder: Writer is required")
@@ -144,15 +150,16 @@ func NewMachine(cfg Config) (*Machine, error) {
 	}
 
 	m := &Machine{
-		mode:         mode,
-		fallbackMode: fallbackMode,
-		preTrigger:   preTrigger,
-		postTrigger:  postTrigger,
-		lagBound:     lagBound,
-		writer:       cfg.Writer,
-		now:          now,
-		motionAvail:  true,
-		activeZones:  make(map[string]bool),
+		mode:           mode,
+		fallbackMode:   fallbackMode,
+		preTrigger:     preTrigger,
+		postTrigger:    postTrigger,
+		lagBound:       lagBound,
+		writer:         cfg.Writer,
+		onFloorDiscard: cfg.OnFloorDiscard,
+		now:            now,
+		motionAvail:    true,
+		activeZones:    make(map[string]bool),
 	}
 
 	// Keep cached openPath/openFallback accurate when Writer auto-rotates
@@ -170,16 +177,38 @@ func NewMachine(cfg Config) (*Machine, error) {
 		}
 	}
 
+	origOnCreateAborted := cfg.Writer.OnCreateAborted
+	cfg.Writer.OnCreateAborted = func(path string) {
+		m.mu.Lock()
+		if m.openPath == filepath.Clean(path) {
+			m.openPath = ""
+			m.openFallback = false
+		}
+		m.mu.Unlock()
+		if origOnCreateAborted != nil {
+			origOnCreateAborted(path)
+		}
+	}
+
 	// Abort fallback segment creation immediately when already paused at the
 	// floor before invoking origBeforeCreate (which may call Runner.CheckFloor).
+	// Record openPath/openFallback immediately upon BeforeCreate returning nil
+	// so retention.IsOpenSegment protects the newly created file before fragment 0
+	// completes.
 	origBeforeCreate := cfg.Writer.BeforeCreate
 	cfg.Writer.BeforeCreate = func(path string, start time.Time, fallback bool) error {
 		if fallback && m.IsFallbackPausedAtFloor() {
 			return ErrFallbackPausedAtFloor
 		}
 		if origBeforeCreate != nil {
-			return origBeforeCreate(path, start, fallback)
+			if err := origBeforeCreate(path, start, fallback); err != nil {
+				return err
+			}
 		}
+		m.mu.Lock()
+		m.openPath = filepath.Clean(path)
+		m.openFallback = fallback
+		m.mu.Unlock()
 		return nil
 	}
 
@@ -349,14 +378,19 @@ func (m *Machine) OnGOP(g ringbuf.GOP) error {
 		}
 		m.writer.Fallback = true
 		werr := m.writeGOP(g, true)
-		// If BeforeCreate triggered PauseFallbackAtFloor() while opening, do
-		// not leave an open fallback segment behind.
+		// If PauseFallbackAtFloor() flipped floorPaused while opening, discard
+		// the newly opened fallback segment without finalising.
 		m.mu.Lock()
 		nowFloorPaused := m.floorPaused && m.openPath != ""
 		m.mu.Unlock()
 		if nowFloorPaused {
-			closeErr = errors.Join(closeErr, m.writer.Close())
+			closedPath, derr := m.writer.CloseDiscard()
+			m.writer.Fallback = false
 			m.syncOpenState(false)
+			if closedPath != "" && m.onFloorDiscard != nil {
+				m.onFloorDiscard(closedPath)
+			}
+			closeErr = errors.Join(closeErr, derr)
 		}
 		return errors.Join(closeErr, werr)
 	}

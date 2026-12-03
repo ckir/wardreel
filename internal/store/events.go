@@ -173,3 +173,17 @@ func (s *Store) DeleteEventsBefore(cameraID string, cutoff time.Time) (int64, er
 	}
 	return n, nil
 }
+
+// DeleteEventsByCamera deletes all motion events for cameraID, returning the
+// number of rows deleted.
+func (s *Store) DeleteEventsByCamera(cameraID string) (int64, error) {
+	res, err := s.db.Exec(`DELETE FROM events WHERE camera_id = ?`, cameraID)
+	if err != nil {
+		return 0, fmt.Errorf("store: delete events for camera %q: %w", cameraID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("store: delete events rows affected: %w", err)
+	}
+	return n, nil
+}

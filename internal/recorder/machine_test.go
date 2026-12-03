@@ -981,3 +981,110 @@ func TestRecorderOnMotionStartPreservesStaleDeadline(t *testing.T) {
 		t.Fatalf("Event B GOPs = %v", got)
 	}
 }
+
+func TestRecorderOpenSegmentWindowAndFloorDiscard(t *testing.T) {
+	p := testParams(t)
+
+	t.Run("open_state_tracks_before_create_and_create_aborted", func(t *testing.T) {
+		w, _ := newTestWriter(t)
+		var openDuringCreate bool
+		var m *Machine
+		w.BeforeCreate = func(path string, _ time.Time, _ bool) error {
+			return nil
+		}
+		w.OnCreateAborted = func(_ string) {}
+		w.OpenFile = func(path string) (segment.File, error) {
+			openDuringCreate = m.IsOpenSegment(path)
+			return nil, errors.New("injected open failure")
+		}
+		var err error
+		m, err = NewMachine(Config{Mode: ModeContinuous, Writer: w})
+		if err != nil {
+			t.Fatalf("NewMachine: %v", err)
+		}
+
+		err = m.OnGOP(makeGOP(p, 0))
+		if err == nil {
+			t.Fatal("expected error from OpenFile")
+		}
+		if !openDuringCreate {
+			t.Fatal("expected IsOpenSegment(path) == true inside OpenFile right after BeforeCreate")
+		}
+		if m.Status().RecordingState != StateRecording {
+			t.Fatalf("unexpected state: %v", m.Status().RecordingState)
+		}
+		// After OnCreateAborted, openPath must be cleared.
+		if m.openPath != "" || m.openFallback {
+			t.Fatalf("openPath=%q openFallback=%v after OnCreateAborted, want empty/false", m.openPath, m.openFallback)
+		}
+	})
+
+	t.Run("floor_discard_on_concurrent_pause", func(t *testing.T) {
+		w, infos := newTestWriter(t)
+		inOpenFile := make(chan struct{})
+		releaseOpen := make(chan struct{})
+		var createdPath string
+		w.BeforeCreate = func(path string, _ time.Time, _ bool) error {
+			createdPath = path
+			return nil
+		}
+		w.OpenFile = func(path string) (segment.File, error) {
+			close(inOpenFile)
+			<-releaseOpen
+			return os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+		}
+
+		var discarded []string
+		m, err := NewMachine(Config{
+			Mode:         ModeMotion,
+			FallbackMode: FallbackContinuous,
+			Writer:       w,
+			OnFloorDiscard: func(path string) {
+				discarded = append(discarded, path)
+				_ = os.Remove(path)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewMachine: %v", err)
+		}
+		_ = m.SetMotionAvailable(false, "no ffmpeg")
+
+		onGOPDone := make(chan error, 1)
+		go func() {
+			onGOPDone <- m.OnGOP(makeGOP(p, 0))
+		}()
+
+		<-inOpenFile
+		pauseDone := make(chan struct{})
+		var pauseClosed string
+		var paused bool
+		go func() {
+			defer close(pauseDone)
+			pauseClosed, paused, _ = m.PauseFallbackAtFloor()
+		}()
+
+		// Wait until PauseFallbackAtFloor has set floorPaused while OnGOP is in OpenFile.
+		for !m.IsFallbackPausedAtFloor() {
+			time.Sleep(time.Millisecond)
+		}
+		close(releaseOpen)
+
+		if err := <-onGOPDone; err != nil {
+			t.Fatalf("OnGOP: %v", err)
+		}
+		<-pauseDone
+
+		if !paused {
+			t.Fatal("expected paused = true")
+		}
+		if len(*infos) != 0 {
+			t.Fatalf("expected 0 OnClose calls (CloseDiscard instead of finalising), got %d", len(*infos))
+		}
+		if len(discarded) != 1 || discarded[0] != createdPath || pauseClosed != "" {
+			t.Fatalf("discarded=%v (want [%q]), pauseClosed=%q", discarded, createdPath, pauseClosed)
+		}
+		if _, err := os.Stat(createdPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("discarded file %q still exists: err=%v", createdPath, err)
+		}
+	})
+}

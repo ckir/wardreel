@@ -266,4 +266,27 @@ func TestEventCRUDRangeAndAgePruning(t *testing.T) {
 	if len(backEvents) != 1 || backEvents[0].ZoneName != "yard" {
 		t.Fatalf("back events after front prune = %+v, want [yard]", backEvents)
 	}
+
+	// DeleteEventsByCamera deletes all events for "front" while preserving "back".
+	n, err := st.DeleteEventsByCamera("front")
+	if err != nil {
+		t.Fatalf("DeleteEventsByCamera(front): %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("DeleteEventsByCamera(front) deleted = %d, want 3", n)
+	}
+	frontAfter, err := st.ListEventsForRange("front", base.Add(-time.Hour), base.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("ListEventsForRange front after delete: %v", err)
+	}
+	if len(frontAfter) != 0 {
+		t.Fatalf("front events after DeleteEventsByCamera = %+v, want empty", frontAfter)
+	}
+	backAfter, err := st.ListEventsForRange("back", base.Add(-time.Hour), base.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("ListEventsForRange back after delete: %v", err)
+	}
+	if len(backAfter) != 1 || backAfter[0].ZoneName != "yard" {
+		t.Fatalf("back events after DeleteEventsByCamera(front) = %+v, want [yard]", backAfter)
+	}
 }

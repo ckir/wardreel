@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -50,19 +51,42 @@ type cameraRunner struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	connected    atomic.Bool
-	subConnected atomic.Bool
-	motionActive atomic.Bool
-	spanInvalid  atomic.Bool
-	reconnects   atomic.Int64
+	connected      atomic.Bool
+	subConnected   atomic.Bool
+	motionActive   atomic.Bool
+	effectiveAvail atomic.Bool
+	spanInvalid    atomic.Bool
+	reconnects     atomic.Int64
 
 	srcMu sync.Mutex
 	src   framesource.Source
 
+	motionMu     sync.Mutex
+	det          *motion.Detector
+	openEventIDs map[string]int64
+	motionEpoch  uint64
+
+	availUpdateMu sync.Mutex
+	availMu       sync.Mutex
+	ffmpegAvail   bool
+	ffmpegReason  string
+	subAvail      bool
+	subReason     string
+	lastAvail     bool
+	lastReason    string
+
 	metaMu       sync.Mutex
 	codec        string
 	lastErr      string
+	subErr       string
 	audioWarning string
+}
+
+type pendingEventStop struct {
+	id        int64
+	zone      string
+	end       time.Time
+	peakScore float64
 }
 
 func findStream(streams []store.Stream, role string) (store.Stream, bool) {
@@ -111,17 +135,80 @@ func newCameraRunner(m *Manager, cam store.Camera, streams []store.Stream, ctx c
 		subBuf = ringbuf.New(bufferSpan, bufferBytes)
 	}
 
-	storageDir, storageMarker := m.storageConfig()
 	log := m.log.With("camera", cam.ID)
+	r := &cameraRunner{
+		mgr:          m,
+		cam:          cam,
+		main:         mainStream,
+		sub:          subStream,
+		hasSub:       hasSub,
+		segmentLen:   m.segmentLen,
+		slotBytes:    m.slotBytes,
+		bufferSpan:   bufferSpan,
+		bufferBytes:  bufferBytes,
+		preTrigger:   preTrigger,
+		postTrigger:  postTrigger,
+		startDelay:   startDelay,
+		start:        start,
+		clock:        clock,
+		mainBuf:      mainBuf,
+		subBuf:       subBuf,
+		cancel:       cancel,
+		done:         make(chan struct{}),
+		openEventIDs: make(map[string]int64),
+		ffmpegAvail:  true,
+		subAvail:     true,
+		lastAvail:    true,
+	}
+	r.effectiveAvail.Store(cam.MotionMode != "disabled")
 
-	var machine *recorder.Machine
-	w := &segment.Writer{
-		Dir:    storageDir,
-		Camera: cam.ID,
-		MaxLen: m.segmentLen,
-		Slot:   m.slotBytes,
-		Wall:   wallClock(time.Now, clock),
+	w := r.newSegmentWriter(ctx, log)
+	machine, err := recorder.NewMachine(recorder.Config{
+		Mode:         cam.RecordMode,
+		FallbackMode: cam.FallbackMode,
+		PreTrigger:   preTrigger,
+		PostTrigger:  postTrigger,
+		LagBound:     framesource.DefaultLagBound,
+		Writer:       w,
+		OnFloorDiscard: func(path string) {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				log.Warn("failed to remove floor-discarded fallback file", "path", path, "err", err)
+			}
+			if err := m.store.DeleteSegmentByPath(path); err != nil {
+				log.Error("failed to delete floor-discarded segment row", "path", path, "err", err)
+			}
+		},
+	})
+	if err != nil {
+		log.Error("failed to initialize camera recording state machine", "err", err)
+		cancel()
+		return nil, false
+	}
+	r.machine = machine
+
+	if !m.storageAvailable() {
+		if err := machine.SetStoragePaused(true); err != nil {
+			log.Warn("failed to set initial storage pause state", "err", err)
+		}
+	}
+	if cam.MotionMode == "disabled" && cam.RecordMode == recorder.ModeMotion {
+		_ = machine.SetMotionAvailable(false, "motion detection disabled")
+	}
+
+	return r, true
+}
+
+func (r *cameraRunner) newSegmentWriter(ctx context.Context, log *slog.Logger) *segment.Writer {
+	m := r.mgr
+	initialDir, _ := m.storageConfig()
+	return &segment.Writer{
+		Dir:    initialDir,
+		Camera: r.cam.ID,
+		MaxLen: r.segmentLen,
+		Slot:   r.slotBytes,
+		Wall:   wallClock(time.Now, r.clock),
 		BeforeCreate: func(path string, segStart time.Time, fallback bool) error {
+			storageDir, storageMarker := m.storageConfig()
 			if err := storage.CheckMarker(storageDir, storageMarker); err != nil {
 				m.markStorageMissing(err)
 				return err
@@ -129,19 +216,19 @@ func newCameraRunner(m *Manager, cam store.Camera, streams []store.Stream, ctx c
 			if m.ret != nil {
 				ferr := m.ret.CheckFloor(ctx)
 				if errors.Is(ferr, retention.ErrFloorReached) {
-					m.setFloorPaused(true)
+					m.setFloorReached(true)
 					return ferr
 				}
 				if ferr != nil {
 					return ferr
 				}
-				m.setFloorPaused(false)
-				if fallback && machine != nil && machine.IsFallbackPausedAtFloor() {
+				m.setFloorReached(false)
+				if fallback && r.machine != nil && r.machine.IsFallbackPausedAtFloor() {
 					return recorder.ErrFallbackPausedAtFloor
 				}
 			}
 			_, err := m.store.InsertSegment(store.Segment{
-				CameraID: cam.ID,
+				CameraID: r.cam.ID,
 				Path:     path,
 				Start:    segStart,
 				State:    segment.Open,
@@ -168,52 +255,6 @@ func newCameraRunner(m *Manager, cam store.Camera, streams []store.Stream, ctx c
 			}
 		},
 	}
-
-	var err error
-	machine, err = recorder.NewMachine(recorder.Config{
-		Mode:         cam.RecordMode,
-		FallbackMode: cam.FallbackMode,
-		PreTrigger:   preTrigger,
-		PostTrigger:  postTrigger,
-		LagBound:     framesource.DefaultLagBound,
-		Writer:       w,
-	})
-	if err != nil {
-		log.Error("failed to initialize camera recording state machine", "err", err)
-		cancel()
-		return nil, false
-	}
-
-	if !m.storageAvailable() {
-		if err := machine.SetStoragePaused(true); err != nil {
-			log.Warn("failed to set initial storage pause state", "err", err)
-		}
-	}
-	if cam.MotionMode == "disabled" && cam.RecordMode == recorder.ModeMotion {
-		_ = machine.SetMotionAvailable(false, "motion detection disabled")
-	}
-
-	return &cameraRunner{
-		mgr:         m,
-		cam:         cam,
-		main:        mainStream,
-		sub:         subStream,
-		hasSub:      hasSub,
-		segmentLen:  m.segmentLen,
-		slotBytes:   m.slotBytes,
-		bufferSpan:  bufferSpan,
-		bufferBytes: bufferBytes,
-		preTrigger:  preTrigger,
-		postTrigger: postTrigger,
-		startDelay:  startDelay,
-		start:       start,
-		clock:       clock,
-		mainBuf:     mainBuf,
-		subBuf:      subBuf,
-		machine:     machine,
-		cancel:      cancel,
-		done:        make(chan struct{}),
-	}, true
 }
 
 func (r *cameraRunner) stop() {
@@ -236,10 +277,118 @@ func (r *cameraRunner) setLastError(errMsg string) {
 	r.metaMu.Unlock()
 }
 
+func (r *cameraRunner) setSubError(errMsg string) {
+	r.metaMu.Lock()
+	r.subErr = errMsg
+	r.metaMu.Unlock()
+}
+
 func (r *cameraRunner) setAudioWarning(warn string) {
 	r.metaMu.Lock()
 	r.audioWarning = warn
 	r.metaMu.Unlock()
+}
+
+func (r *cameraRunner) subUnavailableReason() string {
+	r.metaMu.Lock()
+	subErr := r.subErr
+	r.metaMu.Unlock()
+	if subErr == "" {
+		return "sub-stream unavailable"
+	}
+	return "sub-stream unavailable: " + subErr
+}
+
+func (r *cameraRunner) setFFmpegMotionAvail(avail bool, reason string, log *slog.Logger) {
+	r.availMu.Lock()
+	r.ffmpegAvail = avail
+	r.ffmpegReason = reason
+	r.availMu.Unlock()
+	r.syncMotionAvailability(log)
+}
+
+func (r *cameraRunner) setSubMotionAvail(avail bool, reason string, log *slog.Logger) {
+	r.availMu.Lock()
+	r.subAvail = avail
+	r.subReason = reason
+	r.availMu.Unlock()
+	r.syncMotionAvailability(log)
+}
+
+func (r *cameraRunner) syncMotionAvailability(log *slog.Logger) {
+	r.availUpdateMu.Lock()
+	defer r.availUpdateMu.Unlock()
+
+	r.availMu.Lock()
+	avail := r.ffmpegAvail && (!r.hasSub || r.subAvail)
+	var reason string
+	switch {
+	case !r.ffmpegAvail:
+		reason = r.ffmpegReason
+	case r.hasSub && !r.subAvail:
+		reason = r.subReason
+	}
+	changed := avail != r.lastAvail || reason != r.lastReason
+	if !changed {
+		r.availMu.Unlock()
+		return
+	}
+	wasAvail := r.lastAvail
+	r.lastAvail = avail
+	r.lastReason = reason
+	r.effectiveAvail.Store(avail)
+	r.availMu.Unlock()
+
+	if !avail {
+		if wasAvail {
+			r.flushMotion(time.Now(), log)
+		}
+		if err := r.machine.SetMotionAvailable(false, reason); err != nil {
+			log.Warn("failed to update motion unavailability", "reason", reason, "err", err)
+		}
+		return
+	}
+
+	if err := r.machine.SetMotionAvailable(true, ""); err != nil {
+		log.Warn("failed to restore motion availability", "err", err)
+	}
+}
+
+func (r *cameraRunner) flushMotion(now time.Time, log *slog.Logger) {
+	r.motionMu.Lock()
+	r.motionEpoch++
+	var toFinish []pendingEventStop
+	if r.det != nil {
+		flushed := r.det.Flush(now)
+		toFinish = make([]pendingEventStop, 0, len(r.openEventIDs))
+		for _, ev := range flushed {
+			if id, ok := r.openEventIDs[ev.ZoneName]; ok {
+				toFinish = append(toFinish, pendingEventStop{
+					id:        id,
+					zone:      ev.ZoneName,
+					end:       ev.Time,
+					peakScore: ev.PeakScore,
+				})
+				delete(r.openEventIDs, ev.ZoneName)
+			}
+		}
+	}
+	for zone, id := range r.openEventIDs {
+		toFinish = append(toFinish, pendingEventStop{
+			id:   id,
+			zone: zone,
+			end:  now,
+		})
+		delete(r.openEventIDs, zone)
+	}
+	r.motionActive.Store(false)
+	r.motionMu.Unlock()
+
+	for _, item := range toFinish {
+		if err := r.mgr.store.FinishEvent(item.id, item.end.UTC(), item.peakScore); err != nil {
+			log.Error("failed to finish flushed motion event", "id", item.id, "zone", item.zone, "err", err)
+		}
+	}
 }
 
 func (r *cameraRunner) status() CameraStatus {
@@ -248,8 +397,17 @@ func (r *cameraRunner) status() CameraStatus {
 	r.metaMu.Lock()
 	codec := r.codec
 	lastErr := r.lastErr
+	subErr := r.subErr
 	audioWarn := r.audioWarning
 	r.metaMu.Unlock()
+
+	r.availMu.Lock()
+	subAvail := r.subAvail
+	r.availMu.Unlock()
+
+	if lastErr == "" && r.hasSub && subErr != "" {
+		lastErr = "sub-stream: " + subErr
+	}
 
 	var (
 		framesDropped  uint64
@@ -282,9 +440,18 @@ func (r *cameraRunner) status() CameraStatus {
 		if r.mainBuf.Stats().CapHit || r.spanInvalid.Load() {
 			warnings = append(warnings, "pre-trigger cannot be met")
 		}
-		if !machStatus.MotionAvailable && r.cam.MotionMode != "disabled" {
+		if machStatus.RecordingState == recorder.StateFallbackContinuous ||
+			machStatus.RecordingState == recorder.StateFallbackPausedSetting ||
+			machStatus.RecordingState == recorder.StateFallbackPausedFloor {
 			warnings = append(warnings, "fallback in effect")
 		}
+	}
+	if r.hasSub && r.cam.MotionMode != "disabled" && (subErr != "" || !subAvail) {
+		warn := "sub-stream unavailable"
+		if subErr != "" {
+			warn = "sub-stream unavailable: " + subErr
+		}
+		warnings = append(warnings, warn)
 	}
 	if audioWarn != "" {
 		warnings = append(warnings, audioWarn)
@@ -349,17 +516,16 @@ func wallClock(now func() time.Time, clock func() time.Duration) func(time.Durat
 	return func(a time.Duration) time.Time { return now().Add(a - clock()) }
 }
 
-func (r *cameraRunner) run(ctx context.Context) {
-	m := r.mgr
-	log := m.log.With("camera", r.cam.ID)
-
+func (r *cameraRunner) startWriterLoop(log *slog.Logger) (gopsCancel func(), rotateCh chan chan struct{}, doneCh chan struct{}) {
 	gops, cancelSub := r.mainBuf.Subscribe(16)
+	rotate := make(chan chan struct{})
+	writerDone := make(chan struct{})
 
 	writeGOP := func(g ringbuf.GOP) {
 		if err := r.machine.OnGOP(g); err != nil {
 			if errors.Is(err, retention.ErrFloorReached) || errors.Is(err, recorder.ErrFallbackPausedAtFloor) {
 				log.Debug("segment creation paused at storage floor", "err", err)
-			} else if !m.storageAvailable() || errors.Is(err, storage.ErrMissing) {
+			} else if !r.mgr.storageAvailable() || errors.Is(err, storage.ErrMissing) {
 				log.Debug("segment write skipped while storage unavailable", "err", err)
 			} else {
 				log.Error("segment write failed", "err", err)
@@ -367,8 +533,6 @@ func (r *cameraRunner) run(ctx context.Context) {
 		}
 	}
 
-	rotate := make(chan chan struct{})
-	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
 		for {
@@ -402,12 +566,25 @@ func (r *cameraRunner) run(ctx context.Context) {
 		}
 	}()
 
+	return cancelSub, rotate, writerDone
+}
+
+func (r *cameraRunner) run(ctx context.Context) {
+	m := r.mgr
+	log := m.log.With("camera", r.cam.ID)
+
+	cancelSub, rotate, writerDone := r.startWriterLoop(log)
+
 	var subWg sync.WaitGroup
 	if r.hasSub && r.subBuf != nil {
-		subWg.Add(1)
+		subWg.Add(2)
 		go func() {
 			defer subWg.Done()
 			r.runSubIngest(ctx, log)
+		}()
+		go func() {
+			defer subWg.Done()
+			r.runSubMonitor(ctx, log)
 		}()
 	}
 
@@ -417,6 +594,23 @@ func (r *cameraRunner) run(ctx context.Context) {
 		motionSrc = r.startMotion(ctx, log, &motionWg)
 	}
 
+	r.runMainIngest(ctx, log, rotate)
+
+	subWg.Wait()
+	if motionSrc != nil {
+		_ = motionSrc.Close()
+	}
+	motionWg.Wait()
+
+	cancelSub()
+	<-writerDone
+	if st := r.mainBuf.Stats(); st.Dropped > 0 || st.Aborted > 0 {
+		log.Warn("video was lost in the buffer", "groups_writer_missed", st.Dropped, "groups_over_byte_cap", st.Aborted)
+	}
+}
+
+func (r *cameraRunner) runMainIngest(ctx context.Context, log *slog.Logger, rotate chan<- chan struct{}) {
+	m := r.mgr
 	dialURL := store.BuildRTSPURL(r.main.RTSPURL, r.main.Username, r.main.Password)
 	useUDP := r.main.Transport == "udp"
 	delay := m.opts.RetryMin
@@ -478,18 +672,6 @@ func (r *cameraRunner) run(ctx context.Context) {
 		case <-time.After(wait):
 		}
 	}
-
-	subWg.Wait()
-	if motionSrc != nil {
-		_ = motionSrc.Close()
-	}
-	motionWg.Wait()
-
-	cancelSub()
-	<-writerDone
-	if st := r.mainBuf.Stats(); st.Dropped > 0 || st.Aborted > 0 {
-		log.Warn("video was lost in the buffer", "groups_writer_missed", st.Dropped, "groups_over_byte_cap", st.Aborted)
-	}
 }
 
 func (r *cameraRunner) runSubIngest(ctx context.Context, log *slog.Logger) {
@@ -503,6 +685,7 @@ func (r *cameraRunner) runSubIngest(ctx context.Context, log *slog.Logger) {
 			Buffer: r.subBuf,
 			onFirst: func() {
 				r.subConnected.Store(true)
+				r.setSubError("")
 			},
 		}
 		err := ingest.RunOnce(ctx, ingest.Config{
@@ -516,12 +699,79 @@ func (r *cameraRunner) runSubIngest(ctx context.Context, log *slog.Logger) {
 		if ctx.Err() != nil {
 			break
 		}
+		if err != nil {
+			r.setSubError(err.Error())
+		}
 		var wait time.Duration
 		wait, delay = nextDelay(delay, m.opts.RetryMin, m.opts.RetryMax, s.streamed())
 		log.Warn("sub-stream ended; reconnecting", "err", err, "retry_in", wait)
 		select {
 		case <-ctx.Done():
 		case <-time.After(wait):
+		}
+	}
+}
+
+func (r *cameraRunner) runSubMonitor(ctx context.Context, log *slog.Logger) {
+	watchdog := r.mgr.opts.SubStreamWatchdog
+	returnHold := r.mgr.opts.SubStreamReturnHold
+
+	tickInterval := min(watchdog/4, returnHold/4)
+	if tickInterval > 250*time.Millisecond {
+		tickInterval = 250 * time.Millisecond
+	}
+	if tickInterval < 10*time.Millisecond {
+		tickInterval = 10 * time.Millisecond
+	}
+
+	ticker := time.NewTicker(tickInterval)
+	defer ticker.Stop()
+
+	var (
+		outageStart time.Time
+		healthyFrom time.Time
+		subAvail    = true
+		lastReason  string
+	)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			now := time.Now()
+			if r.subConnected.Load() {
+				outageStart = time.Time{}
+				if !subAvail {
+					if healthyFrom.IsZero() {
+						healthyFrom = now
+					} else if now.Sub(healthyFrom) >= returnHold {
+						subAvail = true
+						lastReason = ""
+						healthyFrom = time.Time{}
+						r.setSubMotionAvail(true, "", log)
+					}
+				}
+				continue
+			}
+
+			healthyFrom = time.Time{}
+			if !r.connected.Load() {
+				outageStart = time.Time{}
+				continue
+			}
+			if outageStart.IsZero() {
+				outageStart = now
+				continue
+			}
+			if now.Sub(outageStart) >= watchdog {
+				reason := r.subUnavailableReason()
+				if subAvail || reason != lastReason {
+					subAvail = false
+					lastReason = reason
+					r.setSubMotionAvail(false, reason, log)
+				}
+			}
 		}
 	}
 }
@@ -539,7 +789,7 @@ func (r *cameraRunner) startMotion(ctx context.Context, log *slog.Logger, motion
 	zones, err := m.store.ListZones(r.cam.ID)
 	if err != nil {
 		log.Error("failed to load motion zones", "err", err)
-		_ = r.machine.SetMotionAvailable(false, fmt.Sprintf("load motion zones: %v", err))
+		r.setFFmpegMotionAvail(false, fmt.Sprintf("load motion zones: %v", err), log)
 		return nil
 	}
 
@@ -554,9 +804,13 @@ func (r *cameraRunner) startMotion(ctx context.Context, log *slog.Logger, motion
 	})
 	if err != nil {
 		log.Error("failed to initialize motion detector", "err", err)
-		_ = r.machine.SetMotionAvailable(false, fmt.Sprintf("init motion detector: %v", err))
+		r.setFFmpegMotionAvail(false, fmt.Sprintf("init motion detector: %v", err), log)
 		return nil
 	}
+
+	r.motionMu.Lock()
+	r.det = det
+	r.motionMu.Unlock()
 
 	if r.cam.RecordMode == recorder.ModeMotion && !keyframeOnly {
 		if err := ringbuf.ValidateBufferSpan(r.bufferSpan, r.preTrigger, r.startDelay, framesource.DefaultLagBound); err != nil {
@@ -569,14 +823,12 @@ func (r *cameraRunner) startMotion(ctx context.Context, log *slog.Logger, motion
 		if reason == "" {
 			reason = "ffmpeg unavailable"
 		}
-		_ = r.machine.SetMotionAvailable(false, reason)
+		r.setFFmpegMotionAvail(false, reason, log)
 		return nil
 	}
 
 	onStatus := func(st framesource.Status) {
-		if err := r.machine.SetMotionAvailable(st.Available, st.Reason); err != nil {
-			log.Warn("failed to update motion availability", "available", st.Available, "err", err)
-		}
+		r.setFFmpegMotionAvail(st.Available, st.Reason, log)
 	}
 
 	var src framesource.Source
@@ -606,7 +858,7 @@ func (r *cameraRunner) startMotion(ctx context.Context, log *slog.Logger, motion
 	}
 	if err != nil {
 		log.Error("failed to start motion frame source", "err", err)
-		_ = r.machine.SetMotionAvailable(false, err.Error())
+		r.setFFmpegMotionAvail(false, err.Error(), log)
 		return nil
 	}
 
@@ -617,7 +869,7 @@ func (r *cameraRunner) startMotion(ctx context.Context, log *slog.Logger, motion
 	motionWg.Add(1)
 	go func() {
 		defer motionWg.Done()
-		r.runMotionLoop(ctx, log, src, motionBuf, det, keyframeOnly)
+		r.runMotionLoop(ctx, log, src, motionBuf, keyframeOnly)
 	}()
 
 	return src
@@ -635,21 +887,8 @@ func (r *cameraRunner) runMotionLoop(
 	log *slog.Logger,
 	src framesource.Source,
 	motionBuf *ringbuf.Buffer,
-	det *motion.Detector,
 	keyframeOnly bool,
 ) {
-	m := r.mgr
-	openEventIDs := make(map[string]int64)
-
-	finishOpenEvent := func(zone string, end time.Time, peakScore float64) {
-		if id, ok := openEventIDs[zone]; ok {
-			if err := m.store.FinishEvent(id, end.UTC(), peakScore); err != nil {
-				log.Error("failed to finish motion event", "id", id, "zone", zone, "err", err)
-			}
-			delete(openEventIDs, zone)
-		}
-	}
-
 	for frame := range src.Frames() {
 		if r.cam.RecordMode == recorder.ModeMotion && keyframeOnly {
 			if kf, ok := motionBuf.KeyframeInterval(); ok {
@@ -660,51 +899,104 @@ func (r *cameraRunner) runMotionLoop(
 			}
 		}
 
-		events := det.Process(frame)
-		r.motionActive.Store(len(det.ActiveZones()) > 0)
+		if !r.effectiveAvail.Load() {
+			continue
+		}
+		r.processMotionFrame(frame, log)
+	}
 
-		for _, ev := range events {
-			switch ev.Kind {
-			case motion.EventStart:
-				finishOpenEvent(ev.ZoneName, ev.Time, ev.PeakScore)
-				id, err := m.store.InsertEvent(store.Event{
-					CameraID:  r.cam.ID,
-					ZoneName:  ev.ZoneName,
-					Start:     ev.Time.UTC(),
-					PeakScore: ev.PeakScore,
-				})
-				if err != nil {
-					log.Error("failed to insert motion event", "zone", ev.ZoneName, "err", err)
-				} else {
-					openEventIDs[ev.ZoneName] = id
-				}
-				if err := r.machine.OnMotionStart(ev.ZoneName, ev.Time.Sub(r.start), r.mainBuf); err != nil {
-					if errors.Is(err, retention.ErrFloorReached) || errors.Is(err, recorder.ErrFallbackPausedAtFloor) {
-						log.Debug("motion segment creation paused at storage floor", "err", err)
-					} else if !m.storageAvailable() || errors.Is(err, storage.ErrMissing) {
-						log.Debug("motion reach-back skipped while storage unavailable", "err", err)
-					} else {
-						log.Error("motion reach-back write failed", "zone", ev.ZoneName, "err", err)
-					}
-				}
-			case motion.EventStop:
-				finishOpenEvent(ev.ZoneName, ev.Time, ev.PeakScore)
-				r.machine.OnMotionStop(ev.ZoneName, ev.Time.Sub(r.start))
+	r.flushMotion(time.Now(), log)
+}
+
+func (r *cameraRunner) processMotionFrame(frame framesource.Frame, log *slog.Logger) {
+	m := r.mgr
+
+	r.motionMu.Lock()
+	if !r.effectiveAvail.Load() || r.det == nil {
+		r.motionMu.Unlock()
+		return
+	}
+	epoch := r.motionEpoch
+	events := r.det.Process(frame)
+	r.motionActive.Store(len(r.det.ActiveZones()) > 0)
+
+	var (
+		starts []motion.Event
+		stops  []pendingEventStop
+	)
+	for _, ev := range events {
+		switch ev.Kind {
+		case motion.EventStart:
+			starts = append(starts, ev)
+		case motion.EventStop:
+			id := r.openEventIDs[ev.ZoneName]
+			delete(r.openEventIDs, ev.ZoneName)
+			stops = append(stops, pendingEventStop{
+				id:        id,
+				zone:      ev.ZoneName,
+				end:       ev.Time,
+				peakScore: ev.PeakScore,
+			})
+		}
+	}
+	r.motionMu.Unlock()
+
+	for _, st := range stops {
+		if st.id > 0 {
+			if err := m.store.FinishEvent(st.id, st.end.UTC(), st.peakScore); err != nil {
+				log.Error("failed to finish motion event", "id", st.id, "zone", st.zone, "err", err)
 			}
 		}
+		r.machine.OnMotionStop(st.zone, st.end.Sub(r.start))
 	}
 
-	now := time.Now()
-	flushed := det.Flush(now)
-	r.motionActive.Store(false)
-	for _, ev := range flushed {
-		finishOpenEvent(ev.ZoneName, ev.Time, ev.PeakScore)
-		r.machine.OnMotionStop(ev.ZoneName, ev.Time.Sub(r.start))
-	}
-	for zone, id := range openEventIDs {
-		if err := m.store.FinishEvent(id, now.UTC(), 0); err != nil {
-			log.Error("failed to finish lingering motion event", "id", id, "zone", zone, "err", err)
+	for _, ev := range starts {
+		id, err := m.store.InsertEvent(store.Event{
+			CameraID:  r.cam.ID,
+			ZoneName:  ev.ZoneName,
+			Start:     ev.Time.UTC(),
+			PeakScore: ev.PeakScore,
+		})
+		if err != nil {
+			log.Error("failed to insert motion event", "zone", ev.ZoneName, "err", err)
 		}
-		delete(openEventIDs, zone)
+
+		var staleID int64
+		aborted := false
+
+		r.motionMu.Lock()
+		if r.motionEpoch != epoch || !r.effectiveAvail.Load() {
+			aborted = true
+		} else if err == nil {
+			if prev, exists := r.openEventIDs[ev.ZoneName]; exists {
+				staleID = prev
+			}
+			r.openEventIDs[ev.ZoneName] = id
+		}
+		r.motionMu.Unlock()
+
+		if aborted {
+			if err == nil {
+				if ferr := m.store.FinishEvent(id, ev.Time.UTC(), ev.PeakScore); ferr != nil {
+					log.Error("failed to finish superseded motion event", "id", id, "zone", ev.ZoneName, "err", ferr)
+				}
+			}
+			continue
+		}
+		if staleID > 0 {
+			if ferr := m.store.FinishEvent(staleID, ev.Time.UTC(), ev.PeakScore); ferr != nil {
+				log.Error("failed to finish prior motion event", "id", staleID, "zone", ev.ZoneName, "err", ferr)
+			}
+		}
+
+		if err := r.machine.OnMotionStart(ev.ZoneName, ev.Time.Sub(r.start), r.mainBuf); err != nil {
+			if errors.Is(err, retention.ErrFloorReached) || errors.Is(err, recorder.ErrFallbackPausedAtFloor) {
+				log.Debug("motion segment creation paused at storage floor", "err", err)
+			} else if !m.storageAvailable() || errors.Is(err, storage.ErrMissing) {
+				log.Debug("motion reach-back skipped while storage unavailable", "err", err)
+			} else {
+				log.Error("motion reach-back write failed", "zone", ev.ZoneName, "err", err)
+			}
+		}
 	}
 }
