@@ -324,6 +324,57 @@ carried to plan 2b.
 
 H.265 seeking and Safari remain untested.
 
+## Results: Plan 2b fixes — B-frame session start, AAC audio, and real-camera calibration
+
+Measured on 2026-12-03 on Windows 11 after commits `bf4759b` (dropping the
+squeezed session-start B-frame lead) and `7d7bb80` (AAC audio track muxing).
+Browsers: Chrome 158.0.8127.91, Edge 158.0.4370.45, Firefox 161.0. Each run
+used `seekcheck` capped at 2 MB/s with a 5,000 ms seek ceiling and
+picture-number verification on all 4 seeks.
+
+`ffprobe` on the regenerated 1080p, 10 fps, ~4 Mbps segments:
+
+- `recb1` (2 B-frames, 610 frames, `30,777,636 B`, `state=closed`,
+  `start=0.000000`, `first=10`): first packets `pts,dts,duration` are
+  `0,-8998,8999`, `9000,1,8999`, `18000,9000,9000` — the 90-tick squeezed
+  decode-time lead is gone, and top-level boxes are `ftyp=32 B`,
+  `moov=4,429 B` (3.60% of `122,880 B` slot), `free=118,451 B`.
+- `recb2` (2 B-frames, `first=620`, 600 frames, `30,142,194 B`,
+  `moov=4,333 B`, 3.53% of `122,880 B` slot).
+- `recaac1` (no B-frames + 48 kHz stereo AAC, `first=0`, 600 frames,
+  `30,499,473 B`, `ftyp=32 B`, `moov=15,708 B`, 12.78% of `122,880 B` slot).
+
+All 9 runs passed on attempt 1:
+
+| File | First | Browser | Result | Longest seek (ms) | Bytes sent | `why` |
+|---|---|---|---|---|---|---|
+| `recb1` (B-frames, first segment) | 10 | Chrome | Pass | 478 | `5,406,720 / 30,777,636 B` | all 4 seeks showed the right picture within 5000 ms |
+| `recb1` (B-frames, first segment) | 10 | Edge | Pass | 383 | `4,755,220 / 30,777,636 B` | all 4 seeks showed the right picture within 5000 ms |
+| `recb1` (B-frames, first segment) | 10 | Firefox | Pass | 764 | `16,646,144 / 30,777,636 B` | all 4 seeks showed the right picture within 5000 ms |
+| `recb2` (B-frames) | 620 | Chrome | Pass | 368 | `6,258,688 / 30,142,194 B` | all 4 seeks showed the right picture within 5000 ms |
+| `recb2` (B-frames) | 620 | Edge | Pass | 507 | `7,340,032 / 30,142,194 B` | all 4 seeks showed the right picture within 5000 ms |
+| `recb2` (B-frames) | 620 | Firefox | Pass | 1412 | `17,989,632 / 30,142,194 B` | all 4 seeks showed the right picture within 5000 ms |
+| `recaac1` (H.264 + AAC) | 0 | Chrome | Pass | 403 | `6,488,064 / 30,499,473 B` | all 4 seeks showed the right picture within 5000 ms |
+| `recaac1` (H.264 + AAC) | 0 | Edge | Pass | 548 | `7,176,192 / 30,499,473 B` | all 4 seeks showed the right picture within 5000 ms |
+| `recaac1` (H.264 + AAC) | 0 | Firefox | Pass | 930 | `17,785,489 / 30,499,473 B` | all 4 seeks showed the right picture within 5000 ms |
+
+### Real-camera calibration
+
+A 135 s TCP capture of a real 720p H.264 IP camera at ~3.34 fps (~165 kbps,
+30-frame / ~9.0 s GOPs, 0 B-frames; G.711 audio skipped and reported as
+`"audio not recorded: G.711"`) was recorded with 60 s target segments:
+
+- Two full segments (`1m2.901s`, `1,280,741 B`, 210 samples; `1m2.894s`,
+  `1,316,960 B`, 210 samples) and a `3.284 s` final segment all closed cleanly
+  (`state=closed`, finalised in place). Each full segment's `moov` measured
+  `3,200 B` (`2.60%` of the `122,880 B` `DefaultSlot`), projecting `30,527 B`
+  for a 10-minute segment at `50.9 B/s`.
+- Intra-GOP `(ΔDTS - ΔArrival)` over `n=416` steps spanned `[-356.9 ms,
+  +239.0 ms]` (abs p50 `28.5 ms`, p95 `133.4 ms`, p99 `217.6 ms`, p99.9
+  `354.1 ms`, max `356.9 ms`; max intra-GOP cumulative drift `491.3 ms`;
+  segment GOP-start drift `[-116.2 ms, +278.5 ms]`), establishing
+  `MaxStepDrift = 2 s` in `internal/segment/writer.go`.
+
 ## Not tested
 
 - **Safari.** No macOS machine was available. Spec section 6.7 names Safari.
@@ -336,8 +387,9 @@ H.265 seeking and Safari remain untested.
 - **B-frames from a camera, through the recorder.** The B-frame files were
   encoded and fragmented by FFmpeg, not received over RTSP and written by
   wardreel.
-- **An index that also describes an audio track.** None of the files has
-  audio.
+- **Audio tracks other than AAC.** A two-track H.264 + AAC index (`recaac1`)
+  now passes Chrome, Edge, and Firefox; Opus (and Safari or H.265) remain
+  untested in `seekcheck`.
 - **A file larger than 4 GiB**, which needs the wider form of the offset
   table.
 

@@ -456,6 +456,79 @@ func TestRejectsDecodeTimesThatJump(t *testing.T) {
 	}
 }
 
+func TestRejectsIntraGOPForwardJumpAheadOfArrival(t *testing.T) {
+	w, _ := newWriter(t, time.Minute)
+	units := gop(0, 3)
+	// Forward DTS jump of MaxStepDrift + 100ms on top of the 100ms frame step
+	// while Arrival advances by 100ms: dtCam - dtArr = MaxStepDrift + 100ms.
+	units[2].DTS += int64((MaxStepDrift+100*time.Millisecond)/time.Millisecond) * media.ClockRate / 1000
+	units[2].PTS = units[2].DTS
+	if err := w.WriteGOP(testParams(t), units, 0, false); err == nil {
+		t.Fatal("no error for an intra-GOP forward DTS jump beyond MaxStepDrift ahead of arrival")
+	}
+	if n := filesIn(t, w.Dir); n != 0 {
+		t.Fatalf("%d file(s) created for a rejected group", n)
+	}
+}
+
+func TestAcceptsIntraGOPJitterUpToMaxStepDrift(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	units := gop(0, 4)
+	// Step 1->2: positive camera-vs-arrival jitter of +300ms (dtCam = 400ms, dtArr = 100ms).
+	// Step 2->3: exact boundary dtCam - dtArr == MaxStepDrift (dtCam = MaxStepDrift + 100ms, dtArr = 100ms).
+	jitterTicks := int64(300) * media.ClockRate / 1000
+	units[2].DTS += jitterTicks
+	units[2].PTS = units[2].DTS
+	boundaryStep := int64((MaxStepDrift+100*time.Millisecond)/time.Millisecond) * media.ClockRate / 1000
+	units[3].DTS = units[2].DTS + boundaryStep
+	units[3].PTS = units[3].DTS
+
+	put(t, w, testParams(t), units)
+	closeWriter(t, w)
+	if len(*infos) != 1 {
+		t.Fatalf("files = %d, want 1", len(*infos))
+	}
+	if got := len((*infos)[0].Record.Tracks[0].Runs[0].Samples); got != len(units) {
+		t.Fatalf("samples written = %d, want %d", got, len(units))
+	}
+}
+
+func TestAcceptsIntraGOPNetworkStallWhereArrivalLags(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	units := gop(0, 3)
+	// dtCam = 100ms, dtArr = 5.1s (arrival exceeds camera step by 5s).
+	units[2].Arrival = units[1].Arrival + 5100*time.Millisecond
+
+	put(t, w, testParams(t), units)
+	closeWriter(t, w)
+	if len(*infos) != 1 {
+		t.Fatalf("files = %d, want 1", len(*infos))
+	}
+	if got := len((*infos)[0].Record.Tracks[0].Runs[0].Samples); got != len(units) {
+		t.Fatalf("samples written = %d, want %d", got, len(units))
+	}
+}
+
+func TestAcceptsSlowFrameRateWhenCameraAndArrivalMatch(t *testing.T) {
+	w, infos := newWriter(t, time.Minute)
+	units := gop(0, 3)
+	for i := range units {
+		d := int64(i) * 5 * media.ClockRate
+		units[i].DTS = d
+		units[i].PTS = d
+		units[i].Arrival = time.Duration(i) * 5 * time.Second
+	}
+
+	put(t, w, testParams(t), units)
+	closeWriter(t, w)
+	if len(*infos) != 1 {
+		t.Fatalf("files = %d, want 1", len(*infos))
+	}
+	if got := len((*infos)[0].Record.Tracks[0].Runs[0].Samples); got != len(units) {
+		t.Fatalf("samples written = %d, want %d", got, len(units))
+	}
+}
+
 func TestRejectsPictureWithoutData(t *testing.T) {
 	w, _ := newWriter(t, time.Minute)
 	units := gop(0, 3)

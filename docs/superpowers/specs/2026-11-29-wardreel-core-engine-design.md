@@ -753,14 +753,13 @@ lives; the table is what proves coverage.
 - Which camera audio codecs can be stored in fMP4 unmodified by the chosen library; to be established against
   the library when implementation starts.
 - Seeking in Safari, and seeking in H.265 files in any browser (section 6.7). Neither has been measured.
-- The segment format of section 6.8 has been measured only on files assembled by a throwaway program, with
-  H.264 video and no audio. Not yet established: the recorder doing it; a crash at each write; an index that
-  also describes an audio track; a file above 4 GiB; negative display offsets; the default slot size against
-  real cameras; network and copy-on-write file systems; the `ftyp` of section 6.8 on a file finalised in
-  place (it was measured on a file written by `mediacommon`'s `pmp4` writer; the files finalised in place
-  listed `avc1` among their brands); the rewrite of section 6.8, which is the measured layout without its
-  unused box but has not itself been built.
-  The full list is in decision 0001.
+- The recorder now builds, finalises in place, and rewrites section 6.8 segment files, two-track H.264+AAC
+  seeking passes in Chrome, Edge and Firefox, and the default slot size has been checked against a real
+  720p H.264 camera and 1080p 10 fps B-frame/AAC segments. Still not established: a crash at each write on
+  real storage; an Opus audio track; a file above 4 GiB; negative display offsets; network and copy-on-write
+  file systems; and the `ftyp` of section 6.8 on a file finalised in place versus `pmp4` (earlier browser
+  seeking measured `pmp4`, whereas the in-place files listed `avc1` among their brands). The full list is
+  in decision 0001.
 - Live view on a server with several network interfaces, and H.265 live view per browser.
 - What a power cut leaves in a segment file depends on the file system, its settings and, for a network
   share, the server. Recovery handles a file cut short and a file lengthened with zero bytes; other patterns
