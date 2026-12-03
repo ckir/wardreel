@@ -521,9 +521,11 @@ export async function mountCameraView(container, ctx, cameraId) {
   const unsub = ctx.subscribeStatus((ev) => {
     if (disposed || !camera) return;
     if (ev.type === 'camera_status' && ev.camera_id === camera.id) {
-      updateHeaderStatus(ev.status);
-    } else if ((ev.type === 'status' || ev.type === 'system_status') && ev.cameras && ev.cameras[camera.id]) {
-      updateHeaderStatus(ev.cameras[camera.id]);
+      camera.status = ev.status || null;
+      updateHeaderStatus(camera.status);
+    } else if ((ev.type === 'status' || ev.type === 'system_status') && ev.cameras) {
+      camera.status = ev.cameras[camera.id] || null;
+      updateHeaderStatus(camera.status);
     }
   });
 

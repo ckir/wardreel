@@ -344,8 +344,8 @@ export async function mountLiveGrid(container, ctx) {
     if (ev.type === 'camera_status' && ev.camera_id) {
       updateTileStatus(ev.camera_id, ev.status);
     } else if ((ev.type === 'status' || ev.type === 'system_status') && ev.cameras) {
-      for (const [id, st] of Object.entries(ev.cameras)) {
-        updateTileStatus(id, st);
+      for (const id of tileStatusEls.keys()) {
+        updateTileStatus(id, ev.cameras[id] || null);
       }
     }
   });

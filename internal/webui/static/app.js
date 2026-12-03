@@ -29,6 +29,8 @@ function el(tag, attrs = {}, ...children) {
         node.disabled = Boolean(val);
       } else if (key === 'readOnly') {
         node.readOnly = Boolean(val);
+      } else if (key === 'required') {
+        node.required = Boolean(val);
       } else if (key === 'controls') {
         node.controls = Boolean(val);
       } else if (key === 'preload') {
@@ -112,6 +114,8 @@ const cameraStatuses = new Map();
 let latestSystemSummary = null;
 const statusListeners = new Set();
 let activeCleanup = null;
+let routeSeq = 0;
+const activeModalClosers = new Set();
 let navMountEl = null;
 let viewMountEl = null;
 let authState = { setup_required: false, authenticated: false };
@@ -202,7 +206,26 @@ function startSSE() {
   });
 }
 
+function closeAllModals() {
+  for (const closeFn of [...activeModalClosers]) {
+    try {
+      closeFn();
+    } catch {
+      // Ignore modal close errors during teardown.
+    }
+  }
+  activeModalClosers.clear();
+  if (typeof document.querySelectorAll === 'function') {
+    for (const backdrop of [...document.querySelectorAll('.modal-backdrop')]) {
+      if (backdrop.parentNode) {
+        backdrop.parentNode.removeChild(backdrop);
+      }
+    }
+  }
+}
+
 function teardownActiveView() {
+  closeAllModals();
   if (activeCleanup) {
     try {
       activeCleanup();
@@ -211,10 +234,15 @@ function teardownActiveView() {
     }
     activeCleanup = null;
   }
+  if (viewMountEl) {
+    clearEl(viewMountEl);
+  }
 }
 
 function handleUnauthorized() {
+  routeSeq++;
   closeSSE();
+  closeAllModals();
   teardownActiveView();
   cameraStatuses.clear();
   latestSystemSummary = null;
@@ -465,34 +493,54 @@ function startAuthenticatedShell() {
 
 async function renderRoute() {
   if (!authState.authenticated || !viewMountEl) return;
+  const seq = ++routeSeq;
   teardownActiveView();
+  if (seq !== routeSeq || !authState.authenticated) return;
 
   const pathname = window.location.pathname || '/';
+  if (pathname.startsWith('/cameras/') && !decodeURIComponent(pathname.slice('/cameras/'.length))) {
+    navigate('/cameras', true);
+    return;
+  }
+  if (pathname.startsWith('/zones/') && !decodeURIComponent(pathname.slice('/zones/'.length))) {
+    navigate('/cameras', true);
+    return;
+  }
+
   updateNavActive(pathname);
+
+  const routeContainer = el('div', { className: 'route-view' });
+  viewMountEl.appendChild(routeContainer);
 
   let cleanup = null;
   if (pathname === '/' || pathname === '/live') {
-    cleanup = await mountLiveGrid(viewMountEl, ctx);
+    cleanup = await mountLiveGrid(routeContainer, ctx);
   } else if (pathname === '/cameras') {
-    cleanup = await mountCamerasView(viewMountEl, ctx);
+    cleanup = await mountCamerasView(routeContainer, ctx);
   } else if (pathname.startsWith('/cameras/')) {
     const id = decodeURIComponent(pathname.slice('/cameras/'.length));
-    if (!id) {
-      navigate('/cameras', true);
-      return;
-    }
-    cleanup = await mountCameraView(viewMountEl, ctx, id);
+    cleanup = await mountCameraView(routeContainer, ctx, id);
   } else if (pathname.startsWith('/zones/')) {
     const id = decodeURIComponent(pathname.slice('/zones/'.length));
-    if (!id) {
-      navigate('/cameras', true);
-      return;
-    }
-    cleanup = await mountZonesView(viewMountEl, ctx, id);
+    cleanup = await mountZonesView(routeContainer, ctx, id);
   } else if (pathname === '/system') {
-    cleanup = await mountSystemView(viewMountEl, ctx);
+    cleanup = await mountSystemView(routeContainer, ctx);
   } else {
-    cleanup = await mountLiveGrid(viewMountEl, ctx);
+    cleanup = await mountLiveGrid(routeContainer, ctx);
+  }
+
+  if (seq !== routeSeq || !authState.authenticated) {
+    if (typeof cleanup === 'function') {
+      try {
+        cleanup();
+      } catch {
+        // Ignore cleanup errors for superseded routes.
+      }
+    }
+    if (routeContainer.parentNode) {
+      routeContainer.parentNode.removeChild(routeContainer);
+    }
+    return;
   }
 
   activeCleanup = typeof cleanup === 'function' ? cleanup : null;
@@ -733,6 +781,9 @@ async function mountCamerasView(container, appCtx) {
 
       return {
         body,
+        setRequired(required) {
+          urlInput.required = !optional || Boolean(required);
+        },
         toInput() {
           const out = {
             role,
@@ -757,15 +808,19 @@ async function mountCamerasView(container, appCtx) {
     const mainSection = makeStreamSection('main', mainExisting, false);
     const subEnabledCheck = el('input', { type: 'checkbox', checked: !!subExisting });
     const subSection = makeStreamSection('sub', subExisting, true);
-    subSection.body.style.display = subEnabledCheck.checked ? '' : 'none';
-    subEnabledCheck.addEventListener('change', () => {
+    const syncSubStream = () => {
       subSection.body.style.display = subEnabledCheck.checked ? '' : 'none';
-    });
+      subSection.setRequired(subEnabledCheck.checked);
+    };
+    syncSubStream();
+    subEnabledCheck.addEventListener('change', syncSubStream);
 
     const backdrop = el('div', { className: 'modal-backdrop' });
     const closeModal = () => {
+      activeModalClosers.delete(closeModal);
       if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
     };
+    activeModalClosers.add(closeModal);
 
     const saveBtn = el('button', { type: 'submit', className: 'primary', text: isEdit ? 'Save Changes' : 'Add Camera' });
     const form = el('form', {
@@ -881,8 +936,10 @@ async function mountCamerasView(container, appCtx) {
   function openRemoveModal(cam) {
     const backdrop = el('div', { className: 'modal-backdrop' });
     const closeModal = () => {
+      activeModalClosers.delete(closeModal);
       if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
     };
+    activeModalClosers.add(closeModal);
     const errEl = el('div', { className: 'alert error', style: 'display:none' });
 
     const doDelete = async (deleteRecordings) => {

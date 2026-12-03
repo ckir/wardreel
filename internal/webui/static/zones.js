@@ -701,9 +701,11 @@ export async function mountZonesView(container, ctx, cameraId) {
   const unsub = ctx.subscribeStatus((ev) => {
     if (disposed || !camera) return;
     if (ev.type === 'camera_status' && ev.camera_id === camera.id) {
-      renderMotionMeter(ev.status);
-    } else if ((ev.type === 'status' || ev.type === 'system_status') && ev.cameras && ev.cameras[camera.id]) {
-      renderMotionMeter(ev.cameras[camera.id]);
+      camera.status = ev.status || null;
+      renderMotionMeter(camera.status);
+    } else if ((ev.type === 'status' || ev.type === 'system_status') && ev.cameras) {
+      camera.status = ev.cameras[camera.id] || null;
+      renderMotionMeter(camera.status);
     }
   });
 
