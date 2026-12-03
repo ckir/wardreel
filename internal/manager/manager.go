@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,6 +129,8 @@ type Manager struct {
 	floorReached atomic.Bool
 
 	opMu sync.Mutex // serializes Start, Stop, AddCamera, EditCamera, RemoveCamera, ReplaceZones, and UpdateSettings
+
+	reconcileMu sync.Mutex // serializes CheckMarker, recovery.Reconcile, and storage state/config transitions
 
 	testRTSPMu sync.Mutex
 
@@ -653,8 +656,13 @@ func validateCameraAndStreams(cam store.Camera, streams []store.Stream) error {
 	default:
 		return fmt.Errorf("manager: invalid motion mode %q", cam.MotionMode)
 	}
-	if cam.BufferSpanSec < 0 || cam.PreTriggerSec < 0 || cam.PostTriggerSec < 0 || cam.MotionStartDelayMs < 0 {
-		return errors.New("manager: timing parameters must not be negative")
+	if math.IsNaN(cam.MotionZonePercent) || math.IsInf(cam.MotionZonePercent, 0) || cam.MotionZonePercent < 0 || cam.MotionZonePercent > 100 {
+		return errors.New("manager: motion zone percent must be between 0 and 100")
+	}
+	if cam.MotionPixelThreshold < 0 || cam.MotionStartDelayMs < 0 || cam.MotionStopQuietMs < 0 ||
+		cam.BufferSpanSec < 0 || cam.BufferBytes < 0 || cam.PreTriggerSec < 0 || cam.PostTriggerSec < 0 ||
+		cam.RetentionMaxAgeSec < 0 || cam.RetentionMaxBytes < 0 || cam.FallbackMaxAgeSec < 0 {
+		return errors.New("manager: numeric settings must not be negative")
 	}
 
 	var hasMain bool
@@ -885,6 +893,14 @@ func (m *Manager) UpdateSettings(ctx context.Context, storageDir string, minFree
 		}
 	}
 
+	var reconcileErr error
+	m.reconcileMu.Lock()
+	if running && (cfg.StorageDir != prevDir || cfg.StorageMarker != prevMarker) {
+		// Mark storage unavailable before switching directory/marker so retentionLoop
+		// cannot operate on an unreconciled folder.
+		m.setStorageState(false, "switching storage directory")
+	}
+
 	m.storageMu.Lock()
 	m.storageDir = cfg.StorageDir
 	m.storageMarker = cfg.StorageMarker
@@ -896,25 +912,23 @@ func (m *Manager) UpdateSettings(ctx context.Context, storageDir string, minFree
 	m.slotBytes = slotBytes
 	m.mu.Unlock()
 
-	if running {
-		var reconcileErr error
-		if cfg.StorageDir != "" && cfg.StorageMarker != "" {
-			if cerr := storage.CheckMarker(cfg.StorageDir, cfg.StorageMarker); cerr != nil {
-				m.setStorageState(false, cerr.Error())
-			} else if cfg.StorageDir != prevDir || cfg.StorageMarker != prevMarker || !m.storageAvailable() {
-				if _, rerr := recovery.Reconcile(ctx, m.store, cfg.StorageDir, cfg.StorageMarker, m.Queue(), m.leases, m.log); rerr != nil {
-					if errors.Is(rerr, storage.ErrMissing) {
-						m.setStorageState(false, rerr.Error())
-					} else {
-						m.setStorageState(false, rerr.Error())
-						reconcileErr = fmt.Errorf("manager: reconcile updated storage: %w", rerr)
-					}
-				} else {
-					m.setStorageState(true, "")
+	if running && cfg.StorageDir != "" && cfg.StorageMarker != "" {
+		if cerr := storage.CheckMarker(cfg.StorageDir, cfg.StorageMarker); cerr != nil {
+			m.setStorageState(false, cerr.Error())
+		} else if cfg.StorageDir != prevDir || cfg.StorageMarker != prevMarker || !m.storageAvailable() {
+			if _, rerr := recovery.Reconcile(ctx, m.store, cfg.StorageDir, cfg.StorageMarker, m.Queue(), m.leases, m.log); rerr != nil {
+				m.setStorageState(false, rerr.Error())
+				if !errors.Is(rerr, storage.ErrMissing) {
+					reconcileErr = fmt.Errorf("manager: reconcile updated storage: %w", rerr)
 				}
+			} else {
+				m.setStorageState(true, "")
 			}
 		}
+	}
+	m.reconcileMu.Unlock()
 
+	if running {
 		if needRestart {
 			cams, streamMap, lerr := m.store.ListCameras(false)
 			if lerr != nil {
@@ -1109,31 +1123,44 @@ func (m *Manager) storageWatchLoop(ctx context.Context) {
 				m.setRunnersStoragePaused(true)
 			}
 		case <-ticker.C:
-			dir, marker := m.storageConfig()
-			if m.storageAvailable() {
-				if err := storage.CheckMarker(dir, marker); err != nil {
-					m.markStorageMissing(err)
-				}
-				continue
+			resumed, err := m.pollStorageOnce(ctx)
+			if err != nil {
+				return
 			}
-			if err := storage.CheckMarker(dir, marker); err != nil {
-				m.setStorageState(false, err.Error())
-				continue
+			if resumed {
+				m.setRunnersStoragePaused(false)
 			}
-			q := m.Queue()
-			if _, err := recovery.Reconcile(ctx, m.store, dir, marker, q, m.leases, m.log); err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				m.setStorageState(false, err.Error())
-				m.log.Warn("storage returned but reconciliation failed; staying paused", "dir", dir, "err", err)
-				continue
-			}
-			m.setStorageState(true, "")
-			m.setRunnersStoragePaused(false)
-			m.log.Info("storage available; resumed recording", "dir", dir)
 		}
 	}
+}
+
+func (m *Manager) pollStorageOnce(ctx context.Context) (resumed bool, ctxErr error) {
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+
+	dir, marker := m.storageConfig()
+	if m.storageAvailable() {
+		if err := storage.CheckMarker(dir, marker); err != nil {
+			m.markStorageMissing(err)
+		}
+		return false, nil
+	}
+	if err := storage.CheckMarker(dir, marker); err != nil {
+		m.setStorageState(false, err.Error())
+		return false, nil
+	}
+	q := m.Queue()
+	if _, err := recovery.Reconcile(ctx, m.store, dir, marker, q, m.leases, m.log); err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		m.setStorageState(false, err.Error())
+		m.log.Warn("storage returned but reconciliation failed; staying paused", "dir", dir, "err", err)
+		return false, nil
+	}
+	m.setStorageState(true, "")
+	m.log.Info("storage available; resumed recording", "dir", dir)
+	return true, nil
 }
 
 func (m *Manager) retentionLoop(ctx context.Context) {

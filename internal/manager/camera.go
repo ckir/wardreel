@@ -490,7 +490,7 @@ func (r *cameraRunner) syncMotionAvailability(log *slog.Logger) {
 
 	if !avail {
 		if wasAvail {
-			r.flushMotion(time.Now(), log)
+			r.flushMotion(time.Now(), log, false)
 		}
 		if err := r.machine.SetMotionAvailable(false, reason); err != nil {
 			log.Warn("failed to update motion unavailability", "reason", reason, "err", err)
@@ -512,17 +512,16 @@ func (r *cameraRunner) flushMotionLocked(now time.Time) []pendingEventStop {
 	var toFinish []pendingEventStop
 	if r.det != nil {
 		flushed := r.det.Flush(now)
-		toFinish = make([]pendingEventStop, 0, len(r.openEventIDs))
+		toFinish = make([]pendingEventStop, 0, len(flushed)+len(r.openEventIDs))
 		for _, ev := range flushed {
-			if id, ok := r.openEventIDs[ev.ZoneName]; ok {
-				toFinish = append(toFinish, pendingEventStop{
-					id:        id,
-					zone:      ev.ZoneName,
-					end:       ev.Time,
-					peakScore: ev.PeakScore,
-				})
-				delete(r.openEventIDs, ev.ZoneName)
-			}
+			id := r.openEventIDs[ev.ZoneName]
+			delete(r.openEventIDs, ev.ZoneName)
+			toFinish = append(toFinish, pendingEventStop{
+				id:        id,
+				zone:      ev.ZoneName,
+				end:       ev.Time,
+				peakScore: ev.PeakScore,
+			})
 		}
 	}
 	for zone, id := range r.openEventIDs {
@@ -537,18 +536,20 @@ func (r *cameraRunner) flushMotionLocked(now time.Time) []pendingEventStop {
 	return toFinish
 }
 
-func (r *cameraRunner) flushMotion(now time.Time, log *slog.Logger) {
+func (r *cameraRunner) flushMotion(now time.Time, log *slog.Logger, emit bool) {
 	r.motionMu.Lock()
 	wasActive := r.motionActive.Load()
 	toFinish := r.flushMotionLocked(now)
 	r.motionMu.Unlock()
 
 	for _, item := range toFinish {
-		if err := r.mgr.store.FinishEvent(item.id, item.end.UTC(), item.peakScore); err != nil {
-			log.Error("failed to finish flushed motion event", "id", item.id, "zone", item.zone, "err", err)
+		if item.id > 0 {
+			if err := r.mgr.store.FinishEvent(item.id, item.end.UTC(), item.peakScore); err != nil {
+				log.Error("failed to finish flushed motion event", "id", item.id, "zone", item.zone, "err", err)
+			}
 		}
 	}
-	if wasActive || len(toFinish) > 0 {
+	if emit && (wasActive || len(toFinish) > 0) {
 		r.emitStatus()
 	}
 }
@@ -1159,7 +1160,7 @@ func (r *cameraRunner) runMotionLoop(
 		r.processMotionFrame(frame, log)
 	}
 
-	r.flushMotion(time.Now(), log)
+	r.flushMotion(time.Now(), log, true)
 }
 
 func (r *cameraRunner) processMotionFrame(frame framesource.Frame, log *slog.Logger) {

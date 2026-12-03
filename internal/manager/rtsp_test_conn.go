@@ -154,14 +154,14 @@ func (m *Manager) TestRTSP(ctx context.Context, rawURL, transport string) (RTSPT
 	}
 	dialURL := store.BuildRTSPURL(cleanURL, username, password)
 
+	if err := ctx.Err(); err != nil {
+		return RTSPTestResult{}, err
+	}
+
 	if !m.testRTSPMu.TryLock() {
 		return RTSPTestResult{}, ErrTestBusy
 	}
 	defer m.testRTSPMu.Unlock()
-
-	if err := ctx.Err(); err != nil {
-		return RTSPTestResult{}, err
-	}
 
 	testTimeout := m.opts.RTSPTestTimeout
 	if testTimeout <= 0 {
@@ -191,6 +191,10 @@ func (m *Manager) TestRTSP(ctx context.Context, rawURL, transport string) (RTSPT
 		},
 	}, sink)
 
+	if err := ctx.Err(); err != nil {
+		return RTSPTestResult{}, err
+	}
+
 	params, audio, audioWarn, hasFrame, hasBFrames := sink.snapshot()
 	if hasFrame && params.Complete() {
 		w, h, _ := parseSPSDimensions(params)
@@ -213,10 +217,6 @@ func (m *Manager) TestRTSP(ctx context.Context, rawURL, transport string) (RTSPT
 			HasBFrames: hasBFrames,
 			Warnings:   warnings,
 		}, nil
-	}
-
-	if ctx.Err() != nil {
-		return RTSPTestResult{}, ctx.Err()
 	}
 	if errors.Is(err, context.DeadlineExceeded) || timeoutCtx.Err() != nil {
 		return RTSPTestResult{}, fmt.Errorf("manager: RTSP test timed out after %s: %w", testTimeout, context.DeadlineExceeded)

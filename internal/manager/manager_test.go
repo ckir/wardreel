@@ -2090,10 +2090,17 @@ func TestManagerLiveAPIZonesSettingsAndTestRTSP(t *testing.T) {
 			{{Name: "", PointsJSON: `[[0,0],[1,0],[1,1]]`, Mode: "include"}},
 			{{Name: "z1", PointsJSON: `[[0,0],[1,0],[1,1]]`, Mode: "bogus"}},
 			{{Name: "z1", PointsJSON: `[[0,0],[1,1]]`, Mode: "include"}},
+			{
+				{Name: "dup", PointsJSON: `[[0,0],[1,0],[1,1]]`, Mode: "include"},
+				{Name: "dup", PointsJSON: `[[0,0],[0,1],[1,1]]`, Mode: "include"},
+			},
 		} {
 			if err := mgr.ReplaceZones(context.Background(), "cam-dyn", badZones); err == nil {
 				t.Fatalf("ReplaceZones accepted invalid zone set %+v", badZones)
 			}
+		}
+		if err := mgr.ReplaceZones(context.Background(), "missing-cam", initZones); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("ReplaceZones(missing-cam) = %v, want store.ErrNotFound", err)
 		}
 		kept, err := st.ListZones("cam-dyn")
 		if err != nil || len(kept) != 1 || kept[0].Name != "initial" {
@@ -2151,19 +2158,60 @@ func TestManagerLiveAPIZonesSettingsAndTestRTSP(t *testing.T) {
 			t.Fatalf("CheckMarker after UpdateSettings: %v", err)
 		}
 
-		// Verify SSE status events arrived cleanly even with slowCh unread.
-		var sawCamStatus bool
-		for !sawCamStatus {
+		// Verify EditCamera validation and disabling stops runner.
+		if err := mgr.EditCamera(context.Background(), store.Camera{
+			ID:                "cam-dyn",
+			Enabled:           true,
+			MotionZonePercent: 150,
+		}, []store.Stream{{Role: "main", RTSPURL: srv.URL(), Transport: "tcp"}}); err == nil {
+			t.Fatal("EditCamera accepted MotionZonePercent > 100")
+		}
+		if err := mgr.EditCamera(context.Background(), store.Camera{
+			ID:                "cam-dyn",
+			Enabled:           true,
+			MotionZonePercent: math.NaN(),
+		}, []store.Stream{{Role: "main", RTSPURL: srv.URL(), Transport: "tcp"}}); err == nil {
+			t.Fatal("EditCamera accepted NaN MotionZonePercent")
+		}
+		if err := mgr.EditCamera(context.Background(), store.Camera{
+			ID:                   "cam-dyn",
+			Enabled:              true,
+			MotionPixelThreshold: -1,
+		}, []store.Stream{{Role: "main", RTSPURL: srv.URL(), Transport: "tcp"}}); err == nil {
+			t.Fatal("EditCamera accepted negative MotionPixelThreshold")
+		}
+		if err := mgr.EditCamera(context.Background(), store.Camera{
+			ID:      "cam-dyn",
+			Enabled: false,
+		}, []store.Stream{{Role: "main", RTSPURL: srv.URL(), Transport: "tcp"}}); err != nil {
+			t.Fatalf("EditCamera disable: %v", err)
+		}
+		if buf, ok := mgr.MainBuffer("cam-dyn"); ok || buf != nil {
+			t.Fatalf("MainBuffer after EditCamera disable = (%v, %v), want (nil, false)", buf, ok)
+		}
+
+		// Verify SSE status events arrived cleanly even with >64 overflow on unread slowCh.
+		for i := 0; i < 80; i++ {
+			mgr.emitSystemStatus()
+		}
+		var sawCamStatus, sawSystemStatus bool
+		deadline := time.After(2 * time.Second)
+		for !(sawCamStatus && sawSystemStatus) {
 			select {
 			case ev := <-evCh:
 				if ev.Type == "camera_status" && ev.CameraID == "cam-dyn" && ev.Status != nil {
 					sawCamStatus = true
 				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("timed out waiting for SSE StatusEvent on evCh")
+				if ev.Type == "system_status" {
+					sawSystemStatus = true
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for SSE events (cam=%v sys=%v)", sawCamStatus, sawSystemStatus)
 			}
 		}
-		_ = slowCh
+		if len(slowCh) != cap(slowCh) {
+			t.Fatalf("slowCh len = %d, want full buffer %d after overflow", len(slowCh), cap(slowCh))
+		}
 		evCancel()
 		evCancel() // idempotent
 	})
@@ -2376,19 +2424,31 @@ func TestManagerLiveAPIZonesSettingsAndTestRTSP(t *testing.T) {
 			t.Fatalf("silent listen: %v", err)
 		}
 		defer silentLn.Close()
-		accepted := make(chan struct{})
+		var (
+			connsMu sync.Mutex
+			conns   []net.Conn
+		)
+		t.Cleanup(func() {
+			connsMu.Lock()
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			connsMu.Unlock()
+		})
+		accepted := make(chan net.Conn, 8)
 		go func() {
 			for {
 				c, aerr := silentLn.Accept()
 				if aerr != nil {
 					return
 				}
+				connsMu.Lock()
+				conns = append(conns, c)
+				connsMu.Unlock()
 				select {
-				case <-accepted:
+				case accepted <- c:
 				default:
-					close(accepted)
 				}
-				t.Cleanup(func() { _ = c.Close() })
 			}
 		}()
 
@@ -2416,6 +2476,43 @@ func TestManagerLiveAPIZonesSettingsAndTestRTSP(t *testing.T) {
 		}
 		if elapsed > 3*time.Second {
 			t.Fatalf("TestRTSP timeout took %s, expected ~350ms", elapsed)
+		}
+
+		// 7. Caller cancellation: pre-cancelled and mid-connection, releasing lock cleanly.
+		preCtx, preCancel := context.WithCancel(context.Background())
+		preCancel()
+		if _, err := mgr.TestRTSP(preCtx, srv.URL(), "tcp"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("TestRTSP with pre-cancelled ctx = %v, want context.Canceled", err)
+		}
+
+		midCtx, midCancel := context.WithCancel(context.Background())
+		midErrCh := make(chan error, 1)
+		go func() {
+			_, terr := mgr.TestRTSP(midCtx, "rtsp://"+silentLn.Addr().String()+"/cancel", "tcp")
+			midErrCh <- terr
+		}()
+		select {
+		case <-accepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("silent listener did not accept mid-cancel TestRTSP connection")
+		}
+		midCancel()
+		select {
+		case midErr := <-midErrCh:
+			if !errors.Is(midErr, context.Canceled) {
+				t.Fatalf("TestRTSP mid-cancelled = %v, want context.Canceled", midErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("TestRTSP did not return promptly on caller cancellation")
+		}
+
+		// Subsequent TestRTSP succeeds (single-flight lock released cleanly).
+		afterRes, err := mgr.TestRTSP(context.Background(), srv.URL(), "tcp")
+		if err != nil {
+			t.Fatalf("TestRTSP after caller cancellations: %v", err)
+		}
+		if afterRes.Codec != "h264" || afterRes.Width != 320 || afterRes.Height != 180 {
+			t.Fatalf("TestRTSP after cancellation = %+v, want h264 320x180", afterRes)
 		}
 	})
 }
