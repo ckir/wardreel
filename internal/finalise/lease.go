@@ -94,6 +94,15 @@ func (m *LeaseManager) IsFinalising(path string) bool {
 	return ok && e.finalising
 }
 
+// IsDeleting reports whether path currently holds an active deletion lease.
+func (m *LeaseManager) IsDeleting(path string) bool {
+	key := filepath.Clean(path)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.entries[key]
+	return ok && e.deleting
+}
+
 // AcquireServe acquires a shared reader lease for serving path over HTTP.
 // It returns ErrBusy if the segment is being finalised, on the recovery list,
 // or being deleted. The returned release function is idempotent.

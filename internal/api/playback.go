@@ -43,8 +43,8 @@ type timelineResponse struct {
 
 func (s *Server) handleCameraTimeline(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	cam, _, err := s.store.GetCamera(id)
-	if errors.Is(err, store.ErrNotFound) || (err == nil && cam.Removed) {
+	_, _, err := s.store.GetCamera(id)
+	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "camera not found")
 		return
 	}
@@ -171,7 +171,8 @@ func (s *Server) handleGetSegment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if leases := s.mgr.Leases(); leases != nil {
+	leases := s.mgr.Leases()
+	if leases != nil {
 		release, err := leases.AcquireServe(seg.Path)
 		if err != nil {
 			if errors.Is(err, finalise.ErrBusy) {
@@ -202,28 +203,34 @@ func (s *Server) handleGetSegment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if seg.State == segment.Unfinalised {
-		if err := segment.ValidateOpenHead(seg.Path); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				writeError(w, http.StatusNotFound, "segment not found")
-				return
-			}
-			writeError(w, http.StatusConflict, "segment is not playable")
-			return
-		}
-	}
-
 	f, err := segment.OpenForRead(seg.Path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeError(w, http.StatusNotFound, "segment not found")
 			return
 		}
+		if errors.Is(err, os.ErrPermission) {
+			if leases != nil && leases.IsDeleting(seg.Path) {
+				writeError(w, http.StatusNotFound, "segment not found")
+				return
+			}
+			if _, dbErr := s.store.GetSegmentByID(segID); errors.Is(dbErr, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "segment not found")
+				return
+			}
+		}
 		s.log.Error("open segment failed", "segment_id", segID, "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to open segment")
 		return
 	}
 	defer f.Close()
+
+	if seg.State == segment.Unfinalised {
+		if err := segment.ValidateOpenHeadFile(f); err != nil {
+			writeError(w, http.StatusConflict, "segment is not playable")
+			return
+		}
+	}
 
 	fi, err := f.Stat()
 	if err != nil {

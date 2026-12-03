@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -269,6 +272,61 @@ func TestAPITimelineAndSegmentPlayback(t *testing.T) {
 		t.Fatalf("InsertSegment(out-of-range): %v", err)
 	}
 
+	missingClosedSegID, err := env.st.InsertSegment(store.Segment{
+		CameraID:      "cam-play",
+		Path:          filepath.Join(env.storageDir, "missing-closed.mp4"),
+		Start:         base.Add(-3 * time.Hour),
+		Duration:      10 * time.Second,
+		DurationKnown: true,
+		Bytes:         123,
+		State:         segment.Closed,
+	})
+	if err != nil {
+		t.Fatalf("InsertSegment(missing-closed): %v", err)
+	}
+
+	missingUnfinSegID, err := env.st.InsertSegment(store.Segment{
+		CameraID:      "cam-play",
+		Path:          filepath.Join(env.storageDir, "missing-unfin.mp4"),
+		Start:         base.Add(-4 * time.Hour),
+		DurationKnown: false,
+		Bytes:         123,
+		State:         segment.Unfinalised,
+	})
+	if err != nil {
+		t.Fatalf("InsertSegment(missing-unfin): %v", err)
+	}
+
+	// Soft-removed camera recordings & events (Spec 6.3), including sub-second timestamp.
+	removedSegPath := filepath.Join(env.storageDir, "removed-cam.mp4")
+	if err := os.WriteFile(removedSegPath, closedBytes, 0o644); err != nil {
+		t.Fatalf("WriteFile(removed-cam): %v", err)
+	}
+	removedSegStart := base.Add(15*time.Minute + 250*time.Millisecond)
+	removedSegID, err := env.st.InsertSegment(store.Segment{
+		CameraID:      "cam-removed",
+		Path:          removedSegPath,
+		Start:         removedSegStart,
+		Duration:      closedInfo.Duration,
+		DurationKnown: true,
+		Bytes:         int64(len(closedBytes)),
+		State:         segment.Closed,
+	})
+	if err != nil {
+		t.Fatalf("InsertSegment(cam-removed): %v", err)
+	}
+	removedEvID, err := env.st.InsertEvent(store.Event{
+		CameraID:  "cam-removed",
+		ZoneName:  "gate",
+		Start:     base.Add(16 * time.Minute),
+		End:       base.Add(16*time.Minute + 5*time.Second),
+		HasEnd:    true,
+		PeakScore: 0.77,
+	})
+	if err != nil {
+		t.Fatalf("InsertEvent(cam-removed): %v", err)
+	}
+
 	ev1ID, err := env.st.InsertEvent(store.Event{
 		CameraID:  "cam-play",
 		ZoneName:  "driveway",
@@ -301,6 +359,49 @@ func TestAPITimelineAndSegmentPlayback(t *testing.T) {
 		t.Fatalf("InsertEvent(old): %v", err)
 	}
 
+	// GET /api/v1/cameras include_removed validation & soft-removed visibility.
+	for _, tc := range []struct {
+		name      string
+		query     string
+		wantIDs   []string
+		wantFlags map[string]bool
+	}{
+		{"default", "", []string{"cam-play"}, map[string]bool{"cam-play": false}},
+		{"empty", "?include_removed=", []string{"cam-play"}, map[string]bool{"cam-play": false}},
+		{"false", "?include_removed=false", []string{"cam-play"}, map[string]bool{"cam-play": false}},
+		{"true", "?include_removed=true", []string{"cam-play", "cam-removed"}, map[string]bool{"cam-play": false, "cam-removed": true}},
+	} {
+		r, b := doJSON(t, client, http.MethodGet, env.ts.URL+"/api/v1/cameras"+tc.query, nil, nil)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("GET /cameras%s = %d, want 200; body=%s", tc.query, r.StatusCode, b)
+		}
+		var cams []struct {
+			ID      string `json:"id"`
+			Removed bool   `json:"removed"`
+		}
+		if err := json.Unmarshal(b, &cams); err != nil {
+			t.Fatalf("unmarshal GET /cameras%s: %v", tc.query, err)
+		}
+		if len(cams) != len(tc.wantIDs) {
+			t.Fatalf("GET /cameras%s count = %d, want %d; body=%s", tc.query, len(cams), len(tc.wantIDs), b)
+		}
+		for i, wantID := range tc.wantIDs {
+			if cams[i].ID != wantID || cams[i].Removed != tc.wantFlags[wantID] {
+				t.Fatalf("GET /cameras%s[%d] = %+v, want id=%s removed=%v", tc.query, i, cams[i], wantID, tc.wantFlags[wantID])
+			}
+		}
+	}
+	for _, badQuery := range []string{"?include_removed=bogus", "?include_removed=1", "?include_removed=true&include_removed=false"} {
+		r, b := doJSON(t, client, http.MethodGet, env.ts.URL+"/api/v1/cameras"+badQuery, nil, nil)
+		if r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("GET /cameras%s = %d, want 400; body=%s", badQuery, r.StatusCode, b)
+		}
+	}
+	// Active camera endpoints must still return 404 for soft-removed cameras.
+	if r, _ := doJSON(t, client, http.MethodGet, env.ts.URL+"/api/v1/cameras/cam-removed", nil, nil); r.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /cameras/cam-removed = %d, want 404", r.StatusCode)
+	}
+
 	// Timeline validation failures.
 	validFrom := url.QueryEscape(base.Format(time.RFC3339))
 	validTo := url.QueryEscape(base.Add(time.Hour).Format(time.RFC3339))
@@ -310,7 +411,6 @@ func TestAPITimelineAndSegmentPlayback(t *testing.T) {
 		status int
 	}{
 		{"unknown_camera", env.ts.URL + "/api/v1/cameras/cam-missing/timeline?from=" + validFrom + "&to=" + validTo, http.StatusNotFound},
-		{"removed_camera", env.ts.URL + "/api/v1/cameras/cam-removed/timeline?from=" + validFrom + "&to=" + validTo, http.StatusNotFound},
 		{"missing_from", env.ts.URL + "/api/v1/cameras/cam-play/timeline?to=" + validTo, http.StatusBadRequest},
 		{"missing_to", env.ts.URL + "/api/v1/cameras/cam-play/timeline?from=" + validFrom, http.StatusBadRequest},
 		{"bad_from", env.ts.URL + "/api/v1/cameras/cam-play/timeline?from=not-a-time&to=" + validTo, http.StatusBadRequest},
@@ -399,6 +499,26 @@ func TestAPITimelineAndSegmentPlayback(t *testing.T) {
 	}
 	assertUTCRFC3339(t, tl.Events[1].StartUTC)
 
+	// Soft-removed camera timeline remains queryable (Spec 6.3) and preserves sub-second UTC timestamps.
+	removedTLURL := fmt.Sprintf("%s/api/v1/cameras/cam-removed/timeline?from=%s&to=%s", env.ts.URL, validFrom, validTo)
+	resp, body = doJSON(t, client, http.MethodGet, removedTLURL, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET removed camera timeline = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	var removedTL timelineResponsePayload
+	if err := json.Unmarshal(body, &removedTL); err != nil {
+		t.Fatalf("unmarshal removed camera timeline: %v", err)
+	}
+	if len(removedTL.Segments) != 1 || removedTL.Segments[0].ID != removedSegID {
+		t.Fatalf("removed camera segments = %+v, want [%d]", removedTL.Segments, removedSegID)
+	}
+	if wantStart := removedSegStart.UTC().Format(time.RFC3339Nano); removedTL.Segments[0].StartUTC != wantStart {
+		t.Fatalf("removed segment StartUTC = %q, want %q", removedTL.Segments[0].StartUTC, wantStart)
+	}
+	if len(removedTL.Events) != 1 || removedTL.Events[0].ID != removedEvID || removedTL.Events[0].ZoneName != "gate" {
+		t.Fatalf("removed camera events = %+v, want [%d]", removedTL.Events, removedEvID)
+	}
+
 	// Segment playback error cases.
 	for _, tc := range []struct {
 		name   string
@@ -410,6 +530,8 @@ func TestAPITimelineAndSegmentPlayback(t *testing.T) {
 		{"negative_id", "/api/v1/segments/-3", http.StatusBadRequest},
 		{"missing_id", "/api/v1/segments/999999", http.StatusNotFound},
 		{"open_segment", fmt.Sprintf("/api/v1/segments/%d", openSegID), http.StatusNotFound},
+		{"missing_file_closed", fmt.Sprintf("/api/v1/segments/%d", missingClosedSegID), http.StatusNotFound},
+		{"missing_file_unfinalised", fmt.Sprintf("/api/v1/segments/%d", missingUnfinSegID), http.StatusNotFound},
 		{"damaged_segment", fmt.Sprintf("/api/v1/segments/%d", damagedSegID), http.StatusConflict},
 		{"bad_open_head_unfinalised", fmt.Sprintf("/api/v1/segments/%d", badHeadSegID), http.StatusConflict},
 	} {
@@ -492,6 +614,95 @@ func TestAPITimelineAndSegmentPlayback(t *testing.T) {
 	if !bytes.Equal(body, closedBytes[:128]) {
 		t.Fatalf("range 0-127 body mismatch")
 	}
+
+	// If-None-Match with matching strong ETag -> 304 Not Modified.
+	resp, body = doJSON(t, client, http.MethodGet, fmt.Sprintf("%s/api/v1/segments/%d", env.ts.URL, closedSegID), nil, map[string]string{
+		"If-None-Match": wantClosedETag,
+	})
+	if resp.StatusCode != http.StatusNotModified {
+		t.Fatalf("If-None-Match status = %d, want 304; body=%s", resp.StatusCode, body)
+	}
+	if len(body) != 0 {
+		t.Fatalf("If-None-Match body = %d bytes, want 0", len(body))
+	}
+
+	// HEAD /api/v1/segments/{id} -> 200 OK with headers and empty body.
+	resp, body = doJSON(t, client, http.MethodHead, fmt.Sprintf("%s/api/v1/segments/%d", env.ts.URL, closedSegID), nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD segment status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "video/mp4" {
+		t.Fatalf("HEAD Content-Type = %q, want video/mp4", ct)
+	}
+	if etag := resp.Header.Get("ETag"); etag != wantClosedETag {
+		t.Fatalf("HEAD ETag = %q, want %q", etag, wantClosedETag)
+	}
+	if cl := resp.Header.Get("Content-Length"); cl != fmt.Sprintf("%d", len(closedBytes)) {
+		t.Fatalf("HEAD Content-Length = %q, want %d", cl, len(closedBytes))
+	}
+	if len(body) != 0 {
+		t.Fatalf("HEAD body = %d bytes, want 0", len(body))
+	}
+
+	// Out-of-bounds Range -> 416 Requested Range Not Satisfiable.
+	resp, _ = doJSON(t, client, http.MethodGet, fmt.Sprintf("%s/api/v1/segments/%d", env.ts.URL, closedSegID), nil, map[string]string{
+		"Range": fmt.Sprintf("bytes=%d-", len(closedBytes)+100),
+	})
+	if resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("out-of-bounds Range status = %d, want 416", resp.StatusCode)
+	}
+	if cr := resp.Header.Get("Content-Range"); cr != fmt.Sprintf("bytes */%d", len(closedBytes)) {
+		t.Fatalf("416 Content-Range = %q, want bytes */%d", cr, len(closedBytes))
+	}
+}
+
+type segmentStreamGate struct {
+	next       http.Handler
+	targetPath string
+
+	once         sync.Once
+	chunkWritten chan struct{}
+	unblock      chan struct{}
+}
+
+func (g *segmentStreamGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Path == g.targetPath {
+		claimed := false
+		g.once.Do(func() { claimed = true })
+		if claimed {
+			gw := &gatedResponseWriter{
+				ResponseWriter: w,
+				chunkWritten:   g.chunkWritten,
+				unblock:        g.unblock,
+			}
+			g.next.ServeHTTP(gw, r)
+			return
+		}
+	}
+	g.next.ServeHTTP(w, r)
+}
+
+type gatedResponseWriter struct {
+	http.ResponseWriter
+	chunkWritten chan struct{}
+	unblock      chan struct{}
+	gatedOnce    sync.Once
+}
+
+func (w *gatedResponseWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	w.gatedOnce.Do(func() {
+		if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+			fl.Flush()
+		}
+		close(w.chunkWritten)
+		<-w.unblock
+	})
+	return n, err
+}
+
+func (w *gatedResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func TestAPIPlaybackAcrossFinaliseAndWindowsDelete(t *testing.T) {
@@ -499,7 +710,7 @@ func TestAPIPlaybackAcrossFinaliseAndWindowsDelete(t *testing.T) {
 	insertPlaybackTestCamera(t, env.st, "cam-ifrange", false)
 	client := setupAndLoginClient(t, env)
 
-	// Part 1: If-Range across finalise/rewrite.
+	// Part 1a: If-Range across Finalise.
 	segPath, openBytes, rec, info := makeTestSegmentFiles(t, env.storageDir, "cam-ifrange")
 	if len(openBytes) < 300 {
 		t.Fatalf("expected test segment >= 300 bytes, got %d", len(openBytes))
@@ -573,7 +784,67 @@ func TestAPIPlaybackAcrossFinaliseAndWindowsDelete(t *testing.T) {
 		t.Fatal("matching If-Range bytes mismatch")
 	}
 
-	// Part 2: Delete-while-reading on Windows (~4 MiB closed segment).
+	// Part 1b: If-Range mismatch across segment.Rewrite.
+	rewPath, rewOpenBytes, rewRec, rewInfo := makeTestSegmentFiles(t, env.storageDir, "cam-ifrange")
+	rewSegID, err := env.st.InsertSegment(store.Segment{
+		CameraID:      "cam-ifrange",
+		Path:          rewPath,
+		Start:         rewInfo.Start.Add(2 * time.Minute),
+		DurationKnown: false,
+		Bytes:         int64(len(rewOpenBytes)),
+		State:         segment.Unfinalised,
+	})
+	if err != nil {
+		t.Fatalf("InsertSegment(rewrite): %v", err)
+	}
+	rewURL := fmt.Sprintf("%s/api/v1/segments/%d", env.ts.URL, rewSegID)
+
+	respR1, bodyR1 := doJSON(t, client, http.MethodGet, rewURL, nil, map[string]string{
+		"Range": "bytes=0-127",
+	})
+	if respR1.StatusCode != http.StatusPartialContent {
+		t.Fatalf("rewrite range 1 status = %d, want 206; body=%s", respR1.StatusCode, bodyR1)
+	}
+	rewETag1 := respR1.Header.Get("ETag")
+	if rewETag1 == "" || strings.HasPrefix(rewETag1, "W/") {
+		t.Fatalf("expected strong ETag before rewrite, got %q", rewETag1)
+	}
+
+	if err := segment.Rewrite(context.Background(), rewPath, rewRec, nil); err != nil {
+		t.Fatalf("segment.Rewrite: %v", err)
+	}
+	rewClosedBytes, err := os.ReadFile(rewPath)
+	if err != nil {
+		t.Fatalf("ReadFile after rewrite: %v", err)
+	}
+	if err := env.st.UpdateSegment(rewPath, segment.Closed, rewInfo.Duration, true, int64(len(rewClosedBytes)), false); err != nil {
+		t.Fatalf("UpdateSegment(rewrite): %v", err)
+	}
+
+	respR2, bodyR2 := doJSON(t, client, http.MethodGet, rewURL, nil, map[string]string{
+		"Range":    "bytes=128-255",
+		"If-Range": rewETag1,
+	})
+	if respR2.StatusCode != http.StatusOK {
+		t.Fatalf("stale If-Range after Rewrite = %d, want 200; body=%s", respR2.StatusCode, bodyR2)
+	}
+	rewETag2 := respR2.Header.Get("ETag")
+	if rewETag2 == "" || rewETag2 == rewETag1 || strings.HasPrefix(rewETag2, "W/") {
+		t.Fatalf("expected distinct strong ETag after Rewrite, got %q (old %q)", rewETag2, rewETag1)
+	}
+	if !bytes.Equal(bodyR2, rewClosedBytes) {
+		t.Fatalf("stale If-Range after Rewrite body mismatch: got %d, want %d", len(bodyR2), len(rewClosedBytes))
+	}
+	respR3, bodyR3 := doJSON(t, client, http.MethodGet, rewURL, nil, map[string]string{
+		"Range":    "bytes=128-255",
+		"If-Range": rewETag2,
+	})
+	if respR3.StatusCode != http.StatusPartialContent || !bytes.Equal(bodyR3, rewClosedBytes[128:256]) {
+		t.Fatalf("matching If-Range after Rewrite = %d (len=%d), want 206", respR3.StatusCode, len(bodyR3))
+	}
+
+	// Part 2: Deterministic delete-while-reading on Windows (~4 MiB closed segment)
+	// plus concurrent second GET returning 404 while the open handle is held post-os.Remove.
 	const bigSize = 4 * 1024 * 1024
 	bigPayload := make([]byte, bigSize)
 	for i := range bigPayload {
@@ -596,7 +867,22 @@ func TestAPIPlaybackAcrossFinaliseAndWindowsDelete(t *testing.T) {
 		t.Fatalf("InsertSegment(big): %v", err)
 	}
 
-	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/v1/segments/%d", env.ts.URL, bigSegID), nil)
+	bigPathRoute := fmt.Sprintf("/api/v1/segments/%d", bigSegID)
+	gate := &segmentStreamGate{
+		next:         env.srv,
+		targetPath:   bigPathRoute,
+		chunkWritten: make(chan struct{}),
+		unblock:      make(chan struct{}),
+	}
+	gatedTS := httptest.NewServer(gate)
+	defer gatedTS.Close()
+
+	var unblockOnce sync.Once
+	releaseGate := func() { unblockOnce.Do(func() { close(gate.unblock) }) }
+	defer releaseGate()
+
+	gatedURL := gatedTS.URL + bigPathRoute
+	req, err := http.NewRequest(http.MethodGet, gatedURL, nil)
 	if err != nil {
 		t.Fatalf("NewRequest(big): %v", err)
 	}
@@ -609,6 +895,12 @@ func TestAPIPlaybackAcrossFinaliseAndWindowsDelete(t *testing.T) {
 		t.Fatalf("GET big status = %d, want 200", streamResp.StatusCode)
 	}
 
+	select {
+	case <-gate.chunkWritten:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first chunk to be written by ServeContent")
+	}
+
 	head := make([]byte, 4096)
 	if _, err := io.ReadFull(streamResp.Body, head); err != nil {
 		t.Fatalf("ReadFull(first 4KiB): %v", err)
@@ -617,11 +909,38 @@ func TestAPIPlaybackAcrossFinaliseAndWindowsDelete(t *testing.T) {
 		t.Fatal("first 4KiB mismatch")
 	}
 
-	// Delete file while HTTP response stream still has it open.
+	// Delete file while ServeContent is blocked holding the open file handle.
+	relDel, err := env.mgr.Leases().BeginDelete(context.Background(), bigPath)
+	if err != nil {
+		t.Fatalf("BeginDelete while ServeContent open: %v", err)
+	}
 	if err := os.Remove(bigPath); err != nil {
+		relDel()
 		t.Fatalf("os.Remove while HTTP stream open: %v", err)
 	}
+	// Verify OpenForRead sees DELETE_PENDING (ErrPermission on Windows) or ErrNotExist (Unix) while handle is open.
+	if fProbe, probeErr := segment.OpenForRead(bigPath); probeErr == nil {
+		_ = fProbe.Close()
+		relDel()
+		t.Fatalf("OpenForRead(%q) succeeded post-os.Remove while open handle held", bigPath)
+	} else if !errors.Is(probeErr, os.ErrPermission) && !errors.Is(probeErr, os.ErrNotExist) {
+		relDel()
+		t.Fatalf("OpenForRead(%q) post-os.Remove err = %v, want ErrPermission or ErrNotExist", bigPath, probeErr)
+	}
+	if err := env.st.DeleteSegmentByPath(bigPath); err != nil {
+		relDel()
+		t.Fatalf("DeleteSegmentByPath: %v", err)
+	}
+	relDel()
 
+	// While the open handle is still held post-os.Remove, a second concurrent GET must return 404 (not 500/409).
+	respConcurrent, bodyConcurrent := doJSON(t, client, http.MethodGet, gatedURL, nil, nil)
+	if respConcurrent.StatusCode != http.StatusNotFound {
+		t.Fatalf("concurrent GET post-os.Remove status = %d, want 404; body=%s", respConcurrent.StatusCode, bodyConcurrent)
+	}
+
+	// Unblock ServeContent and verify the open reader finishes receiving all remaining bytes intact.
+	releaseGate()
 	rest, err := io.ReadAll(streamResp.Body)
 	if err != nil {
 		t.Fatalf("ReadAll(remaining): %v", err)

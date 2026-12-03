@@ -1164,3 +1164,36 @@ func TestQueueIsPendingAndActiveFinalisePath(t *testing.T) {
 		return !ok && !q.IsPending(pBg) && !q.Leases().IsFinalising(pBg)
 	})
 }
+
+func TestLeaseIsDeleting(t *testing.T) {
+	lm := NewLeaseManager()
+	p := filepath.Join(t.TempDir(), "seg.mp4")
+
+	if lm.IsDeleting(p) {
+		t.Fatalf("IsDeleting = true on idle path, want false")
+	}
+
+	relDel, err := lm.BeginDelete(context.Background(), p)
+	if err != nil {
+		t.Fatalf("BeginDelete: %v", err)
+	}
+	if !lm.IsDeleting(p) {
+		t.Fatalf("IsDeleting = false during BeginDelete, want true")
+	}
+	relDel()
+	if lm.IsDeleting(p) {
+		t.Fatalf("IsDeleting = true after BeginDelete release, want false")
+	}
+
+	relTry, ok := lm.TryBeginDelete(p)
+	if !ok {
+		t.Fatalf("TryBeginDelete = false, want true")
+	}
+	if !lm.IsDeleting(p) {
+		t.Fatalf("IsDeleting = false during TryBeginDelete, want true")
+	}
+	relTry()
+	if lm.IsDeleting(p) {
+		t.Fatalf("IsDeleting = true after TryBeginDelete release, want false")
+	}
+}

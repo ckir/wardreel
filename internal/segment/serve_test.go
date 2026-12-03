@@ -185,3 +185,51 @@ func TestOpenForReadAllowsDeleteWhileOpen(t *testing.T) {
 	}
 	closed = true
 }
+
+func TestValidateOpenHeadFilePreservesOffset(t *testing.T) {
+	openPath, openBytes, rec, _ := written(t)
+	f, err := OpenForRead(openPath)
+	if err != nil {
+		t.Fatalf("OpenForRead: %v", err)
+	}
+	defer f.Close()
+
+	const wantOffset = int64(17)
+	if _, err := f.Seek(wantOffset, io.SeekStart); err != nil {
+		t.Fatalf("Seek(%d): %v", wantOffset, err)
+	}
+	if err := ValidateOpenHeadFile(f); err != nil {
+		t.Fatalf("ValidateOpenHeadFile(open): %v", err)
+	}
+	gotOffset, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		t.Fatalf("Seek(SeekCurrent): %v", err)
+	}
+	if gotOffset != wantOffset {
+		t.Fatalf("file offset after ValidateOpenHeadFile = %d, want %d", gotOffset, wantOffset)
+	}
+	rest, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatalf("ReadAll from offset: %v", err)
+	}
+	if !bytes.Equal(rest, openBytes[wantOffset:]) {
+		t.Fatalf("remaining bytes mismatch after ValidateOpenHeadFile")
+	}
+
+	// Finalised file opened as *os.File must fail ValidateOpenHeadFile.
+	finPath := filepath.Join(t.TempDir(), "finalised.mp4")
+	if err := os.WriteFile(finPath, openBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Finalise(finPath, rec); err != nil {
+		t.Fatal(err)
+	}
+	ff, err := OpenForRead(finPath)
+	if err != nil {
+		t.Fatalf("OpenForRead(finalised): %v", err)
+	}
+	defer ff.Close()
+	if err := ValidateOpenHeadFile(ff); err == nil {
+		t.Fatal("ValidateOpenHeadFile(finalised) = nil, want error")
+	}
+}

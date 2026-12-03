@@ -76,6 +76,7 @@ type CameraView struct {
 	PostTriggerSec       int               `json:"post_trigger_sec"`
 	BufferSpanSec        int               `json:"buffer_span_sec"`
 	BufferBytes          int64             `json:"buffer_bytes"`
+	Removed              bool              `json:"removed"`
 	CreatedAt            string            `json:"created_at"`
 	UpdatedAt            string            `json:"updated_at"`
 	Streams              []StreamView      `json:"streams"`
@@ -210,6 +211,7 @@ func toCameraView(cam store.Camera, streams []store.Stream, st *manager.CameraSt
 		PostTriggerSec:       cam.PostTriggerSec,
 		BufferSpanSec:        cam.BufferSpanSec,
 		BufferBytes:          cam.BufferBytes,
+		Removed:              cam.Removed,
 		CreatedAt:            formatTimeUTC(cam.CreatedAt),
 		UpdatedAt:            formatTimeUTC(cam.UpdatedAt),
 		Streams:              streamViews,
@@ -314,8 +316,32 @@ func cameraStatusFrom(sysStatus manager.SystemStatus, id string) *manager.Camera
 	return &cs
 }
 
-func (s *Server) handleListCameras(w http.ResponseWriter, _ *http.Request) {
-	cams, streamMap, err := s.store.ListCameras(false)
+func parseBoolQueryParam(w http.ResponseWriter, r *http.Request, name string) (bool, bool) {
+	vals := r.URL.Query()[name]
+	if len(vals) > 1 {
+		writeError(w, http.StatusBadRequest, "duplicate "+name+" parameter")
+		return false, false
+	}
+	if len(vals) == 1 {
+		switch vals[0] {
+		case "", "false":
+			return false, true
+		case "true":
+			return true, true
+		default:
+			writeError(w, http.StatusBadRequest, name+" must be true or false")
+			return false, false
+		}
+	}
+	return false, true
+}
+
+func (s *Server) handleListCameras(w http.ResponseWriter, r *http.Request) {
+	includeRemoved, ok := parseBoolQueryParam(w, r, "include_removed")
+	if !ok {
+		return
+	}
+	cams, streamMap, err := s.store.ListCameras(includeRemoved)
 	if err != nil {
 		s.log.Error("list cameras failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to list cameras")
@@ -464,22 +490,9 @@ func (s *Server) handleDeleteCamera(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	vals := r.URL.Query()["delete_recordings"]
-	if len(vals) > 1 {
-		writeError(w, http.StatusBadRequest, "duplicate delete_recordings parameter")
+	deleteRecordings, ok := parseBoolQueryParam(w, r, "delete_recordings")
+	if !ok {
 		return
-	}
-	var deleteRecordings bool
-	if len(vals) == 1 {
-		switch vals[0] {
-		case "", "false":
-			deleteRecordings = false
-		case "true":
-			deleteRecordings = true
-		default:
-			writeError(w, http.StatusBadRequest, "delete_recordings must be true or false")
-			return
-		}
 	}
 
 	if err := s.mgr.RemoveCamera(r.Context(), id, deleteRecordings); err != nil {

@@ -22,10 +22,17 @@ func ValidateOpenHead(path string) error {
 		return err
 	}
 	defer f.Close()
+	return ValidateOpenHeadFile(f)
+}
 
+// ValidateOpenHeadFile checks that f begins with the open segment layout
+// created by Writer.open() up to and including the 16-byte free box and a
+// following moov box that fits within the file (spec sections 6.5 and 6.8).
+// It uses f.Stat and f.ReadAt so the file's current seek offset is unchanged.
+func ValidateOpenHeadFile(f *os.File) error {
 	st, err := f.Stat()
 	if err != nil {
-		return fmt.Errorf("segment: stat %q: %w", path, err)
+		return fmt.Errorf("segment: stat %q: %w", f.Name(), err)
 	}
 	fileSize := st.Size()
 
