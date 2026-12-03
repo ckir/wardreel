@@ -552,16 +552,34 @@ func TestAPIRoutesAuthAndAccessControl(t *testing.T) {
 		t.Fatalf("GET /api/v1/system = %d, want 200; body=%s", r.StatusCode, b)
 	}
 	var sysResp struct {
-		StorageDir        string  `json:"storage_dir"`
-		StorageAvailable  bool    `json:"storage_available"`
-		FreeBytes         *uint64 `json:"free_bytes"`
-		FFmpegAvailable   bool    `json:"ffmpeg_available"`
-		FFmpegError       string  `json:"ffmpeg_error"`
-		FFmpegInstallHint string  `json:"ffmpeg_install_hint"`
-		Version           string  `json:"version"`
+		StorageDir         string  `json:"storage_dir"`
+		MinFreeBytes       int64   `json:"min_free_bytes"`
+		SegmentLenSec      int     `json:"segment_len_sec"`
+		SlotBytes          int64   `json:"slot_bytes"`
+		StorageAvailable   bool    `json:"storage_available"`
+		StorageError       string  `json:"storage_error"`
+		TotalSegmentBytes  int64   `json:"total_segment_bytes"`
+		FreeBytes          *uint64 `json:"free_bytes"`
+		UnfinalisedCount   int     `json:"unfinalised_count"`
+		DamagedCount       int     `json:"damaged_count"`
+		KeyframeMismatches int64   `json:"keyframe_mismatches"`
+		FloorPaused        bool    `json:"floor_paused"`
+		FFmpegAvailable    bool    `json:"ffmpeg_available"`
+		FFmpegError        string  `json:"ffmpeg_error"`
+		FFmpegInstallHint  string  `json:"ffmpeg_install_hint"`
+		Version            string  `json:"version"`
 	}
 	if err := json.Unmarshal(b, &sysResp); err != nil {
 		t.Fatalf("unmarshal /system: %v", err)
+	}
+	if sysResp.StorageDir != env.storageDir || sysResp.MinFreeBytes != 0 || sysResp.SegmentLenSec != 10 || sysResp.SlotBytes != 0 {
+		t.Fatalf("unexpected settings fields in /system: %+v", sysResp)
+	}
+	if !sysResp.StorageAvailable || sysResp.StorageError != "" || sysResp.TotalSegmentBytes != 0 {
+		t.Fatalf("unexpected storage fields in /system: %+v", sysResp)
+	}
+	if sysResp.UnfinalisedCount != 0 || sysResp.DamagedCount != 0 || sysResp.KeyframeMismatches != 0 || sysResp.FloorPaused {
+		t.Fatalf("unexpected health/floor fields in /system: %+v", sysResp)
 	}
 	if sysResp.FFmpegAvailable || sysResp.FFmpegInstallHint == "" || sysResp.FFmpegError == "" {
 		t.Fatalf("unexpected FFmpeg fields in /system: %+v", sysResp)
@@ -912,6 +930,16 @@ func TestAPICamerasZonesSettingsAndSSE(t *testing.T) {
 		t.Fatalf("stored stream password after PUT without password = %+v, err=%v", storedStreams, err)
 	}
 
+	// Wait for cam-front to reconnect after EditCamera so the SSE snapshot and motion detector are active.
+	waitForCondition(t, 10*time.Second, "cam-front reconnected after edit", func() bool {
+		st, err := env.mgr.Status()
+		if err != nil {
+			return false
+		}
+		cs, ok := st.Cameras["cam-front"]
+		return ok && cs.Connected && cs.Codec == "h264"
+	})
+
 	// 8. SSE /api/v1/events/stream delivers initial status, live events, and heartbeat motion_scores, and exits on disconnect.
 	sseCtx, sseCancel := context.WithCancel(context.Background())
 	defer sseCancel()
@@ -958,24 +986,52 @@ func TestAPICamerasZonesSettingsAndSSE(t *testing.T) {
 		}
 	}()
 
-	// Initial status event must arrive immediately.
+	// Initial status event must arrive immediately with system and cameras payload.
 	select {
 	case msg := <-msgCh:
 		if msg.event != "status" {
 			t.Fatalf("first SSE event = %q, want status", msg.event)
 		}
-		var payload struct {
-			Timestamp string `json:"timestamp"`
-		}
+		var payload sseSnapshotPayload
 		if err := json.Unmarshal([]byte(msg.data), &payload); err != nil {
 			t.Fatalf("unmarshal initial SSE status: %v", err)
+		}
+		if payload.Type != "status" || !payload.System.StorageAvailable || !payload.System.FFmpegAvailable {
+			t.Fatalf("unexpected initial SSE system payload: %+v", payload)
+		}
+		if camSt, ok := payload.Cameras["cam-front"]; !ok || !camSt.Connected || camSt.Codec != "h264" {
+			t.Fatalf("unexpected initial SSE camera snapshot: %+v", payload.Cameras)
 		}
 		assertUTCRFC3339(t, payload.Timestamp)
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for initial SSE status event")
 	}
 
-	// Trigger a settings update and verify system_status / heartbeat status arrives.
+	// Wait for a periodic heartbeat "status" event (before any settings change) that carries live motion_scores for "yard".
+	sawHeartbeatMotionScores := false
+	hbDeadline := time.After(5 * time.Second)
+	for !sawHeartbeatMotionScores {
+		select {
+		case msg := <-msgCh:
+			if msg.event != "status" {
+				continue
+			}
+			var hb sseSnapshotPayload
+			if err := json.Unmarshal([]byte(msg.data), &hb); err != nil {
+				t.Fatalf("unmarshal heartbeat SSE status: %v", err)
+			}
+			assertUTCRFC3339(t, hb.Timestamp)
+			if camSt, ok := hb.Cameras["cam-front"]; ok && camSt.MotionScores != nil {
+				if _, hasYard := camSt.MotionScores["yard"]; hasYard {
+					sawHeartbeatMotionScores = true
+				}
+			}
+		case <-hbDeadline:
+			t.Fatal("timed out waiting for periodic SSE heartbeat status with motion_scores[yard]")
+		}
+	}
+
+	// Trigger a settings update and verify a dedicated "system_status" event arrives.
 	newStorage := filepath.Join(t.TempDir(), "new-storage")
 	r, b = doJSON(t, client, http.MethodPut, env.ts.URL+"/api/v1/system/settings", map[string]any{
 		"storage_dir":     newStorage,
@@ -990,16 +1046,68 @@ func TestAPICamerasZonesSettingsAndSSE(t *testing.T) {
 		t.Fatalf("PUT /system/settings did not return updated settings: %s", b)
 	}
 
-	sawSystemOrHeartbeat := false
-	deadline := time.After(3 * time.Second)
-	for !sawSystemOrHeartbeat {
+	sawSystemStatus := false
+	sysDeadline := time.After(3 * time.Second)
+	for !sawSystemStatus {
 		select {
 		case msg := <-msgCh:
-			if msg.event == "system_status" || msg.event == "status" {
-				sawSystemOrHeartbeat = true
+			if msg.event != "system_status" {
+				continue
 			}
-		case <-deadline:
-			t.Fatal("timed out waiting for SSE system_status or heartbeat event")
+			var sysEv sseSnapshotPayload
+			if err := json.Unmarshal([]byte(msg.data), &sysEv); err != nil {
+				t.Fatalf("unmarshal SSE system_status: %v", err)
+			}
+			if sysEv.Type != "system_status" {
+				t.Fatalf("unexpected SSE system_status type: %+v", sysEv)
+			}
+			assertUTCRFC3339(t, sysEv.Timestamp)
+			if sysEv.System.StorageAvailable {
+				sawSystemStatus = true
+			}
+		case <-sysDeadline:
+			t.Fatal("timed out waiting for SSE system_status event with StorageAvailable=true")
+		}
+	}
+
+	// Trigger a camera update and verify a dedicated "camera_status" event arrives.
+	r, _ = doJSON(t, client, http.MethodPut, env.ts.URL+"/api/v1/cameras/cam-front", map[string]any{
+		"name":        "Front Door SSE",
+		"enabled":     true,
+		"record_mode": "continuous",
+		"motion_mode": "full",
+		"streams": []map[string]any{
+			{
+				"role":      "main",
+				"rtsp_url":  rtspSrv.URL(),
+				"username":  "camadmin",
+				"transport": "tcp",
+			},
+		},
+	}, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /cameras/cam-front for SSE = %d, want 200", r.StatusCode)
+	}
+
+	sawCameraStatus := false
+	camDeadline := time.After(5 * time.Second)
+	for !sawCameraStatus {
+		select {
+		case msg := <-msgCh:
+			if msg.event != "camera_status" {
+				continue
+			}
+			var camEv sseCameraStatusPayload
+			if err := json.Unmarshal([]byte(msg.data), &camEv); err != nil {
+				t.Fatalf("unmarshal SSE camera_status: %v", err)
+			}
+			if camEv.Type != "camera_status" || camEv.CameraID != "cam-front" || camEv.Status == nil || camEv.Status.CameraID != "cam-front" {
+				t.Fatalf("unexpected SSE camera_status payload: %+v", camEv)
+			}
+			assertUTCRFC3339(t, camEv.Timestamp)
+			sawCameraStatus = true
+		case <-camDeadline:
+			t.Fatal("timed out waiting for SSE camera_status event")
 		}
 	}
 
@@ -1011,7 +1119,56 @@ func TestAPICamerasZonesSettingsAndSSE(t *testing.T) {
 		t.Fatal("SSE reader did not exit promptly on client disconnect")
 	}
 
-	// 9. Reconnect a live viewer and verify DELETE disconnects it and removes camera.
+	// 9. Soft-remove (DELETE without delete_recordings=true) keeps recordings intact,
+	//    while hard-remove (?delete_recordings=true) deletes recordings and disconnects viewers.
+	r, b = doJSON(t, client, http.MethodPost, env.ts.URL+"/api/v1/cameras", map[string]any{
+		"id":          "cam-soft",
+		"name":        "Soft Remove Cam",
+		"enabled":     true,
+		"record_mode": "continuous",
+		"motion_mode": "disabled",
+		"streams": []map[string]any{
+			{"role": "main", "rtsp_url": rtspSrv.URL(), "transport": "tcp"},
+		},
+	}, nil)
+	if r.StatusCode != http.StatusCreated && r.StatusCode != http.StatusOK {
+		t.Fatalf("POST /cameras cam-soft = %d, want 201/200; body=%s", r.StatusCode, b)
+	}
+	var softSegs []store.Segment
+	waitForCondition(t, 10*time.Second, "cam-soft records a segment", func() bool {
+		segs, serr := env.st.ListSegmentsByCamera("cam-soft")
+		if serr != nil || len(segs) == 0 {
+			return false
+		}
+		softSegs = segs
+		return true
+	})
+
+	r, _ = doJSON(t, client, http.MethodDelete, env.ts.URL+"/api/v1/cameras/cam-soft", nil, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("soft DELETE /cameras/cam-soft = %d, want 200", r.StatusCode)
+	}
+	r, b = doJSON(t, client, http.MethodGet, env.ts.URL+"/api/v1/cameras", nil, nil)
+	if r.StatusCode != http.StatusOK || strings.Contains(string(b), `"cam-soft"`) {
+		t.Fatalf("soft-removed cam-soft still listed in GET /cameras: (%d, %s)", r.StatusCode, b)
+	}
+	r, _ = doJSON(t, client, http.MethodGet, env.ts.URL+"/api/v1/cameras/cam-soft", nil, nil)
+	if r.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET soft-removed cam-soft = %d, want 404", r.StatusCode)
+	}
+	softCamRow, _, err := env.st.GetCamera("cam-soft")
+	if err != nil || !softCamRow.Removed || softCamRow.Enabled {
+		t.Fatalf("stored cam-soft after soft delete = (%+v, %v), want Removed=true Enabled=false", softCamRow, err)
+	}
+	keptSegs, err := env.st.ListSegmentsByCamera("cam-soft")
+	if err != nil || len(keptSegs) == 0 {
+		t.Fatalf("expected cam-soft segments preserved after soft delete, got %d (err=%v)", len(keptSegs), err)
+	}
+	if _, err := os.Stat(softSegs[0].Path); err != nil {
+		t.Fatalf("expected soft-removed segment file %q to remain on disk: %v", softSegs[0].Path, err)
+	}
+
+	// Reconnect a live viewer on cam-front and verify DELETE?delete_recordings=true disconnects it and deletes recordings.
 	waitForCondition(t, 10*time.Second, "cam-front reconnected after edit", func() bool {
 		st, err := env.mgr.Status()
 		if err != nil {
@@ -1019,6 +1176,15 @@ func TestAPICamerasZonesSettingsAndSSE(t *testing.T) {
 		}
 		cs, ok := st.Cameras["cam-front"]
 		return ok && cs.Connected && cs.Codec == "h264"
+	})
+	var frontSegs []store.Segment
+	waitForCondition(t, 10*time.Second, "cam-front has recorded segment", func() bool {
+		segs, serr := env.st.ListSegmentsByCamera("cam-front")
+		if serr != nil || len(segs) == 0 {
+			return false
+		}
+		frontSegs = segs
+		return true
 	})
 	pc3, sdp3 := createOfferSDP(t)
 	defer pc3.Close()
@@ -1037,5 +1203,17 @@ func TestAPICamerasZonesSettingsAndSSE(t *testing.T) {
 	r, _ = doJSON(t, client, http.MethodGet, env.ts.URL+"/api/v1/cameras/cam-front", nil, nil)
 	if r.StatusCode != http.StatusNotFound {
 		t.Fatalf("GET deleted camera = %d, want 404", r.StatusCode)
+	}
+	if _, _, err := env.st.GetCamera("cam-front"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetCamera after hard delete = %v, want store.ErrNotFound", err)
+	}
+	remFrontSegs, err := env.st.ListSegmentsByCamera("cam-front")
+	if err != nil || len(remFrontSegs) != 0 {
+		t.Fatalf("expected 0 segments after hard delete, got %d (err=%v)", len(remFrontSegs), err)
+	}
+	for _, seg := range frontSegs {
+		if _, err := os.Stat(seg.Path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected hard-deleted segment file %q removed, stat err = %v", seg.Path, err)
+		}
 	}
 }
