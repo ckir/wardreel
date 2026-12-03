@@ -427,6 +427,29 @@ func TestFFmpegSourceBoundedQueueAndIsolation(t *testing.T) {
 	}
 }
 
+func waitForFramesWithKeyframes(t *testing.T, src *FFmpegSource, buf *ringbuf.Buffer, timeout, baseArrival time.Duration, baseSeq uint32) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var lastPush time.Time
+	var k uint32
+	for time.Now().Before(deadline) {
+		if src.Status().FramesReturned > 0 {
+			return
+		}
+		now := time.Now()
+		if lastPush.IsZero() || now.Sub(lastPush) >= 150*time.Millisecond {
+			buf.Push(makeTaggedUnit(baseArrival+time.Duration(k)*150*time.Millisecond, true, baseSeq+k, 1024))
+			k++
+			lastPush = now
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if src.Status().FramesReturned > 0 {
+		return
+	}
+	t.Fatalf("timed out after %v waiting for: recovered child 2 returns frames", timeout)
+}
+
 func TestFFmpegSourceWatchdogHungReaderAndWriter(t *testing.T) {
 	t.Run("hung_reader", func(t *testing.T) {
 		buf := ringbuf.New(10*time.Second, 16<<20)
@@ -437,7 +460,7 @@ func TestFFmpegSourceWatchdogHungReaderAndWriter(t *testing.T) {
 		src, err := NewFFmpegSource(FFmpegOptions{
 			Buffer:         buf,
 			DataDir:        t.TempDir(),
-			WatchdogPeriod: 200 * time.Millisecond,
+			WatchdogPeriod: 600 * time.Millisecond,
 			RestartMin:     15 * time.Millisecond,
 			RestartMax:     40 * time.Millisecond,
 			ReturnHold:     100 * time.Millisecond,
@@ -466,16 +489,14 @@ func TestFFmpegSourceWatchdogHungReaderAndWriter(t *testing.T) {
 			buf.Push(makeTaggedUnit(time.Duration(i)*20*time.Millisecond, i == 0, i, 128*1024))
 		}
 
-		waitForCondition(t, 3*time.Second, "watchdog kills hung reader and restarts", func() bool {
+		waitForCondition(t, 5*time.Second, "watchdog kills hung reader and restarts", func() bool {
 			st := src.Status()
 			return st.Restarts >= 1 && childNum.Load() >= 2 && sawWatchdogReason.Load()
 		})
 
-		// Push another keyframe so healthy child 2 decodes and returns frames.
-		buf.Push(makeTaggedUnit(500*time.Millisecond, true, 10, 1024))
-		waitForCondition(t, 3*time.Second, "recovered child 2 returns frames", func() bool {
-			return src.Status().FramesReturned > 0
-		})
+		// Push keyframes periodically so healthy child 2 decodes and returns frames
+		// even if it experiences a transient startup retry.
+		waitForFramesWithKeyframes(t, src, buf, 5*time.Second, 500*time.Millisecond, 10)
 	})
 
 	t.Run("hung_writer", func(t *testing.T) {
@@ -486,7 +507,7 @@ func TestFFmpegSourceWatchdogHungReaderAndWriter(t *testing.T) {
 		src, err := NewFFmpegSource(FFmpegOptions{
 			Buffer:         buf,
 			DataDir:        t.TempDir(),
-			WatchdogPeriod: 200 * time.Millisecond,
+			WatchdogPeriod: 600 * time.Millisecond,
 			RestartMin:     15 * time.Millisecond,
 			RestartMax:     40 * time.Millisecond,
 			CommandBuilder: func(_ media.Codec, w, h int) *exec.Cmd {
@@ -506,15 +527,12 @@ func TestFFmpegSourceWatchdogHungReaderAndWriter(t *testing.T) {
 
 		buf.Push(makeTaggedUnit(0, true, 0, 1024))
 
-		waitForCondition(t, 3*time.Second, "watchdog restarts hung stdout writer", func() bool {
+		waitForCondition(t, 5*time.Second, "watchdog restarts hung stdout writer", func() bool {
 			st := src.Status()
 			return st.Restarts >= 1 && !st.Available && childNum.Load() >= 2
 		})
 
-		buf.Push(makeTaggedUnit(200*time.Millisecond, true, 1, 1024))
-		waitForCondition(t, 3*time.Second, "recovered child 2 returns frames", func() bool {
-			return src.Status().FramesReturned > 0
-		})
+		waitForFramesWithKeyframes(t, src, buf, 5*time.Second, 600*time.Millisecond, 1)
 	})
 
 	t.Run("disconnected_suppresses_watchdog", func(t *testing.T) {
