@@ -296,9 +296,10 @@ one fragment per keyframe group. The `ftyp` has major brand `mp42` and compatibl
 `isom`, `hlsf`. The slot's payload is written as real zero bytes when the file is created. `S` is the larger
 of 64 KiB and 2 KiB for each second of the configured segment length (60 seconds by default, section 6.2),
 rounded up to 4 KiB, plus 0 to 12 bytes so that `F + S` is a multiple of 16. The size before those last
-bytes is a configurable default, accepted only from 64 KiB to 16 MiB, and has not been measured against real
-cameras (section 12). A segment that runs longer than the configured length, or needs a larger index for any
-other reason, is covered by the rewrite below.
+bytes is a configurable default, accepted only from 64 KiB to 16 MiB, and has been checked against a real
+720p H.264 camera and 1080p 10 fps B-frame/AAC segments (section 12 and decision 0001). A segment that runs
+longer than the configured length, or needs a larger index for any other reason, is covered by the rewrite
+below.
 
 **The final index.** When the segment closes, the recorder builds an ordinary `moov` from its own record of
 what it wrote, never by reading the file back.
@@ -756,10 +757,8 @@ lives; the table is what proves coverage.
 - The recorder now builds, finalises in place, and rewrites section 6.8 segment files, two-track H.264+AAC
   seeking passes in Chrome, Edge and Firefox, and the default slot size has been checked against a real
   720p H.264 camera and 1080p 10 fps B-frame/AAC segments. Still not established: a crash at each write on
-  real storage; an Opus audio track; a file above 4 GiB; negative display offsets; network and copy-on-write
-  file systems; and the `ftyp` of section 6.8 on a file finalised in place versus `pmp4` (earlier browser
-  seeking measured `pmp4`, whereas the in-place files listed `avc1` among their brands). The full list is
-  in decision 0001.
+  real storage; an Opus audio track; a file above 4 GiB; negative display offsets; and network and
+  copy-on-write file systems. The full list is in decision 0001.
 - Live view on a server with several network interfaces, and H.265 live view per browser.
 - What a power cut leaves in a segment file depends on the file system, its settings and, for a network
   share, the server. Recovery handles a file cut short and a file lengthened with zero bytes; other patterns

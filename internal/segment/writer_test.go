@@ -457,18 +457,56 @@ func TestRejectsDecodeTimesThatJump(t *testing.T) {
 }
 
 func TestRejectsIntraGOPForwardJumpAheadOfArrival(t *testing.T) {
-	w, _ := newWriter(t, time.Minute)
-	units := gop(0, 3)
-	// Forward DTS jump of MaxStepDrift + 100ms on top of the 100ms frame step
-	// while Arrival advances by 100ms: dtCam - dtArr = MaxStepDrift + 100ms.
-	units[2].DTS += int64((MaxStepDrift+100*time.Millisecond)/time.Millisecond) * media.ClockRate / 1000
-	units[2].PTS = units[2].DTS
-	if err := w.WriteGOP(testParams(t), units, 0, false); err == nil {
-		t.Fatal("no error for an intra-GOP forward DTS jump beyond MaxStepDrift ahead of arrival")
-	}
-	if n := filesIn(t, w.Dir); n != 0 {
-		t.Fatalf("%d file(s) created for a rejected group", n)
-	}
+	t.Run("before any file is open", func(t *testing.T) {
+		w, _ := newWriter(t, time.Minute)
+		units := gop(0, 3)
+		// Forward DTS jump of MaxStepDrift + 100ms on top of the 100ms frame step
+		// while Arrival advances by 100ms: dtCam - dtArr = MaxStepDrift + 100ms.
+		units[2].DTS += int64((MaxStepDrift+100*time.Millisecond)/time.Millisecond) * media.ClockRate / 1000
+		units[2].PTS = units[2].DTS
+		if err := w.WriteGOP(testParams(t), units, 0, false); err == nil {
+			t.Fatal("no error for an intra-GOP forward DTS jump beyond MaxStepDrift ahead of arrival")
+		}
+		if n := filesIn(t, w.Dir); n != 0 {
+			t.Fatalf("%d file(s) created for a rejected group", n)
+		}
+	})
+
+	t.Run("while a file is already open", func(t *testing.T) {
+		w, infos := newWriter(t, time.Minute)
+		p := testParams(t)
+		put(t, w, p, gop(0, 10))
+		openPath, ok := w.OpenPath()
+		if !ok {
+			t.Fatal("expected writer to have an open file")
+		}
+
+		bad := gop(media.ClockRate, 3)
+		bad[2].DTS += int64((MaxStepDrift+100*time.Millisecond)/time.Millisecond) * media.ClockRate / 1000
+		bad[2].PTS = bad[2].DTS
+		if err := w.WriteGOP(p, bad, 0, false); err == nil {
+			t.Fatal("no error for an intra-GOP forward DTS jump beyond MaxStepDrift ahead of arrival")
+		}
+		if gotPath, stillOpen := w.OpenPath(); !stillOpen || gotPath != openPath {
+			t.Fatalf("OpenPath after rejection = (%q, %v), want (%q, true)", gotPath, stillOpen, openPath)
+		}
+		if len(*infos) != 0 {
+			t.Fatalf("OnClose called %d times after rejected group, want 0", len(*infos))
+		}
+
+		put(t, w, p, gop(media.ClockRate, 10))
+		closeWriter(t, w)
+		if len(*infos) != 1 || (*infos)[0].Damaged {
+			t.Fatalf("infos = %+v, want 1 undamaged closed file", *infos)
+		}
+		if (*infos)[0].Duration != 2*time.Second {
+			t.Fatalf("duration = %s, want 2s", (*infos)[0].Duration)
+		}
+		runs := (*infos)[0].Record.Tracks[0].Runs
+		if len(runs) != 2 || len(runs[0].Samples)+len(runs[1].Samples) != 20 {
+			t.Fatalf("runs = %d, want 2 runs with 20 samples", len(runs))
+		}
+	})
 }
 
 func TestAcceptsIntraGOPJitterUpToMaxStepDrift(t *testing.T) {

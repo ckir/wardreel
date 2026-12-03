@@ -384,9 +384,9 @@ A 135 s TCP capture of a real 720p H.264 IP camera at ~3.34 fps (~165 kbps,
   fragments and so the requests Chrome and Edge make.
 - **A slow or remote connection.** Everything ran against a server on the same
   machine.
-- **B-frames from a camera, through the recorder.** The B-frame files were
-  encoded and fragmented by FFmpeg, not received over RTSP and written by
-  wardreel.
+- **B-frames from a real hardware camera.** `recb1`–`recb3` were received
+  over RTSP from `testcam` and written by `wardreel`, leaving only B-frames
+  from a real hardware camera untested.
 - **Audio tracks other than AAC.** A two-track H.264 + AAC index (`recaac1`)
   now passes Chrome, Edge, and Firefox; Opus (and Safari or H.265) remain
   untested in `seekcheck`.
