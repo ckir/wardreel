@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -303,6 +304,24 @@ func TestAuthHashConcurrencyLimitAndSessionCookies(t *testing.T) {
 		t.Fatalf("Verify malformed hash = (%v, %v), want (false, error)", ok, err)
 	}
 
+	// Nil / zero-value PasswordHasher must fail cleanly instead of panicking or deadlocking.
+	var nilHasher *PasswordHasher
+	if _, err := nilHasher.Hash(context.Background(), "pw"); err == nil {
+		t.Fatal("nil PasswordHasher.Hash expected error")
+	}
+	var zeroHasher PasswordHasher
+	if _, err := zeroHasher.Hash(context.Background(), "pw"); err == nil {
+		t.Fatal("zero-value PasswordHasher.Hash expected error")
+	}
+	if ok, err := zeroHasher.Verify(context.Background(), "pw", hashes[0]); err == nil || ok {
+		t.Fatalf("zero-value PasswordHasher.Verify = (%v, %v), want (false, error)", ok, err)
+	}
+
+	// NewService rejects nil store.
+	if _, err := NewService(nil, Options{}); err == nil {
+		t.Fatal("NewService(nil) expected error")
+	}
+
 	// Full Service session cookie lifecycle.
 	clk := newTestClock(time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC))
 	st := openAuthTestStore(t)
@@ -311,6 +330,12 @@ func TestAuthHashConcurrencyLimitAndSessionCookies(t *testing.T) {
 		t.Fatalf("NewService: %v", err)
 	}
 	setupReq := newTestRequest(http.MethodPost, "192.168.10.5:40000")
+
+	// Login before setup returns ErrInvalidCredentials.
+	if _, err := svc.Login(context.Background(), setupReq, "admin-pass-123"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("Login before setup err = %v, want ErrInvalidCredentials", err)
+	}
+
 	if _, err := svc.Setup(context.Background(), setupReq, svc.SetupCode(), "admin-pass-123"); err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -324,6 +349,14 @@ func TestAuthHashConcurrencyLimitAndSessionCookies(t *testing.T) {
 	token, err := svc.Login(context.Background(), setupReq, "admin-pass-123")
 	if err != nil {
 		t.Fatalf("Login valid: %v", err)
+	}
+	// Plaintext token must never be stored in SQLite; only its SHA-256 hash is stored.
+	if _, err := st.GetSession(token, clk.Now()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("st.GetSession(raw token) err = %v, want store.ErrNotFound", err)
+	}
+	tokenSum := sha256.Sum256([]byte(token))
+	if sess, err := st.GetSession(hex.EncodeToString(tokenSum[:]), clk.Now()); err != nil || sess.TokenHash == "" {
+		t.Fatalf("st.GetSession(sha256(token)) = (%+v, %v), want valid session", sess, err)
 	}
 	rec := httptest.NewRecorder()
 	svc.SetSessionCookie(rec, token)
@@ -384,20 +417,28 @@ func TestAuthHashConcurrencyLimitAndSessionCookies(t *testing.T) {
 		t.Fatalf("ClearSessionCookie emitted unexpected cookies: %+v", cleared)
 	}
 
-	// Expired session is rejected after 30 days.
+	// Exact SessionLifetime boundary: valid 1ms before expiry, rejected at exact expiry.
 	token2, err := svc.Login(context.Background(), setupReq, "admin-pass-123")
 	if err != nil {
 		t.Fatalf("Login 2: %v", err)
 	}
 	expReq := newTestRequest(http.MethodGet, "192.168.10.5:40002")
 	expReq.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token2})
-	clk.Advance(SessionLifetime + time.Second)
+	clk.Advance(SessionLifetime - time.Millisecond)
+	if ok, err := svc.Authenticate(expReq); err != nil || !ok {
+		t.Fatalf("Authenticate 1ms before SessionLifetime = (%v, %v), want (true, nil)", ok, err)
+	}
+	clk.Advance(time.Millisecond)
 	if ok, err := svc.Authenticate(expReq); err != nil || ok {
-		t.Fatalf("Authenticate expired session = (%v, %v), want (false, nil)", ok, err)
+		t.Fatalf("Authenticate at exact SessionLifetime = (%v, %v), want (false, nil)", ok, err)
 	}
 }
 
 func TestAuthOriginRule(t *testing.T) {
+	if CheckOrigin(nil) {
+		t.Fatal("CheckOrigin(nil) = true, want false")
+	}
+
 	cases := []struct {
 		name   string
 		method string
@@ -411,8 +452,12 @@ func TestAuthOriginRule(t *testing.T) {
 		{name: "OPTIONS with mismatched origin", method: http.MethodOptions, host: "192.168.1.10:8710", origin: []string{"http://evil.example"}, want: true},
 		{name: "POST without origin allowed", method: http.MethodPost, host: "192.168.1.10:8710", want: true},
 		{name: "PUT without origin allowed", method: http.MethodPut, host: "192.168.1.10:8710", want: true},
+		{name: "PATCH without origin allowed", method: http.MethodPatch, host: "192.168.1.10:8710", want: true},
 		{name: "DELETE without origin allowed", method: http.MethodDelete, host: "192.168.1.10:8710", want: true},
 		{name: "POST matching host and port", method: http.MethodPost, host: "192.168.1.10:8710", origin: []string{"http://192.168.1.10:8710"}, want: true},
+		{name: "POST matching https origin", method: http.MethodPost, host: "192.168.1.10:8710", origin: []string{"https://192.168.1.10:8710"}, want: true},
+		{name: "PATCH matching host and port", method: http.MethodPatch, host: "192.168.1.10:8710", origin: []string{"http://192.168.1.10:8710"}, want: true},
+		{name: "PATCH mismatched host", method: http.MethodPatch, host: "192.168.1.10:8710", origin: []string{"http://evil.example:8710"}, want: false},
 		{name: "PUT case-insensitive host match", method: http.MethodPut, host: "WardReel.local:8710", origin: []string{"http://wardreel.local:8710"}, want: true},
 		{name: "DELETE matching IPv6 host and port", method: http.MethodDelete, host: "[::1]:8710", origin: []string{"http://[::1]:8710"}, want: true},
 		{name: "POST mismatched port", method: http.MethodPost, host: "192.168.1.10:8710", origin: []string{"http://192.168.1.10:9000"}, want: false},
@@ -422,11 +467,20 @@ func TestAuthOriginRule(t *testing.T) {
 		{name: "POST empty Origin header", method: http.MethodPost, host: "192.168.1.10:8710", origin: []string{""}, want: false},
 		{name: "POST multiple Origin headers", method: http.MethodPost, host: "192.168.1.10:8710", origin: []string{"http://192.168.1.10:8710", "http://evil.example"}, want: false},
 		{name: "POST non-http scheme", method: http.MethodPost, host: "192.168.1.10:8710", origin: []string{"ftp://192.168.1.10:8710"}, want: false},
+		{name: "POST origin with path", method: http.MethodPost, host: "192.168.1.10:8710", origin: []string{"http://192.168.1.10:8710/path"}, want: false},
+		{name: "POST origin with trailing slash", method: http.MethodPost, host: "192.168.1.10:8710", origin: []string{"http://192.168.1.10:8710/"}, want: false},
+		{name: "POST origin with query", method: http.MethodPost, host: "192.168.1.10:8710", origin: []string{"http://192.168.1.10:8710?a=1"}, want: false},
+		{name: "POST origin with force query", method: http.MethodPost, host: "192.168.1.10:8710", origin: []string{"http://192.168.1.10:8710?"}, want: false},
+		{name: "POST origin with fragment", method: http.MethodPost, host: "192.168.1.10:8710", origin: []string{"http://192.168.1.10:8710#frag"}, want: false},
+		{name: "POST origin with userinfo", method: http.MethodPost, host: "192.168.1.10:8710", origin: []string{"http://user@192.168.1.10:8710"}, want: false},
+		{name: "POST origin with trailing colon", method: http.MethodPost, host: "192.168.1.10:", origin: []string{"http://192.168.1.10:"}, want: false},
+		{name: "POST IPv6 origin with trailing colon", method: http.MethodPost, host: "[::1]:", origin: []string{"http://[::1]:"}, want: false},
+		{name: "POST empty request Host", method: http.MethodPost, host: "", origin: []string{"http://192.168.1.10:8710"}, want: false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(tc.method, "http://"+tc.host+"/api/v1/cameras", nil)
+			req := httptest.NewRequest(tc.method, "http://192.168.1.10:8710/api/v1/cameras", nil)
 			req.Host = tc.host
 			for _, o := range tc.origin {
 				req.Header.Add("Origin", o)
@@ -564,5 +618,266 @@ func TestAuthRateLimitPerIPv6GlobalAndHeaders(t *testing.T) {
 	clk.Advance(time.Minute)
 	if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "172.16.0.99:4000"), "super-secret-pass"); err != nil {
 		t.Fatalf("fresh IP after global backstop window err = %v, want nil", err)
+	}
+
+	clk.Advance(2 * time.Minute)
+
+	// 6. Successful Login resets per-key failures without clearing the global backstop.
+	for i := range 4 {
+		if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.3.0.1:1000"), "bad"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("reset-a pre-login failure %d err = %v, want ErrInvalidCredentials", i+1, err)
+		}
+	}
+	if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.3.0.1:1000"), "super-secret-pass"); err != nil {
+		t.Fatalf("reset-a valid Login err = %v, want nil", err)
+	}
+	// 4 more failures within the same minute must still be allowed (counter was reset), 5th locks out.
+	for i := range 4 {
+		if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.3.0.1:1000"), "bad"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("reset-a post-login failure %d err = %v, want ErrInvalidCredentials", i+1, err)
+		}
+	}
+	if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.3.0.1:1000"), "bad"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("reset-a 5th post-login failure err = %v, want ErrInvalidCredentials", err)
+	}
+	if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.3.0.1:1000"), "super-secret-pass"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("reset-a 6th post-login attempt err = %v, want ErrRateLimited", err)
+	}
+
+	clk.Advance(2 * time.Minute)
+
+	// Global backstop is preserved across valid logins (9 failures -> valid login -> 1 failure -> 10/min tripped).
+	for i := range 9 {
+		r := newTestRequest(http.MethodPost, fmt.Sprintf("10.3.1.%d:2000", i+1))
+		if _, err := svc.Login(ctx, r, "bad"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("reset-b failure %d err = %v, want ErrInvalidCredentials", i+1, err)
+		}
+	}
+	if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.3.1.1:2000"), "super-secret-pass"); err != nil {
+		t.Fatalf("reset-b valid Login err = %v, want nil", err)
+	}
+	if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.3.1.20:2000"), "bad"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("reset-b 10th failure err = %v, want ErrInvalidCredentials", err)
+	}
+	if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.3.1.99:2000"), "super-secret-pass"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("reset-b fresh IP after global 10/min err = %v, want ErrRateLimited", err)
+	}
+
+	clk.Advance(2 * time.Minute)
+
+	// 7. LRU MoveToBack eviction order: touching 10.4.0.1 moves it behind 10.4.0.2,
+	// so adding 10.4.0.5 evicts 10.4.0.2 while 10.4.0.1 retains its prior failure count.
+	for i := 1; i <= 4; i++ {
+		r := newTestRequest(http.MethodPost, fmt.Sprintf("10.4.0.%d:1000", i))
+		if _, err := svc.Login(ctx, r, "bad"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("LRU seed 10.4.0.%d err = %v", i, err)
+		}
+	}
+	for range 3 {
+		if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.4.0.1:1000"), "bad"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("LRU touch 10.4.0.1 err = %v", err)
+		}
+	}
+	// 10.4.0.1 now has 4 failures and is MRU; 10.4.0.2 is LRU. Adding 10.4.0.5 (8th global) evicts 10.4.0.2.
+	if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.4.0.5:1000"), "bad"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("LRU insert 10.4.0.5 err = %v", err)
+	}
+	// One more failure on 10.4.0.1 (5th total, 9th global) locks 10.4.0.1 out (proving it retained its 4 failures).
+	if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.4.0.1:1000"), "bad"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("LRU 5th failure on 10.4.0.1 err = %v", err)
+	}
+	if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.4.0.1:1000"), "super-secret-pass"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("LRU 10.4.0.1 expected ErrRateLimited after 5th failure, got %v", err)
+	}
+
+	// Verify evicted entry (10.4.1.2) loses its lockout while MRU entry (10.4.1.1) stays tracked (maxEntries=2).
+	svc2, err := NewService(st, Options{Now: clk.Now, RateLimitMaxEntries: 2})
+	if err != nil {
+		t.Fatalf("NewService(maxEntries=2): %v", err)
+	}
+	clk.Advance(2 * time.Minute)
+	if _, err := svc2.Login(ctx, newTestRequest(http.MethodPost, "10.4.1.1:1000"), "bad"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("LRU2 seed 10.4.1.1 err = %v", err)
+	}
+	for range 5 {
+		if _, err := svc2.Login(ctx, newTestRequest(http.MethodPost, "10.4.1.2:1000"), "bad"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("LRU2 lock 10.4.1.2 err = %v", err)
+		}
+	}
+	// Touch 10.4.1.1 so 10.4.1.2 becomes LRU, then insert 10.4.1.3 (8th global < 10) to evict 10.4.1.2.
+	if _, err := svc2.Login(ctx, newTestRequest(http.MethodPost, "10.4.1.1:1000"), "bad"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("LRU2 touch 10.4.1.1 err = %v", err)
+	}
+	if _, err := svc2.Login(ctx, newTestRequest(http.MethodPost, "10.4.1.3:1000"), "bad"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("LRU2 insert 10.4.1.3 err = %v", err)
+	}
+	if _, err := svc2.Login(ctx, newTestRequest(http.MethodPost, "10.4.1.2:1000"), "super-secret-pass"); err != nil {
+		t.Fatalf("LRU2 evicted 10.4.1.2 login err = %v, want nil", err)
+	}
+}
+
+func TestAuthConcurrentLoginRateLimitAndSetupRace(t *testing.T) {
+	clk := newTestClock(time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC))
+	st := openAuthTestStore(t)
+
+	var (
+		gateMu  sync.Mutex
+		gateCh  chan struct{}
+		entered chan struct{}
+	)
+	setPausedGate := func() {
+		gateMu.Lock()
+		gateCh = make(chan struct{})
+		entered = make(chan struct{}, 16)
+		gateMu.Unlock()
+	}
+	releaseGate := func() {
+		gateMu.Lock()
+		ch := gateCh
+		gateCh = nil
+		gateMu.Unlock()
+		if ch != nil {
+			close(ch)
+		}
+	}
+
+	svc, err := NewService(st, Options{
+		Now: clk.Now,
+		OnHash: func() {
+			gateMu.Lock()
+			ch := gateCh
+			ent := entered
+			gateMu.Unlock()
+			if ch != nil {
+				ent <- struct{}{}
+				<-ch
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	ctx := context.Background()
+	setupCode := svc.SetupCode()
+
+	// 1. Concurrent Setup race: two callers with valid code enter OnHash; one wins,
+	// the other returns ErrSetupDisabled without polluting post-setup Login rate limits.
+	setPausedGate()
+	type setupRes struct {
+		ip    string
+		token string
+		err   error
+	}
+	setupCh := make(chan setupRes, 2)
+	for i := range 2 {
+		ip := fmt.Sprintf("10.6.0.%d:5000", i+1)
+		go func(addr string) {
+			tok, err := svc.Setup(ctx, newTestRequest(http.MethodPost, addr), setupCode, "strong-admin-pass")
+			setupCh <- setupRes{ip: addr, token: tok, err: err}
+		}(ip)
+	}
+	for range 2 {
+		<-entered
+	}
+	releaseGate()
+
+	var winnerIP, loserIP string
+	for range 2 {
+		res := <-setupCh
+		if res.err == nil && res.token != "" {
+			winnerIP = res.ip
+		} else if errors.Is(res.err, ErrSetupDisabled) {
+			loserIP = res.ip
+		} else {
+			t.Fatalf("unexpected concurrent Setup result: %+v", res)
+		}
+	}
+	if winnerIP == "" || loserIP == "" {
+		t.Fatalf("expected 1 Setup winner and 1 ErrSetupDisabled loser, got winner=%q loser=%q", winnerIP, loserIP)
+	}
+
+	// Post-setup wrong-code Setup returns ErrSetupDisabled (never ErrInvalidSetupCode) and does not pollute rate limits.
+	if _, err := svc.Setup(ctx, newTestRequest(http.MethodPost, "10.6.0.3:5000"), "00000000000000000000000000000000", "strong-admin-pass"); !errors.Is(err, ErrSetupDisabled) {
+		t.Fatalf("post-setup wrong code err = %v, want ErrSetupDisabled", err)
+	}
+	// Loser IP can log in cleanly.
+	if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, loserIP), "strong-admin-pass"); err != nil {
+		t.Fatalf("post-setup Login from Setup loser IP err = %v, want nil", err)
+	}
+
+	waitGlobalInFlight := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			svc.limiter.mu.Lock()
+			got := svc.limiter.globalInFlight
+			svc.limiter.mu.Unlock()
+			if got == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("globalInFlight = %d, want %d", got, want)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	// 2. Concurrent Login TOCTOU enforcement while 2 Argon2id hashes are paused in OnHash:
+	// - 5 concurrent requests from 10.5.0.1 reserve the 5 per-IP slots; 6th immediately gets ErrRateLimited.
+	// - 5 more concurrent requests from 10.5.0.2..6 fill globalInFlight=10; 11th fresh IP immediately gets ErrRateLimited.
+	setPausedGate()
+	inFlightErrs := make(chan error, 10)
+	for range 5 {
+		go func() {
+			_, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.5.0.1:4000"), "wrong")
+			inFlightErrs <- err
+		}()
+	}
+	for range 2 {
+		<-entered
+	}
+	waitGlobalInFlight(5)
+
+	// 6th concurrent Login from 10.5.0.1 fails immediately with ErrRateLimited without entering PasswordHasher.
+	if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.5.0.1:4001"), "strong-admin-pass"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("6th concurrent Login from 10.5.0.1 err = %v, want ErrRateLimited", err)
+	}
+
+	// Fill remaining 5 global in-flight slots across distinct IPs (total 10 in-flight).
+	for i := 2; i <= 6; i++ {
+		addr := fmt.Sprintf("10.5.0.%d:4000", i)
+		go func(a string) {
+			_, err := svc.Login(ctx, newTestRequest(http.MethodPost, a), "wrong")
+			inFlightErrs <- err
+		}(addr)
+	}
+	waitGlobalInFlight(10)
+
+	// With a live context, an 11th Login from a fresh IP returns ErrRateLimited immediately without entering PasswordHasher.
+	if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.5.0.7:4000"), "strong-admin-pass"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("11th concurrent Login with live ctx err = %v, want ErrRateLimited", err)
+	}
+
+	// Ensure no extra goroutine entered OnHash beyond the 2 paused slots.
+	select {
+	case <-entered:
+		t.Fatal("unexpected 3rd goroutine entered OnHash while semaphore held")
+	default:
+	}
+
+	releaseGate()
+	for range 10 {
+		if err := <-inFlightErrs; !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("in-flight wrong-password Login err = %v, want ErrInvalidCredentials", err)
+		}
+	}
+
+	// After all 10 in-flight failures finish, both 10.5.0.1 and fresh IP 10.5.0.7 remain rate-limited.
+	if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.5.0.1:4002"), "strong-admin-pass"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("10.5.0.1 after 5 concurrent failures err = %v, want ErrRateLimited", err)
+	}
+	if _, err := svc.Login(ctx, newTestRequest(http.MethodPost, "10.5.0.7:4002"), "strong-admin-pass"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("10.5.0.7 after 10 concurrent global failures err = %v, want ErrRateLimited", err)
 	}
 }

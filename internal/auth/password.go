@@ -49,6 +49,9 @@ func (h *PasswordHasher) MaxConcurrent() int {
 }
 
 func (h *PasswordHasher) acquire(ctx context.Context) (func(), error) {
+	if h == nil || h.sem == nil {
+		return nil, errors.New("auth: password hasher is not initialized")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -66,16 +69,16 @@ func (h *PasswordHasher) acquire(ctx context.Context) (func(), error) {
 // Hash computes an Argon2id PHC-formatted hash of password, waiting for a
 // concurrency slot or returning ctx.Err() if canceled while waiting.
 func (h *PasswordHasher) Hash(ctx context.Context, password string) (string, error) {
-	salt := make([]byte, argonSaltLen)
-	if _, err := rand.Read(salt); err != nil {
-		return "", fmt.Errorf("auth: generate salt: %w", err)
-	}
-
 	release, err := h.acquire(ctx)
 	if err != nil {
 		return "", err
 	}
 	defer release()
+
+	salt := make([]byte, argonSaltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return "", fmt.Errorf("auth: generate salt: %w", err)
+	}
 
 	if h.onHash != nil {
 		h.onHash()

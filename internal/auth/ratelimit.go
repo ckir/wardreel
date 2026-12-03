@@ -16,14 +16,41 @@ const (
 	globalFailureLimit         = 10
 )
 
+// AttemptOutcome specifies how an in-flight RateLimiter attempt concluded.
+type AttemptOutcome uint8
+
+const (
+	// AttemptCancel releases an in-flight reservation without recording a failure
+	// or clearing prior failures.
+	AttemptCancel AttemptOutcome = iota
+	// AttemptFailure records a failed authentication attempt against both the
+	// per-key lockout and the global backstop.
+	AttemptFailure
+	// AttemptSuccess resets the per-key failure state while preserving the
+	// global backstop history.
+	AttemptSuccess
+)
+
 type rateEntry struct {
 	key         string
 	failures    []time.Time
+	inFlight    int
 	lockedUntil time.Time
 }
 
+// Attempt represents an atomic in-flight reservation in a RateLimiter.
+// Callers must call Finish exactly once (a deferred Finish(AttemptCancel) is
+// safe and idempotent after an explicit Finish).
+type Attempt struct {
+	rl    *RateLimiter
+	key   string
+	entry *rateEntry
+	done  bool
+}
+
 // RateLimiter enforces per-client (/32 IPv4, /64 IPv6) lockouts and a global
-// failure-rate backstop using a bounded, oldest-evicting table.
+// failure-rate backstop using a bounded, oldest-evicting table with atomic
+// in-flight attempt reservations.
 type RateLimiter struct {
 	mu             sync.Mutex
 	maxEntries     int
@@ -31,6 +58,7 @@ type RateLimiter struct {
 	entries        map[string]*list.Element
 	order          *list.List
 	globalFailures []time.Time
+	globalInFlight int
 }
 
 // NewRateLimiter constructs a RateLimiter holding up to maxEntries client
@@ -79,8 +107,9 @@ func ClientKey(remoteAddr string) string {
 	return prefix.Masked().String()
 }
 
-// Allow reports whether key is permitted to attempt setup or login.
-func (rl *RateLimiter) Allow(key string) bool {
+// BeginAttempt atomically checks per-key and global limits (including currently
+// in-flight attempts) and, if allowed, reserves an in-flight slot for key.
+func (rl *RateLimiter) BeginAttempt(key string) (*Attempt, bool) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
@@ -88,46 +117,21 @@ func (rl *RateLimiter) Allow(key string) bool {
 	cutoff := now.Add(-rateLimitWindow)
 
 	rl.globalFailures = pruneTimestamps(rl.globalFailures, cutoff)
-	if len(rl.globalFailures) >= globalFailureLimit {
-		return false
+	if len(rl.globalFailures)+rl.globalInFlight >= globalFailureLimit {
+		return nil, false
 	}
-
-	elem, ok := rl.entries[key]
-	if !ok {
-		return true
-	}
-	entry := elem.Value.(*rateEntry)
-	if !entry.lockedUntil.IsZero() && now.Before(entry.lockedUntil) {
-		return false
-	}
-	entry.failures = pruneTimestamps(entry.failures, cutoff)
-	if len(entry.failures) >= perKeyFailureLimit {
-		return false
-	}
-	if len(entry.failures) == 0 {
-		rl.order.Remove(elem)
-		delete(rl.entries, key)
-	}
-	return true
-}
-
-// RecordFailure records a failed setup or login attempt for key against both
-// the per-key lockout counter and the global backstop.
-func (rl *RateLimiter) RecordFailure(key string) {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-
-	now := rl.now()
-	cutoff := now.Add(-rateLimitWindow)
-
-	rl.globalFailures = pruneTimestamps(rl.globalFailures, cutoff)
-	rl.globalFailures = append(rl.globalFailures, now)
 
 	var entry *rateEntry
 	if elem, ok := rl.entries[key]; ok {
-		rl.order.MoveToBack(elem)
 		entry = elem.Value.(*rateEntry)
+		if !entry.lockedUntil.IsZero() && now.Before(entry.lockedUntil) {
+			return nil, false
+		}
 		entry.failures = pruneTimestamps(entry.failures, cutoff)
+		if len(entry.failures)+entry.inFlight >= perKeyFailureLimit {
+			return nil, false
+		}
+		rl.order.MoveToBack(elem)
 	} else {
 		if len(rl.entries) >= rl.maxEntries {
 			if front := rl.order.Front(); front != nil {
@@ -140,21 +144,72 @@ func (rl *RateLimiter) RecordFailure(key string) {
 		rl.entries[key] = elem
 	}
 
-	entry.failures = append(entry.failures, now)
-	if len(entry.failures) >= perKeyFailureLimit {
-		entry.lockedUntil = now.Add(rateLimitWindow)
-	}
+	rl.globalInFlight++
+	entry.inFlight++
+	return &Attempt{
+		rl:    rl,
+		key:   key,
+		entry: entry,
+	}, true
 }
 
-// Reset clears the per-key failure state on a successful authentication without
-// resetting the global backstop window.
-func (rl *RateLimiter) Reset(key string) {
+// Finish completes the attempt reservation with outcome. Subsequent calls are
+// no-ops.
+func (a *Attempt) Finish(outcome AttemptOutcome) {
+	if a == nil || a.rl == nil {
+		return
+	}
+	rl := a.rl
+
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	if elem, ok := rl.entries[key]; ok {
-		rl.order.Remove(elem)
-		delete(rl.entries, key)
+	if a.done {
+		return
+	}
+	a.done = true
+
+	rl.globalInFlight--
+	a.entry.inFlight--
+
+	now := rl.now()
+	cutoff := now.Add(-rateLimitWindow)
+
+	elem, ok := rl.entries[a.key]
+	live := ok && elem.Value.(*rateEntry) == a.entry
+
+	switch outcome {
+	case AttemptFailure:
+		rl.globalFailures = pruneTimestamps(rl.globalFailures, cutoff)
+		rl.globalFailures = append(rl.globalFailures, now)
+		if live {
+			rl.order.MoveToBack(elem)
+			a.entry.failures = pruneTimestamps(a.entry.failures, cutoff)
+			a.entry.failures = append(a.entry.failures, now)
+			if len(a.entry.failures) >= perKeyFailureLimit {
+				a.entry.lockedUntil = now.Add(rateLimitWindow)
+			} else if !a.entry.lockedUntil.IsZero() && !now.Before(a.entry.lockedUntil) {
+				a.entry.lockedUntil = time.Time{}
+			}
+		}
+	case AttemptSuccess:
+		if live {
+			if a.entry.inFlight == 0 {
+				rl.order.Remove(elem)
+				delete(rl.entries, a.key)
+			} else {
+				a.entry.failures = nil
+				a.entry.lockedUntil = time.Time{}
+			}
+		}
+	case AttemptCancel:
+		if live && a.entry.inFlight == 0 {
+			a.entry.failures = pruneTimestamps(a.entry.failures, cutoff)
+			if len(a.entry.failures) == 0 && (a.entry.lockedUntil.IsZero() || !now.Before(a.entry.lockedUntil)) {
+				rl.order.Remove(elem)
+				delete(rl.entries, a.key)
+			}
+		}
 	}
 }
 

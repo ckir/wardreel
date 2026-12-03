@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -124,33 +125,44 @@ func (s *Service) clearSetupCode() {
 // code, stores the Argon2id password hash atomically, clears the setup code,
 // and returns a fresh session token.
 func (s *Service) Setup(ctx context.Context, r *http.Request, code, password string) (string, error) {
+	s.setupMu.Lock()
 	expectedCode := s.SetupCode()
 	if expectedCode == "" {
+		s.setupMu.Unlock()
 		return "", ErrSetupDisabled
 	}
 	hasAdmin, err := s.store.HasAdmin()
 	if err != nil {
+		s.setupMu.Unlock()
 		return "", err
 	}
 	if hasAdmin {
 		s.clearSetupCode()
+		s.setupMu.Unlock()
 		return "", ErrSetupDisabled
 	}
 
 	key := ClientKey(remoteAddr(r))
-	if !s.limiter.Allow(key) {
+	attempt, ok := s.limiter.BeginAttempt(key)
+	if !ok {
+		s.setupMu.Unlock()
 		return "", ErrRateLimited
 	}
 
 	trimmed := strings.TrimSpace(code)
 	if subtle.ConstantTimeCompare([]byte(trimmed), []byte(expectedCode)) != 1 {
-		s.limiter.RecordFailure(key)
+		attempt.Finish(AttemptFailure)
+		s.setupMu.Unlock()
 		return "", ErrInvalidSetupCode
 	}
 
 	if len(password) < MinPasswordLen {
+		attempt.Finish(AttemptCancel)
+		s.setupMu.Unlock()
 		return "", ErrPasswordTooShort
 	}
+	s.setupMu.Unlock()
+	defer attempt.Finish(AttemptCancel)
 
 	hash, err := s.hasher.Hash(ctx, password)
 	if err != nil {
@@ -179,7 +191,7 @@ func (s *Service) Setup(ctx context.Context, r *http.Request, code, password str
 	if err != nil {
 		return "", err
 	}
-	s.limiter.Reset(key)
+	attempt.Finish(AttemptSuccess)
 	return rawToken, nil
 }
 
@@ -187,25 +199,27 @@ func (s *Service) Setup(ctx context.Context, r *http.Request, code, password str
 // hash, enforces per-IP and global rate limits, and returns a new session token.
 func (s *Service) Login(ctx context.Context, r *http.Request, password string) (string, error) {
 	key := ClientKey(remoteAddr(r))
-	if !s.limiter.Allow(key) {
+	attempt, ok := s.limiter.BeginAttempt(key)
+	if !ok {
 		return "", ErrRateLimited
 	}
+	defer attempt.Finish(AttemptCancel)
 
 	adminHash, err := s.store.GetAdminHash()
 	if err != nil {
 		return "", err
 	}
 	if adminHash == "" {
-		s.limiter.RecordFailure(key)
+		attempt.Finish(AttemptFailure)
 		return "", ErrInvalidCredentials
 	}
 
-	ok, err := s.hasher.Verify(ctx, password, adminHash)
+	ok, err = s.hasher.Verify(ctx, password, adminHash)
 	if err != nil {
 		return "", err
 	}
 	if !ok {
-		s.limiter.RecordFailure(key)
+		attempt.Finish(AttemptFailure)
 		return "", ErrInvalidCredentials
 	}
 
@@ -213,7 +227,7 @@ func (s *Service) Login(ctx context.Context, r *http.Request, password string) (
 	if err != nil {
 		return "", err
 	}
-	s.limiter.Reset(key)
+	attempt.Finish(AttemptSuccess)
 	return rawToken, nil
 }
 
@@ -305,10 +319,57 @@ func CheckOrigin(r *http.Request) bool {
 	if err != nil || u.Host == "" || r.Host == "" || u.User != nil {
 		return false
 	}
+	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+		return false
+	}
 	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
 		return false
 	}
-	return strings.EqualFold(u.Host, r.Host)
+
+	oHost, oPort, ok := parseHostPort(u.Host)
+	if !ok {
+		return false
+	}
+	rHost, rPort, ok := parseHostPort(r.Host)
+	if !ok {
+		return false
+	}
+	return strings.EqualFold(oHost, rHost) && oPort == rPort
+}
+
+func parseHostPort(raw string) (host, port string, ok bool) {
+	if raw == "" {
+		return "", "", false
+	}
+	if strings.HasPrefix(raw, "[") {
+		end := strings.IndexByte(raw, ']')
+		if end < 0 {
+			return "", "", false
+		}
+		if end == len(raw)-1 {
+			addr := raw[1:end]
+			if addr == "" {
+				return "", "", false
+			}
+			return addr, "", true
+		}
+		if raw[end+1] != ':' {
+			return "", "", false
+		}
+		h, p, err := net.SplitHostPort(raw)
+		if err != nil || h == "" || p == "" {
+			return "", "", false
+		}
+		return h, p, true
+	}
+	if strings.ContainsRune(raw, ':') {
+		h, p, err := net.SplitHostPort(raw)
+		if err != nil || h == "" || p == "" {
+			return "", "", false
+		}
+		return h, p, true
+	}
+	return raw, "", true
 }
 
 func (s *Service) createSession() (string, error) {
@@ -317,6 +378,7 @@ func (s *Service) createSession() (string, error) {
 		return "", fmt.Errorf("auth: generate session token: %w", err)
 	}
 	now := s.now().UTC()
+	_, _ = s.store.DeleteExpiredSessions(now)
 	if err := s.store.CreateSession(hashToken(rawToken), now, now.Add(SessionLifetime)); err != nil {
 		return "", err
 	}
