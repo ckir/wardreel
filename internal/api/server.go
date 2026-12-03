@@ -3,6 +3,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ckir/wardreel/internal/auth"
@@ -20,36 +22,42 @@ import (
 )
 
 const (
-	defaultSSEHeartbeat = 500 * time.Millisecond
-	maxJSONBodyBytes    = 1 << 20 // 1 MiB
+	defaultSSEHeartbeat    = 500 * time.Millisecond
+	defaultSSEWriteTimeout = 5 * time.Second
+	maxJSONBodyBytes       = 1 << 20 // 1 MiB
 )
 
 // Options configures an HTTP API Server.
 type Options struct {
-	Store        *store.Store
-	Auth         *auth.Service
-	Manager      *manager.Manager
-	Live         *live.Service
-	UI           http.Handler
-	Log          *slog.Logger
-	Version      string
-	FreeSpace    segment.FreeSpace
-	SSEHeartbeat time.Duration
+	Store           *store.Store
+	Auth            *auth.Service
+	Manager         *manager.Manager
+	Live            *live.Service
+	UI              http.Handler
+	Log             *slog.Logger
+	Version         string
+	FreeSpace       segment.FreeSpace
+	SSEHeartbeat    time.Duration
+	SSEWriteTimeout time.Duration
 }
 
 // Server serves the /api/v1 HTTP JSON API, SSE status stream, and optional
 // embedded web UI handler.
 type Server struct {
-	store        *store.Store
-	auth         *auth.Service
-	mgr          *manager.Manager
-	live         *live.Service
-	ui           http.Handler
-	log          *slog.Logger
-	version      string
-	freeSpace    segment.FreeSpace
-	sseHeartbeat time.Duration
-	mux          *http.ServeMux
+	store           *store.Store
+	auth            *auth.Service
+	mgr             *manager.Manager
+	live            *live.Service
+	ui              http.Handler
+	log             *slog.Logger
+	version         string
+	freeSpace       segment.FreeSpace
+	sseHeartbeat    time.Duration
+	sseWriteTimeout time.Duration
+	mux             *http.ServeMux
+
+	closeOnce sync.Once
+	closedCh  chan struct{}
 }
 
 // NewServer constructs a configured HTTP API Server implementing http.Handler.
@@ -75,21 +83,35 @@ func NewServer(opts Options) (*Server, error) {
 	if sseHeartbeat <= 0 {
 		sseHeartbeat = defaultSSEHeartbeat
 	}
+	sseWriteTimeout := opts.SSEWriteTimeout
+	if sseWriteTimeout <= 0 {
+		sseWriteTimeout = defaultSSEWriteTimeout
+	}
 
 	s := &Server{
-		store:        opts.Store,
-		auth:         opts.Auth,
-		mgr:          opts.Manager,
-		live:         opts.Live,
-		ui:           opts.UI,
-		log:          log,
-		version:      opts.Version,
-		freeSpace:    freeSpace,
-		sseHeartbeat: sseHeartbeat,
-		mux:          http.NewServeMux(),
+		store:           opts.Store,
+		auth:            opts.Auth,
+		mgr:             opts.Manager,
+		live:            opts.Live,
+		ui:              opts.UI,
+		log:             log,
+		version:         opts.Version,
+		freeSpace:       freeSpace,
+		sseHeartbeat:    sseHeartbeat,
+		sseWriteTimeout: sseWriteTimeout,
+		mux:             http.NewServeMux(),
+		closedCh:        make(chan struct{}),
 	}
 	s.registerRoutes()
 	return s, nil
+}
+
+// Close signals active streaming endpoints (such as SSE) to exit promptly so
+// HTTP server shutdown does not block on idle streams. Close is idempotent.
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		close(s.closedCh)
+	})
 }
 
 func (s *Server) registerRoutes() {
@@ -180,8 +202,8 @@ func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 
 	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
@@ -190,10 +212,26 @@ func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
 		return false
 	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		writeError(w, http.StatusBadRequest, "request body must not be null")
+		return false
+	}
 
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return false
+		}
 		writeError(w, http.StatusBadRequest, "unexpected trailing data in JSON payload")
+		return false
+	}
+
+	inner := json.NewDecoder(bytes.NewReader(raw))
+	inner.DisallowUnknownFields()
+	if err := inner.Decode(dst); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
 		return false
 	}
 	return true

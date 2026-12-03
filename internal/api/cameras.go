@@ -11,6 +11,7 @@ import (
 	"github.com/ckir/wardreel/internal/live"
 	"github.com/ckir/wardreel/internal/manager"
 	"github.com/ckir/wardreel/internal/motion"
+	"github.com/ckir/wardreel/internal/storage"
 	"github.com/ckir/wardreel/internal/store"
 )
 
@@ -82,24 +83,24 @@ type CameraView struct {
 }
 
 type cameraInput struct {
-	ID                   string        `json:"id"`
-	Name                 *string       `json:"name"`
-	Enabled              *bool         `json:"enabled"`
-	RecordMode           *string       `json:"record_mode"`
-	RetentionMaxAgeSec   *int64        `json:"retention_max_age_sec"`
-	RetentionMaxBytes    *int64        `json:"retention_max_bytes"`
-	FallbackMode         *string       `json:"fallback_mode"`
-	FallbackMaxAgeSec    *int64        `json:"fallback_max_age_sec"`
-	MotionMode           *string       `json:"motion_mode"`
-	MotionPixelThreshold *int          `json:"motion_pixel_threshold"`
-	MotionZonePercent    *float64      `json:"motion_zone_percent"`
-	MotionStartDelayMs   *int          `json:"motion_start_delay_ms"`
-	MotionStopQuietMs    *int          `json:"motion_stop_quiet_ms"`
-	PreTriggerSec        *int          `json:"pre_trigger_sec"`
-	PostTriggerSec       *int          `json:"post_trigger_sec"`
-	BufferSpanSec        *int          `json:"buffer_span_sec"`
-	BufferBytes          *int64        `json:"buffer_bytes"`
-	Streams              []StreamInput `json:"streams"`
+	ID                   string         `json:"id"`
+	Name                 *string        `json:"name"`
+	Enabled              *bool          `json:"enabled"`
+	RecordMode           *string        `json:"record_mode"`
+	RetentionMaxAgeSec   *int64         `json:"retention_max_age_sec"`
+	RetentionMaxBytes    *int64         `json:"retention_max_bytes"`
+	FallbackMode         *string        `json:"fallback_mode"`
+	FallbackMaxAgeSec    *int64         `json:"fallback_max_age_sec"`
+	MotionMode           *string        `json:"motion_mode"`
+	MotionPixelThreshold *int           `json:"motion_pixel_threshold"`
+	MotionZonePercent    *float64       `json:"motion_zone_percent"`
+	MotionStartDelayMs   *int           `json:"motion_start_delay_ms"`
+	MotionStopQuietMs    *int           `json:"motion_stop_quiet_ms"`
+	PreTriggerSec        *int           `json:"pre_trigger_sec"`
+	PostTriggerSec       *int           `json:"post_trigger_sec"`
+	BufferSpanSec        *int           `json:"buffer_span_sec"`
+	BufferBytes          *int64         `json:"buffer_bytes"`
+	Streams              *[]StreamInput `json:"streams"`
 }
 
 type testRTSPRequest struct {
@@ -117,10 +118,10 @@ type testRTSPResponse struct {
 }
 
 type zoneInput struct {
-	Name       string      `json:"name"`
-	Mode       string      `json:"mode"`
-	PointsJSON string      `json:"points_json"`
-	Points     [][]float64 `json:"points"`
+	Name       string       `json:"name"`
+	Mode       string       `json:"mode"`
+	PointsJSON string       `json:"points_json"`
+	Points     [][]*float64 `json:"points"`
 }
 
 type zoneView struct {
@@ -305,12 +306,8 @@ func (s *Server) getActiveCamera(id string) (store.Camera, []store.Stream, bool)
 	return cam, streams, true
 }
 
-func (s *Server) cameraStatus(id string) *manager.CameraStatus {
-	mgrStatus, err := s.mgr.Status()
-	if err != nil {
-		return nil
-	}
-	cs, found := mgrStatus.Cameras[id]
+func cameraStatusFrom(sysStatus manager.SystemStatus, id string) *manager.CameraStatus {
+	cs, found := sysStatus.Cameras[id]
 	if !found {
 		return nil
 	}
@@ -333,12 +330,7 @@ func (s *Server) handleListCameras(w http.ResponseWriter, _ *http.Request) {
 
 	views := make([]CameraView, len(cams))
 	for i, cam := range cams {
-		var stPtr *manager.CameraStatus
-		if cs, ok := mgrStatus.Cameras[cam.ID]; ok {
-			csCopy := cs
-			stPtr = &csCopy
-		}
-		views[i] = toCameraView(cam, streamMap[cam.ID], stPtr)
+		views[i] = toCameraView(cam, streamMap[cam.ID], cameraStatusFrom(mgrStatus, cam.ID))
 	}
 	writeJSON(w, http.StatusOK, views)
 }
@@ -351,7 +343,11 @@ func (s *Server) handleCreateCamera(w http.ResponseWriter, r *http.Request) {
 
 	cam := store.Camera{ID: req.ID}
 	applyCameraInput(&cam, req, true)
-	streams := buildStoreStreams(req.ID, req.Streams, nil)
+	var streamInputs []StreamInput
+	if req.Streams != nil {
+		streamInputs = *req.Streams
+	}
+	streams := buildStoreStreams(req.ID, streamInputs, nil)
 
 	if err := store.ValidCameraID(cam.ID); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -380,7 +376,11 @@ func (s *Server) handleCreateCamera(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "created camera not found")
 		return
 	}
-	writeJSON(w, http.StatusCreated, toCameraView(createdCam, createdStreams, s.cameraStatus(cam.ID)))
+	var stPtr *manager.CameraStatus
+	if mgrStatus, err := s.mgr.Status(); err == nil {
+		stPtr = cameraStatusFrom(mgrStatus, cam.ID)
+	}
+	writeJSON(w, http.StatusCreated, toCameraView(createdCam, createdStreams, stPtr))
 }
 
 func isUniqueConstraintErr(err error) bool {
@@ -405,12 +405,7 @@ func (s *Server) handleGetCamera(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to read camera status")
 		return
 	}
-	var stPtr *manager.CameraStatus
-	if cs, found := mgrStatus.Cameras[id]; found {
-		csCopy := cs
-		stPtr = &csCopy
-	}
-	writeJSON(w, http.StatusOK, toCameraView(cam, streams, stPtr))
+	writeJSON(w, http.StatusOK, toCameraView(cam, streams, cameraStatusFrom(mgrStatus, id)))
 }
 
 func (s *Server) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
@@ -432,7 +427,10 @@ func (s *Server) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
 
 	updated := existingCam
 	applyCameraInput(&updated, req, false)
-	streams := buildStoreStreams(id, req.Streams, existingStreams)
+	streams := existingStreams
+	if req.Streams != nil {
+		streams = buildStoreStreams(id, *req.Streams, existingStreams)
+	}
 
 	if err := s.mgr.EditCamera(r.Context(), updated, streams); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -452,7 +450,11 @@ func (s *Server) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "camera not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, toCameraView(cam, storedStreams, s.cameraStatus(id)))
+	var stPtr *manager.CameraStatus
+	if mgrStatus, err := s.mgr.Status(); err == nil {
+		stPtr = cameraStatusFrom(mgrStatus, id)
+	}
+	writeJSON(w, http.StatusOK, toCameraView(cam, storedStreams, stPtr))
 }
 
 func (s *Server) handleDeleteCamera(w http.ResponseWriter, r *http.Request) {
@@ -462,28 +464,42 @@ func (s *Server) handleDeleteCamera(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var deleteRecordings bool
-	switch r.URL.Query().Get("delete_recordings") {
-	case "", "false":
-		deleteRecordings = false
-	case "true":
-		deleteRecordings = true
-	default:
-		writeError(w, http.StatusBadRequest, "delete_recordings must be true or false")
+	vals := r.URL.Query()["delete_recordings"]
+	if len(vals) > 1 {
+		writeError(w, http.StatusBadRequest, "duplicate delete_recordings parameter")
 		return
 	}
-
-	if s.live != nil {
-		s.live.DisconnectCamera(id)
-	}
-	if err := s.mgr.RemoveCamera(r.Context(), id, deleteRecordings); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "camera not found")
+	var deleteRecordings bool
+	if len(vals) == 1 {
+		switch vals[0] {
+		case "", "false":
+			deleteRecordings = false
+		case "true":
+			deleteRecordings = true
+		default:
+			writeError(w, http.StatusBadRequest, "delete_recordings must be true or false")
 			return
 		}
-		s.log.Error("remove camera failed", "camera", id, "err", err)
-		writeError(w, http.StatusInternalServerError, err.Error())
+	}
+
+	if err := s.mgr.RemoveCamera(r.Context(), id, deleteRecordings); err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusNotFound, "camera not found")
+		case errors.Is(err, storage.ErrMissing):
+			writeError(w, http.StatusServiceUnavailable, "storage unavailable")
+		case r.Context().Err() != nil:
+			writeError(w, http.StatusRequestTimeout, "request canceled")
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			writeError(w, http.StatusGatewayTimeout, "remove camera timed out")
+		default:
+			s.log.Error("remove camera failed", "camera", id, "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to remove camera")
+		}
 		return
+	}
+	if s.live != nil {
+		s.live.DisconnectCamera(id)
 	}
 	writeJSON(w, http.StatusOK, okResponse{OK: true})
 }
@@ -501,8 +517,10 @@ func (s *Server) handleTestRTSP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusTooManyRequests, err.Error())
 		case isTestRTSPValidationError(err):
 			writeError(w, http.StatusBadRequest, err.Error())
-		case errors.Is(err, context.Canceled):
+		case r.Context().Err() != nil:
 			writeError(w, http.StatusRequestTimeout, "request canceled")
+		case errors.Is(err, context.DeadlineExceeded):
+			writeError(w, http.StatusGatewayTimeout, err.Error())
 		default:
 			writeError(w, http.StatusBadGateway, err.Error())
 		}
@@ -593,13 +611,17 @@ func (s *Server) handlePutZones(w http.ResponseWriter, r *http.Request) {
 		}
 		pointsJSON := in.PointsJSON
 		if len(in.Points) > 0 {
-			for _, pt := range in.Points {
-				if len(pt) != 2 || math.IsNaN(pt[0]) || math.IsInf(pt[0], 0) || math.IsNaN(pt[1]) || math.IsInf(pt[1], 0) {
+			pts := make([][]float64, len(in.Points))
+			for j, pt := range in.Points {
+				if len(pt) != 2 || pt[0] == nil || pt[1] == nil ||
+					math.IsNaN(*pt[0]) || math.IsInf(*pt[0], 0) ||
+					math.IsNaN(*pt[1]) || math.IsInf(*pt[1], 0) {
 					writeError(w, http.StatusBadRequest, "invalid zone polygon point")
 					return
 				}
+				pts[j] = []float64{*pt[0], *pt[1]}
 			}
-			b, err := json.Marshal(in.Points)
+			b, err := json.Marshal(pts)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, "failed to encode zone points")
 				return
@@ -645,8 +667,10 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(msg, "is not running"):
 			writeError(w, http.StatusNotFound, msg)
-		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-			writeError(w, http.StatusRequestTimeout, "snapshot canceled")
+		case r.Context().Err() != nil:
+			writeError(w, http.StatusRequestTimeout, "request canceled")
+		case errors.Is(err, context.DeadlineExceeded):
+			writeError(w, http.StatusGatewayTimeout, "snapshot timed out")
 		default:
 			writeError(w, http.StatusServiceUnavailable, msg)
 		}

@@ -56,21 +56,30 @@ func buildSSESnapshot(eventType string, st manager.SystemStatus, ts time.Time) s
 	}
 }
 
-func writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, eventName string, payload any) error {
+func writeSSEEvent(w http.ResponseWriter, rc *http.ResponseController, writeTimeout time.Duration, eventName string, payload any) error {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
+	_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, data); err != nil {
 		return err
 	}
-	if flusher != nil {
-		flusher.Flush()
+	if err := rc.Flush(); err != nil {
+		return err
 	}
+	_ = rc.SetWriteDeadline(time.Time{})
 	return nil
 }
 
 func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
+	select {
+	case <-s.closedCh:
+		writeError(w, http.StatusServiceUnavailable, "server shutting down")
+		return
+	default:
+	}
+
 	subCh, unsub := s.mgr.SubscribeStatus()
 	defer unsub()
 
@@ -82,16 +91,12 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Time{})
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 
-	flusher, _ := w.(http.Flusher)
-
-	if err := writeSSEEvent(w, flusher, "status", buildSSESnapshot("status", initial, time.Now())); err != nil {
+	if err := writeSSEEvent(w, rc, s.sseWriteTimeout, "status", buildSSESnapshot("status", initial, time.Now())); err != nil {
 		return
 	}
 
@@ -100,6 +105,8 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		select {
+		case <-s.closedCh:
+			return
 		case <-r.Context().Done():
 			return
 		case ev, ok := <-subCh:
@@ -121,7 +128,7 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 					Status:    toCameraStatusView(*ev.Status),
 					Timestamp: formatTimeUTC(ts),
 				}
-				if err := writeSSEEvent(w, flusher, "camera_status", payload); err != nil {
+				if err := writeSSEEvent(w, rc, s.sseWriteTimeout, "camera_status", payload); err != nil {
 					return
 				}
 			case "system_status":
@@ -129,7 +136,7 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					continue
 				}
-				if err := writeSSEEvent(w, flusher, "system_status", buildSSESnapshot("system_status", st, ts)); err != nil {
+				if err := writeSSEEvent(w, rc, s.sseWriteTimeout, "system_status", buildSSESnapshot("system_status", st, ts)); err != nil {
 					return
 				}
 			}
@@ -138,7 +145,7 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue
 			}
-			if err := writeSSEEvent(w, flusher, "status", buildSSESnapshot("status", st, time.Now())); err != nil {
+			if err := writeSSEEvent(w, rc, s.sseWriteTimeout, "status", buildSSESnapshot("status", st, time.Now())); err != nil {
 				return
 			}
 		}
