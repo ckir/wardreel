@@ -1,0 +1,1213 @@
+import { mountLiveGrid } from '/live.js';
+import { mountCameraView } from '/timeline.js';
+import { mountZonesView } from '/zones.js';
+
+const rootEl = document.getElementById('app');
+
+class ApiError extends Error {
+  constructor(status, message, retryAfter = null) {
+    super(message);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  if (attrs) {
+    for (const [key, val] of Object.entries(attrs)) {
+      if (val === undefined || val === null) continue;
+      if (key === 'className') {
+        node.className = val;
+      } else if (key === 'text') {
+        node.textContent = String(val);
+      } else if (key === 'value') {
+        node.value = val;
+      } else if (key === 'checked') {
+        node.checked = Boolean(val);
+      } else if (key === 'disabled') {
+        node.disabled = Boolean(val);
+      } else if (key === 'readOnly') {
+        node.readOnly = Boolean(val);
+      } else if (key === 'controls') {
+        node.controls = Boolean(val);
+      } else if (key === 'preload') {
+        node.preload = String(val);
+      } else if (key === 'style' && typeof val === 'string') {
+        node.setAttribute('style', val);
+      } else if (key.startsWith('on') && typeof val === 'function') {
+        node.addEventListener(key.slice(2).toLowerCase(), val);
+      } else {
+        node.setAttribute(key, String(val));
+      }
+    }
+  }
+  for (const child of children.flat()) {
+    if (child === undefined || child === null || child === false) continue;
+    if (child instanceof Node) {
+      node.appendChild(child);
+    } else {
+      node.appendChild(document.createTextNode(String(child)));
+    }
+  }
+  return node;
+}
+
+function clearEl(node) {
+  while (node.firstChild) {
+    node.removeChild(node.firstChild);
+  }
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return '0 B';
+  if (n < 1024) return `${n} B`;
+  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+  let val = n;
+  let idx = -1;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(val >= 100 ? 0 : 1)} ${units[idx]}`;
+}
+
+function formatBitrate(bps) {
+  const n = Number(bps);
+  if (!Number.isFinite(n) || n <= 0) return '0 bps';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)} Mbps`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(0)} kbps`;
+  return `${n} bps`;
+}
+
+function formatTimeLocal(isoStr) {
+  if (!isoStr) return '';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return String(isoStr);
+  return d.toLocaleString();
+}
+
+let toastTimer = null;
+let toastEl = null;
+function showToast(message, kind = 'ok') {
+  if (toastEl && toastEl.parentNode) {
+    toastEl.parentNode.removeChild(toastEl);
+  }
+  clearTimeout(toastTimer);
+  toastEl = el('div', { className: `toast ${kind}`, text: message });
+  document.body.appendChild(toastEl);
+  toastTimer = setTimeout(() => {
+    if (toastEl && toastEl.parentNode) {
+      toastEl.parentNode.removeChild(toastEl);
+    }
+    toastEl = null;
+  }, 4000);
+}
+
+// Application state
+let eventSource = null;
+let sseBadgeEl = null;
+const cameraStatuses = new Map();
+let latestSystemSummary = null;
+const statusListeners = new Set();
+let activeCleanup = null;
+let navMountEl = null;
+let viewMountEl = null;
+let authState = { setup_required: false, authenticated: false };
+
+function subscribeStatus(fn) {
+  statusListeners.add(fn);
+  return () => statusListeners.delete(fn);
+}
+
+function getCameraStatus(id) {
+  return cameraStatuses.get(id) || null;
+}
+
+function notifyStatusListeners(ev) {
+  for (const fn of [...statusListeners]) {
+    try {
+      fn(ev);
+    } catch {
+      // Keep other subscribers running.
+    }
+  }
+}
+
+function setSSEState(text, kind) {
+  if (!sseBadgeEl) return;
+  sseBadgeEl.className = `badge ${kind}`;
+  sseBadgeEl.textContent = text;
+}
+
+function closeSSE() {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+}
+
+function startSSE() {
+  closeSSE();
+  if (typeof EventSource === 'undefined') return;
+  setSSEState('Events: Connecting...', 'warn');
+  const es = new EventSource('/api/v1/events/stream');
+  eventSource = es;
+
+  es.onopen = () => {
+    setSSEState('Events: Live', 'ok');
+  };
+  es.onerror = () => {
+    if (eventSource === es) {
+      setSSEState('Events: Reconnecting', 'warn');
+    }
+  };
+
+  const handleSnapshot = (rawEvent) => {
+    try {
+      const payload = JSON.parse(rawEvent.data);
+      if (payload.system) latestSystemSummary = payload.system;
+      if (payload.cameras) {
+        for (const [id, st] of Object.entries(payload.cameras)) {
+          cameraStatuses.set(id, st);
+        }
+      }
+      setSSEState('Events: Live', 'ok');
+      notifyStatusListeners(payload);
+    } catch {
+      // Ignore malformed event data.
+    }
+  };
+
+  es.addEventListener('status', handleSnapshot);
+  es.addEventListener('system_status', handleSnapshot);
+  es.addEventListener('camera_status', (rawEvent) => {
+    try {
+      const payload = JSON.parse(rawEvent.data);
+      if (payload.camera_id && payload.status) {
+        cameraStatuses.set(payload.camera_id, payload.status);
+      }
+      setSSEState('Events: Live', 'ok');
+      notifyStatusListeners(payload);
+    } catch {
+      // Ignore malformed event data.
+    }
+  });
+}
+
+function teardownActiveView() {
+  if (activeCleanup) {
+    try {
+      activeCleanup();
+    } catch {
+      // Ignore view teardown errors.
+    }
+    activeCleanup = null;
+  }
+}
+
+function handleUnauthorized() {
+  closeSSE();
+  teardownActiveView();
+  cameraStatuses.clear();
+  latestSystemSummary = null;
+  authState = { setup_required: false, authenticated: false };
+  renderAuthView();
+}
+
+async function apiFetch(url, options = {}) {
+  const fetchOpts = {
+    method: options.method || 'GET',
+    credentials: 'same-origin',
+    headers: { ...(options.headers || {}) },
+  };
+  if (options.body !== undefined) {
+    fetchOpts.body = typeof options.body === 'string'
+      ? options.body
+      : JSON.stringify(options.body);
+    if (!fetchOpts.headers['Content-Type']) {
+      fetchOpts.headers['Content-Type'] = 'application/json';
+    }
+  }
+
+  const res = await fetch(url, fetchOpts);
+  if (res.status === 401 && !options.skipAuthRedirect) {
+    handleUnauthorized();
+    throw new ApiError(401, 'Session expired. Please sign in again.');
+  }
+
+  const ct = res.headers.get('Content-Type') || '';
+  let data = null;
+  if (ct.includes('application/json')) {
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+  }
+
+  if (!res.ok) {
+    const msg = (data && data.error) ? data.error : `Request failed (${res.status})`;
+    throw new ApiError(res.status, msg, res.headers.get('Retry-After'));
+  }
+  return data;
+}
+
+const ctx = {
+  el,
+  clearEl,
+  apiFetch,
+  navigate,
+  getCameraStatus,
+  subscribeStatus,
+  showToast,
+  formatBytes,
+  formatBitrate,
+  formatTimeLocal,
+  onUnauthorized: handleUnauthorized,
+  getSystemSummary: () => latestSystemSummary,
+};
+
+function navigate(toPath, replace = false) {
+  if (replace) {
+    history.replaceState(null, '', toPath);
+  } else if (window.location.pathname !== toPath) {
+    history.pushState(null, '', toPath);
+  }
+  renderRoute();
+}
+
+function renderAuthView() {
+  closeSSE();
+  teardownActiveView();
+  clearEl(rootEl);
+
+  const errorBox = el('div', { className: 'alert error', style: 'display:none' });
+  const setErr = (msg) => {
+    if (!msg) {
+      errorBox.style.display = 'none';
+      errorBox.textContent = '';
+    } else {
+      errorBox.style.display = '';
+      errorBox.textContent = msg;
+    }
+  };
+
+  if (authState.setup_required) {
+    const codeInput = el('input', { type: 'text', required: true, autocomplete: 'off', placeholder: 'Paste console setup code' });
+    const passInput = el('input', { type: 'password', required: true, autocomplete: 'new-password', placeholder: 'Choose admin password' });
+    const confirmInput = el('input', { type: 'password', required: true, autocomplete: 'new-password', placeholder: 'Confirm admin password' });
+    const submitBtn = el('button', { type: 'submit', className: 'primary', text: 'Complete Setup' });
+
+    const form = el('form', {
+      className: 'form-grid',
+      onsubmit: async (e) => {
+        e.preventDefault();
+        setErr('');
+        if (passInput.value !== confirmInput.value) {
+          setErr('Passwords do not match.');
+          return;
+        }
+        submitBtn.disabled = true;
+        try {
+          await apiFetch('/api/v1/auth/setup', {
+            method: 'POST',
+            skipAuthRedirect: true,
+            body: {
+              code: codeInput.value.trim(),
+              password: passInput.value,
+            },
+          });
+          authState = { setup_required: false, authenticated: true };
+          startAuthenticatedShell();
+        } catch (err) {
+          setErr(err.message);
+        } finally {
+          submitBtn.disabled = false;
+        }
+      },
+    },
+      el('div', { className: 'field' }, el('label', { text: 'One-Time Setup Code' }), codeInput),
+      el('div', { className: 'field' }, el('label', { text: 'Administrator Password' }), passInput),
+      el('div', { className: 'field' }, el('label', { text: 'Confirm Password' }), confirmInput),
+      submitBtn,
+    );
+
+    rootEl.appendChild(el('div', { className: 'auth-wrap' },
+      el('div', { className: 'card auth-card' },
+        el('h1', { text: 'wardreel Setup' }),
+        el('p', { className: 'muted', text: 'Enter the one-time setup code printed by wardreel at startup.' }),
+        errorBox,
+        form,
+      ),
+    ));
+    return;
+  }
+
+  const passInput = el('input', { type: 'password', required: true, autocomplete: 'current-password', placeholder: 'Administrator password' });
+  const submitBtn = el('button', { type: 'submit', className: 'primary', text: 'Sign in' });
+
+  const form = el('form', {
+    className: 'form-grid',
+    onsubmit: async (e) => {
+      e.preventDefault();
+      setErr('');
+      submitBtn.disabled = true;
+      try {
+        await apiFetch('/api/v1/auth/login', {
+          method: 'POST',
+          skipAuthRedirect: true,
+          body: { password: passInput.value },
+        });
+        authState = { setup_required: false, authenticated: true };
+        startAuthenticatedShell();
+      } catch (err) {
+        setErr(err.message);
+      } finally {
+        submitBtn.disabled = false;
+      }
+    },
+  },
+    el('div', { className: 'field' }, el('label', { text: 'Password' }), passInput),
+    submitBtn,
+  );
+
+  rootEl.appendChild(el('div', { className: 'auth-wrap' },
+    el('div', { className: 'card auth-card' },
+      el('h1', { text: 'wardreel' }),
+      el('p', { className: 'muted', text: 'Sign in to access cameras and recordings.' }),
+      errorBox,
+      form,
+    ),
+  ));
+}
+
+function updateNavActive(pathname) {
+  if (!navMountEl) return;
+  const links = navMountEl.querySelectorAll('.nav-link');
+  for (const a of links) {
+    const target = a.getAttribute('href');
+    const isActive =
+      (target === '/live' && (pathname === '/' || pathname === '/live')) ||
+      (target === '/cameras' && (pathname === '/cameras' || pathname.startsWith('/cameras/') || pathname.startsWith('/zones/'))) ||
+      (target === '/system' && pathname === '/system');
+    a.classList.toggle('active', isActive);
+  }
+}
+
+function startAuthenticatedShell() {
+  clearEl(rootEl);
+
+  const navLink = (href, label) => el('a', {
+    href,
+    className: 'nav-link',
+    text: label,
+    onclick: (e) => {
+      e.preventDefault();
+      navigate(href);
+    },
+  });
+
+  navMountEl = el('nav', { className: 'nav-links' },
+    navLink('/live', 'Live'),
+    navLink('/cameras', 'Cameras'),
+    navLink('/system', 'System'),
+  );
+
+  sseBadgeEl = el('span', { className: 'badge', text: 'Events: Idle' });
+
+  const logoutBtn = el('button', {
+    type: 'button',
+    text: 'Sign out',
+    onclick: async () => {
+      try {
+        await apiFetch('/api/v1/auth/logout', { method: 'POST', skipAuthRedirect: true });
+      } catch {
+        // Proceed to sign-out state even if session already expired.
+      }
+      handleUnauthorized();
+    },
+  });
+
+  const topbar = el('header', { className: 'topbar' },
+    el('div', { className: 'topbar-left' },
+      el('a', {
+        href: '/live',
+        className: 'brand',
+        text: 'wardreel',
+        onclick: (e) => {
+          e.preventDefault();
+          navigate('/live');
+        },
+      }),
+      navMountEl,
+    ),
+    el('div', { className: 'topbar-right' },
+      sseBadgeEl,
+      logoutBtn,
+    ),
+  );
+
+  viewMountEl = el('main', { className: 'main-content' });
+  rootEl.appendChild(topbar);
+  rootEl.appendChild(viewMountEl);
+
+  startSSE();
+  renderRoute();
+}
+
+async function renderRoute() {
+  if (!authState.authenticated || !viewMountEl) return;
+  teardownActiveView();
+
+  const pathname = window.location.pathname || '/';
+  updateNavActive(pathname);
+
+  let cleanup = null;
+  if (pathname === '/' || pathname === '/live') {
+    cleanup = await mountLiveGrid(viewMountEl, ctx);
+  } else if (pathname === '/cameras') {
+    cleanup = await mountCamerasView(viewMountEl, ctx);
+  } else if (pathname.startsWith('/cameras/')) {
+    const id = decodeURIComponent(pathname.slice('/cameras/'.length));
+    if (!id) {
+      navigate('/cameras', true);
+      return;
+    }
+    cleanup = await mountCameraView(viewMountEl, ctx, id);
+  } else if (pathname.startsWith('/zones/')) {
+    const id = decodeURIComponent(pathname.slice('/zones/'.length));
+    if (!id) {
+      navigate('/cameras', true);
+      return;
+    }
+    cleanup = await mountZonesView(viewMountEl, ctx, id);
+  } else if (pathname === '/system') {
+    cleanup = await mountSystemView(viewMountEl, ctx);
+  } else {
+    cleanup = await mountLiveGrid(viewMountEl, ctx);
+  }
+
+  activeCleanup = typeof cleanup === 'function' ? cleanup : null;
+}
+
+// =========================================================================
+// Cameras Management View
+// =========================================================================
+
+function buildTestRTSPURL(rawURL, username, password) {
+  const trimmed = rawURL.trim();
+  if (!username && !password) return trimmed;
+  try {
+    const u = new URL(trimmed);
+    if (!u.username && !u.password) {
+      if (username) u.username = username;
+      if (password) u.password = password;
+    }
+    return u.toString();
+  } catch {
+    return trimmed;
+  }
+}
+
+async function mountCamerasView(container, appCtx) {
+  let disposed = false;
+  let cameras = [];
+  const cardRefs = new Map();
+
+  function updateCardStatus(camId, st) {
+    const refs = cardRefs.get(camId);
+    if (!refs) return;
+
+    const connected = !!(st && st.connected);
+    refs.connBadge.className = `badge ${connected ? 'ok' : 'danger'}`;
+    refs.connBadge.textContent = connected ? 'Connected' : 'Disconnected';
+
+    const recState = (st && st.recording_state) || 'unknown';
+    let recText = recState;
+    if (st && st.fallback_started_at) {
+      recText += ` (since ${formatTimeLocal(st.fallback_started_at)}, ${formatBytes(st.fallback_bytes)})`;
+    }
+    refs.recVal.textContent = recText;
+
+    const motionText = st
+      ? (st.motion_reason ? `${st.motion_state} (${st.motion_reason})` : (st.motion_state || 'unknown'))
+      : 'unknown';
+    refs.motionVal.textContent = motionText;
+
+    const streamParts = [];
+    if (st && st.codec) streamParts.push(st.codec.toUpperCase());
+    if (st && st.width && st.height) streamParts.push(`${st.width}x${st.height}`);
+    if (st && st.bitrate_bps) streamParts.push(formatBitrate(st.bitrate_bps));
+    if (st && st.audio_codec) streamParts.push(`Audio: ${st.audio_codec}`);
+    if (st && st.has_b_frames) streamParts.push('B-frames');
+    refs.mediaVal.textContent = streamParts.join(' | ') || 'No stream info';
+
+    refs.countersVal.textContent = st
+      ? `Reconnects: ${st.reconnects} | Dropped: ${st.motion_frames_dropped} | FFmpeg restarts: ${st.ffmpeg_restarts}`
+      : 'Reconnects: 0 | Dropped: 0 | FFmpeg restarts: 0';
+
+    clearEl(refs.alertsBox);
+    if (st && st.last_error) {
+      refs.alertsBox.appendChild(el('div', { className: 'alert error', text: `Last error: ${st.last_error}` }));
+    }
+    if (st && Array.isArray(st.warnings) && st.warnings.length > 0) {
+      for (const w of st.warnings) {
+        refs.alertsBox.appendChild(el('div', { className: 'alert warn', text: `Warning: ${w}` }));
+      }
+    }
+  }
+
+  function openCameraModal(existingCam = null) {
+    const isEdit = !!existingCam;
+    const mainExisting = (existingCam && existingCam.streams || []).find((s) => s.role === 'main') || {};
+    const subExisting = (existingCam && existingCam.streams || []).find((s) => s.role === 'sub') || null;
+
+    const formErr = el('div', { className: 'alert error', style: 'display:none' });
+    const setFormErr = (msg) => {
+      formErr.style.display = msg ? '' : 'none';
+      formErr.textContent = msg || '';
+    };
+
+    const idInput = el('input', {
+      type: 'text',
+      value: existingCam ? existingCam.id : '',
+      required: true,
+      readOnly: isEdit,
+      disabled: isEdit,
+      placeholder: 'front-door',
+    });
+    const nameInput = el('input', {
+      type: 'text',
+      value: existingCam ? existingCam.name : '',
+      placeholder: 'Front Door',
+    });
+    const enabledInput = el('input', {
+      type: 'checkbox',
+      checked: existingCam ? existingCam.enabled : true,
+    });
+
+    const recordModeSelect = el('select', {},
+      el('option', { value: 'continuous', text: 'continuous' }),
+      el('option', { value: 'motion', text: 'motion' }),
+    );
+    recordModeSelect.value = existingCam ? existingCam.record_mode : 'continuous';
+
+    const fallbackModeSelect = el('select', {},
+      el('option', { value: 'continuous', text: 'continuous' }),
+      el('option', { value: 'pause', text: 'pause' }),
+    );
+    fallbackModeSelect.value = existingCam ? existingCam.fallback_mode : 'continuous';
+
+    const motionModeSelect = el('select', {},
+      el('option', { value: 'full', text: 'full' }),
+      el('option', { value: 'keyframe', text: 'keyframe' }),
+      el('option', { value: 'disabled', text: 'disabled' }),
+    );
+    motionModeSelect.value = existingCam ? existingCam.motion_mode : 'full';
+
+    const retAgeInput = el('input', { type: 'number', min: 0, value: existingCam ? existingCam.retention_max_age_sec : 0 });
+    const retBytesInput = el('input', { type: 'number', min: 0, value: existingCam ? existingCam.retention_max_bytes : 0 });
+    const fallbackAgeInput = el('input', { type: 'number', min: 0, value: existingCam ? existingCam.fallback_max_age_sec : 86400 });
+
+    const pxThreshInput = el('input', { type: 'number', min: 0, max: 255, value: existingCam ? existingCam.motion_pixel_threshold : 25 });
+    const zonePctInput = el('input', { type: 'number', min: 0, max: 100, step: 0.1, value: existingCam ? existingCam.motion_zone_percent : 1.0 });
+    const startDelayInput = el('input', { type: 'number', min: 0, value: existingCam ? existingCam.motion_start_delay_ms : 500 });
+    const stopQuietInput = el('input', { type: 'number', min: 0, value: existingCam ? existingCam.motion_stop_quiet_ms : 5000 });
+    const preTrigInput = el('input', { type: 'number', min: 0, value: existingCam ? existingCam.pre_trigger_sec : 5 });
+    const postTrigInput = el('input', { type: 'number', min: 0, value: existingCam ? existingCam.post_trigger_sec : 10 });
+    const bufSpanInput = el('input', { type: 'number', min: 0, value: existingCam ? existingCam.buffer_span_sec : 15 });
+    const bufBytesInput = el('input', { type: 'number', min: 0, value: existingCam ? existingCam.buffer_bytes : 67108864 });
+
+    function makeStreamSection(role, existingStream, optional) {
+      const urlInput = el('input', {
+        type: 'text',
+        value: existingStream ? (existingStream.rtsp_url || '') : '',
+        placeholder: 'rtsp://192.168.1.50:554/stream1',
+        required: !optional,
+      });
+      const userInput = el('input', {
+        type: 'text',
+        value: existingStream ? (existingStream.username || '') : '',
+        autocomplete: 'off',
+      });
+      const hasExistingPass = !!(existingStream && existingStream.has_password);
+      const passInput = el('input', {
+        type: 'password',
+        value: '',
+        autocomplete: 'new-password',
+        placeholder: isEdit && hasExistingPass ? 'Leave blank to keep existing password' : 'Password (optional)',
+      });
+      const clearPassCheck = (isEdit && hasExistingPass)
+        ? el('input', { type: 'checkbox', checked: false })
+        : null;
+      const transportSelect = el('select', {},
+        el('option', { value: 'tcp', text: 'tcp' }),
+        el('option', { value: 'udp', text: 'udp' }),
+      );
+      transportSelect.value = (existingStream && existingStream.transport) || 'tcp';
+
+      const testResultBox = el('div', { style: 'display:none' });
+      const testBtn = el('button', {
+        type: 'button',
+        text: 'Test connection',
+        onclick: async () => {
+          testBtn.disabled = true;
+          testResultBox.style.display = '';
+          testResultBox.className = 'alert';
+          testResultBox.textContent = 'Testing RTSP connection (up to 10s)...';
+          try {
+            const testURL = buildTestRTSPURL(urlInput.value, userInput.value.trim(), passInput.value);
+            const res = await apiFetch('/api/v1/cameras/test', {
+              method: 'POST',
+              body: {
+                rtsp_url: testURL,
+                transport: transportSelect.value,
+              },
+            });
+            const parts = [
+              `Codec: ${(res.codec || 'unknown').toUpperCase()}`,
+              res.width && res.height ? `${res.width}x${res.height}` : 'resolution unknown',
+              `Audio: ${res.audio_codec || 'none'}`,
+              `B-frames: ${res.has_b_frames ? 'yes (live view unsupported)' : 'no'}`,
+            ];
+            if (Array.isArray(res.warnings) && res.warnings.length > 0) {
+              parts.push(`Warnings: ${res.warnings.join('; ')}`);
+            }
+            testResultBox.className = res.has_b_frames ? 'alert warn' : 'alert ok';
+            testResultBox.textContent = parts.join(' | ');
+          } catch (err) {
+            testResultBox.className = 'alert error';
+            testResultBox.textContent = err.message;
+          } finally {
+            testBtn.disabled = false;
+          }
+        },
+      });
+
+      const body = el('div', { className: 'form-grid' },
+        el('div', { className: 'field' }, el('label', { text: 'RTSP URL' }), urlInput),
+        el('div', { className: 'form-row' },
+          el('div', { className: 'field' }, el('label', { text: 'Username' }), userInput),
+          el('div', { className: 'field' }, el('label', { text: 'Password' }), passInput),
+          el('div', { className: 'field' }, el('label', { text: 'Transport' }), transportSelect),
+        ),
+        clearPassCheck
+          ? el('label', { className: 'field inline' }, clearPassCheck, el('span', { text: 'Clear stored password' }))
+          : null,
+        el('div', { className: 'action-row' }, testBtn),
+        testResultBox,
+      );
+
+      return {
+        body,
+        toInput() {
+          const out = {
+            role,
+            rtsp_url: urlInput.value.trim(),
+            username: userInput.value.trim(),
+            transport: transportSelect.value,
+          };
+          if (clearPassCheck && clearPassCheck.checked) {
+            out.password = '';
+          } else if (passInput.value !== '') {
+            out.password = passInput.value;
+          } else if (!isEdit) {
+            out.password = '';
+          } else {
+            out.password = null;
+          }
+          return out;
+        },
+      };
+    }
+
+    const mainSection = makeStreamSection('main', mainExisting, false);
+    const subEnabledCheck = el('input', { type: 'checkbox', checked: !!subExisting });
+    const subSection = makeStreamSection('sub', subExisting, true);
+    subSection.body.style.display = subEnabledCheck.checked ? '' : 'none';
+    subEnabledCheck.addEventListener('change', () => {
+      subSection.body.style.display = subEnabledCheck.checked ? '' : 'none';
+    });
+
+    const backdrop = el('div', { className: 'modal-backdrop' });
+    const closeModal = () => {
+      if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+    };
+
+    const saveBtn = el('button', { type: 'submit', className: 'primary', text: isEdit ? 'Save Changes' : 'Add Camera' });
+    const form = el('form', {
+      className: 'form-grid',
+      onsubmit: async (e) => {
+        e.preventDefault();
+        setFormErr('');
+        saveBtn.disabled = true;
+
+        const streams = [mainSection.toInput()];
+        if (subEnabledCheck.checked) {
+          streams.push(subSection.toInput());
+        }
+
+        const payload = {
+          name: nameInput.value.trim(),
+          enabled: enabledInput.checked,
+          record_mode: recordModeSelect.value,
+          retention_max_age_sec: Number(retAgeInput.value),
+          retention_max_bytes: Number(retBytesInput.value),
+          fallback_mode: fallbackModeSelect.value,
+          fallback_max_age_sec: Number(fallbackAgeInput.value),
+          motion_mode: motionModeSelect.value,
+          motion_pixel_threshold: Number(pxThreshInput.value),
+          motion_zone_percent: Number(zonePctInput.value),
+          motion_start_delay_ms: Number(startDelayInput.value),
+          motion_stop_quiet_ms: Number(stopQuietInput.value),
+          pre_trigger_sec: Number(preTrigInput.value),
+          post_trigger_sec: Number(postTrigInput.value),
+          buffer_span_sec: Number(bufSpanInput.value),
+          buffer_bytes: Number(bufBytesInput.value),
+          streams,
+        };
+        if (!isEdit) {
+          payload.id = idInput.value.trim();
+        }
+
+        try {
+          if (isEdit) {
+            await apiFetch(`/api/v1/cameras/${encodeURIComponent(existingCam.id)}`, {
+              method: 'PUT',
+              body: payload,
+            });
+          } else {
+            await apiFetch('/api/v1/cameras', {
+              method: 'POST',
+              body: payload,
+            });
+          }
+          closeModal();
+          showToast(isEdit ? 'Camera updated.' : 'Camera added.', 'ok');
+          await loadCameras();
+        } catch (err) {
+          setFormErr(err.message);
+        } finally {
+          saveBtn.disabled = false;
+        }
+      },
+    },
+      formErr,
+      el('div', { className: 'form-row' },
+        el('div', { className: 'field' }, el('label', { text: 'Camera ID' }), idInput),
+        el('div', { className: 'field' }, el('label', { text: 'Display Name' }), nameInput),
+      ),
+      el('label', { className: 'field inline' }, enabledInput, el('span', { text: 'Enabled' })),
+      el('div', { className: 'section-title', text: 'Main Stream' }),
+      mainSection.body,
+      el('div', { className: 'section-title', text: 'Optional Sub Stream' }),
+      el('label', { className: 'field inline' }, subEnabledCheck, el('span', { text: 'Use sub stream for motion decode' })),
+      subSection.body,
+      el('div', { className: 'section-title', text: 'Recording & Retention' }),
+      el('div', { className: 'form-row' },
+        el('div', { className: 'field' }, el('label', { text: 'Record Mode' }), recordModeSelect),
+        el('div', { className: 'field' }, el('label', { text: 'Retention Max Age (sec, 0 = none)' }), retAgeInput),
+        el('div', { className: 'field' }, el('label', { text: 'Retention Max Bytes (0 = none)' }), retBytesInput),
+      ),
+      el('div', { className: 'form-row' },
+        el('div', { className: 'field' }, el('label', { text: 'Fallback Mode' }), fallbackModeSelect),
+        el('div', { className: 'field' }, el('label', { text: 'Fallback Max Age (sec)' }), fallbackAgeInput),
+      ),
+      el('div', { className: 'section-title', text: 'Motion & Ring Buffer' }),
+      el('div', { className: 'form-row' },
+        el('div', { className: 'field' }, el('label', { text: 'Motion Mode' }), motionModeSelect),
+        el('div', { className: 'field' }, el('label', { text: 'Pixel Threshold' }), pxThreshInput),
+        el('div', { className: 'field' }, el('label', { text: 'Zone Percent (%)' }), zonePctInput),
+      ),
+      el('div', { className: 'form-row' },
+        el('div', { className: 'field' }, el('label', { text: 'Start Delay (ms)' }), startDelayInput),
+        el('div', { className: 'field' }, el('label', { text: 'Stop Quiet (ms)' }), stopQuietInput),
+        el('div', { className: 'field' }, el('label', { text: 'Pre-Trigger (sec)' }), preTrigInput),
+        el('div', { className: 'field' }, el('label', { text: 'Post-Trigger (sec)' }), postTrigInput),
+      ),
+      el('div', { className: 'form-row' },
+        el('div', { className: 'field' }, el('label', { text: 'Buffer Span (sec)' }), bufSpanInput),
+        el('div', { className: 'field' }, el('label', { text: 'Buffer Bytes' }), bufBytesInput),
+      ),
+      el('div', { className: 'action-row', style: 'justify-content:flex-end;margin-top:8px;' },
+        el('button', { type: 'button', text: 'Cancel', onclick: closeModal }),
+        saveBtn,
+      ),
+    );
+
+    backdrop.appendChild(el('div', { className: 'modal' },
+      el('div', { className: 'modal-header' },
+        el('h2', { text: isEdit ? `Edit Camera: ${existingCam.id}` : 'Add Camera' }),
+        el('button', { type: 'button', className: 'small', text: 'Close', onclick: closeModal }),
+      ),
+      form,
+    ));
+    document.body.appendChild(backdrop);
+  }
+
+  function openRemoveModal(cam) {
+    const backdrop = el('div', { className: 'modal-backdrop' });
+    const closeModal = () => {
+      if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+    };
+    const errEl = el('div', { className: 'alert error', style: 'display:none' });
+
+    const doDelete = async (deleteRecordings) => {
+      errEl.style.display = 'none';
+      try {
+        await apiFetch(
+          `/api/v1/cameras/${encodeURIComponent(cam.id)}?delete_recordings=${deleteRecordings ? 'true' : 'false'}`,
+          { method: 'DELETE' },
+        );
+        closeModal();
+        showToast(deleteRecordings ? 'Camera and recordings deleted.' : 'Camera removed (recordings kept).', 'ok');
+        await loadCameras();
+      } catch (err) {
+        errEl.style.display = '';
+        errEl.textContent = err.message;
+      }
+    };
+
+    backdrop.appendChild(el('div', { className: 'modal', style: 'max-width:480px;' },
+      el('div', { className: 'modal-header' },
+        el('h2', { text: `Remove Camera: ${cam.name || cam.id}` }),
+        el('button', { type: 'button', className: 'small', text: 'Close', onclick: closeModal }),
+      ),
+      errEl,
+      el('p', { text: 'Choose whether to keep existing recordings on disk (soft-remove) or permanently delete all recordings and events for this camera.' }),
+      el('div', { className: 'action-row', style: 'justify-content:flex-end;margin-top:16px;' },
+        el('button', { type: 'button', text: 'Cancel', onclick: closeModal }),
+        el('button', { type: 'button', text: 'Keep recordings', onclick: () => doDelete(false) }),
+        el('button', { type: 'button', className: 'danger', text: 'Delete recordings now', onclick: () => doDelete(true) }),
+      ),
+    ));
+    document.body.appendChild(backdrop);
+  }
+
+  function render() {
+    if (disposed) return;
+    cardRefs.clear();
+    clearEl(container);
+
+    container.appendChild(el('div', { className: 'page-header' },
+      el('h1', { text: 'Cameras' }),
+      el('div', { className: 'action-row' },
+        el('button', { type: 'button', text: 'Refresh', onclick: loadCameras }),
+        el('button', { type: 'button', className: 'primary', text: 'Add Camera', onclick: () => openCameraModal(null) }),
+      ),
+    ));
+
+    const activeCams = cameras.filter((c) => !c.removed);
+    const removedCams = cameras.filter((c) => c.removed);
+
+    if (activeCams.length === 0) {
+      container.appendChild(el('div', { className: 'card', style: 'margin-bottom:16px;' },
+        el('p', { className: 'muted', text: 'No active cameras configured.' }),
+      ));
+    } else {
+      const list = el('div', { className: 'camera-cards', style: 'margin-bottom:20px;' });
+      for (const cam of activeCams) {
+        const connBadge = el('span', { className: 'badge' });
+        const recVal = el('span', { className: 'stat-v' });
+        const motionVal = el('span', { className: 'stat-v' });
+        const mediaVal = el('span', { className: 'stat-v mono' });
+        const countersVal = el('span', { className: 'stat-v mono' });
+        const alertsBox = el('div', {});
+
+        const streamSummary = (cam.streams || []).map((s) => `${s.role}: ${s.rtsp_url} (${s.transport})`).join(' | ');
+
+        const card = el('div', { className: 'card camera-card' },
+          el('div', { className: 'camera-card-top' },
+            el('div', {},
+              el('div', { className: 'action-row', style: 'align-items:center;' },
+                el('strong', { style: 'font-size:16px;', text: cam.name || cam.id }),
+                el('span', { className: 'mono muted', text: `(${cam.id})` }),
+                connBadge,
+                el('span', { className: `badge ${cam.enabled ? 'accent' : ''}`, text: cam.enabled ? 'Enabled' : 'Disabled' }),
+                el('span', { className: 'badge', text: `Record: ${cam.record_mode}` }),
+                el('span', { className: 'badge', text: `Motion: ${cam.motion_mode}` }),
+              ),
+              el('div', { className: 'mono muted', style: 'margin-top:4px;', text: streamSummary }),
+            ),
+            el('div', { className: 'action-row' },
+              el('button', { type: 'button', className: 'small', text: 'View / Timeline', onclick: () => appCtx.navigate(`/cameras/${encodeURIComponent(cam.id)}`) }),
+              el('button', { type: 'button', className: 'small', text: 'Zones', onclick: () => appCtx.navigate(`/zones/${encodeURIComponent(cam.id)}`) }),
+              el('button', { type: 'button', className: 'small', text: 'Edit', onclick: () => openCameraModal(cam) }),
+              el('button', { type: 'button', className: 'small danger', text: 'Remove', onclick: () => openRemoveModal(cam) }),
+            ),
+          ),
+          el('div', { className: 'camera-stats' },
+            el('div', {}, el('span', { className: 'stat-k', text: 'Stream' }), mediaVal),
+            el('div', {}, el('span', { className: 'stat-k', text: 'Recording State' }), recVal),
+            el('div', {}, el('span', { className: 'stat-k', text: 'Motion State' }), motionVal),
+            el('div', {}, el('span', { className: 'stat-k', text: 'Counters' }), countersVal),
+          ),
+          alertsBox,
+        );
+
+        cardRefs.set(cam.id, { connBadge, recVal, motionVal, mediaVal, countersVal, alertsBox });
+        updateCardStatus(cam.id, getCameraStatus(cam.id) || cam.status);
+        list.appendChild(card);
+      }
+      container.appendChild(list);
+    }
+
+    if (removedCams.length > 0) {
+      const removedList = el('div', { className: 'camera-cards' });
+      for (const cam of removedCams) {
+        removedList.appendChild(el('div', { className: 'card camera-card' },
+          el('div', { className: 'camera-card-top' },
+            el('div', { className: 'action-row', style: 'align-items:center;' },
+              el('strong', { text: cam.name || cam.id }),
+              el('span', { className: 'mono muted', text: `(${cam.id})` }),
+              el('span', { className: 'badge warn', text: 'Removed' }),
+              el('span', { className: 'muted', text: `Updated ${formatTimeLocal(cam.updated_at)}` }),
+            ),
+            el('button', {
+              type: 'button',
+              className: 'small primary',
+              text: 'Open Recordings Timeline',
+              onclick: () => appCtx.navigate(`/cameras/${encodeURIComponent(cam.id)}`),
+            }),
+          ),
+        ));
+      }
+      container.appendChild(el('div', {},
+        el('h2', { style: 'font-size:17px;margin-bottom:10px;', text: 'Removed Cameras (Recordings Kept)' }),
+        removedList,
+      ));
+    }
+  }
+
+  async function loadCameras() {
+    clearEl(container);
+    container.appendChild(el('div', { className: 'muted', text: 'Loading cameras...' }));
+    try {
+      cameras = await apiFetch('/api/v1/cameras?include_removed=true');
+      if (!disposed) render();
+    } catch (err) {
+      if (!disposed) {
+        clearEl(container);
+        container.appendChild(el('div', { className: 'alert error', text: err.message }));
+      }
+    }
+  }
+
+  const unsub = subscribeStatus((ev) => {
+    if (disposed) return;
+    if (ev.type === 'camera_status' && ev.camera_id) {
+      updateCardStatus(ev.camera_id, ev.status);
+    } else if ((ev.type === 'status' || ev.type === 'system_status') && ev.cameras) {
+      for (const [id, st] of Object.entries(ev.cameras)) {
+        updateCardStatus(id, st);
+      }
+    }
+  });
+
+  await loadCameras();
+
+  return () => {
+    disposed = true;
+    unsub();
+  };
+}
+
+// =========================================================================
+// System View
+// =========================================================================
+
+async function mountSystemView(container) {
+  let disposed = false;
+  let sysData = null;
+
+  function render() {
+    if (disposed || !sysData) return;
+    clearEl(container);
+
+    const storageBadge = el('span', {
+      className: `badge ${sysData.storage_available ? 'ok' : 'danger'}`,
+      text: sysData.storage_available ? 'Available' : 'Unavailable',
+    });
+    const ffmpegBadge = el('span', {
+      className: `badge ${sysData.ffmpeg_available ? 'ok' : 'warn'}`,
+      text: sysData.ffmpeg_available ? 'Available' : 'Unavailable',
+    });
+
+    const kv = (k, v) => el('div', { className: 'kv-item' },
+      el('span', { className: 'muted', text: k }),
+      el('span', { className: 'mono', text: v }),
+    );
+
+    const storageCard = el('div', { className: 'card' },
+      el('div', { className: 'page-header', style: 'margin-bottom:10px;' },
+        el('h3', { style: 'margin:0', text: 'Storage' }),
+        storageBadge,
+      ),
+      sysData.storage_error ? el('div', { className: 'alert error', text: sysData.storage_error }) : null,
+      sysData.floor_paused ? el('div', { className: 'alert warn', text: 'Free-space floor reached: continuous fallback paused.' }) : null,
+      el('div', { className: 'kv-list' },
+        kv('Directory', sysData.storage_dir || '(not configured)'),
+        kv('Used by Segments', formatBytes(sysData.total_segment_bytes)),
+        kv('Free Space', sysData.free_bytes !== null && sysData.free_bytes !== undefined ? formatBytes(sysData.free_bytes) : 'Unknown'),
+        kv('Min Free Floor', formatBytes(sysData.min_free_bytes)),
+        kv('Unfinalised Segments', String(sysData.unfinalised_count)),
+        kv('Damaged Segments', String(sysData.damaged_count)),
+        kv('Keyframe Mismatches', String(sysData.keyframe_mismatches)),
+      ),
+    );
+
+    const dec = (sysData.ffmpeg_info && sysData.ffmpeg_info.decoders) || {};
+    const ffmpegCard = el('div', { className: 'card' },
+      el('div', { className: 'page-header', style: 'margin-bottom:10px;' },
+        el('h3', { style: 'margin:0', text: 'FFmpeg & Build' }),
+        ffmpegBadge,
+      ),
+      sysData.ffmpeg_error ? el('div', { className: 'alert warn', text: sysData.ffmpeg_error }) : null,
+      sysData.ffmpeg_install_hint ? el('div', { className: 'alert', text: sysData.ffmpeg_install_hint }) : null,
+      el('div', { className: 'kv-list' },
+        kv('wardreel Version', sysData.version || 'dev'),
+        kv('FFmpeg Version', (sysData.ffmpeg_info && sysData.ffmpeg_info.version) || 'n/a'),
+        kv('H.264 Decoder', dec.h264 ? 'Yes' : 'No'),
+        kv('H.265 Decoder', dec.h265 ? 'Yes' : 'No'),
+      ),
+    );
+
+    const storageDirInput = el('input', { type: 'text', value: sysData.storage_dir || '' });
+    const minFreeInput = el('input', { type: 'number', min: 0, value: sysData.min_free_bytes });
+    const segLenInput = el('input', { type: 'number', min: 10, max: 3600, value: sysData.segment_len_sec });
+    const slotBytesInput = el('input', { type: 'number', min: 0, value: sysData.slot_bytes });
+    const formErr = el('div', { className: 'alert error', style: 'display:none' });
+    const saveBtn = el('button', { type: 'submit', className: 'primary', text: 'Save Settings' });
+
+    const settingsForm = el('form', {
+      className: 'form-grid',
+      onsubmit: async (e) => {
+        e.preventDefault();
+        formErr.style.display = 'none';
+        saveBtn.disabled = true;
+        try {
+          const payload = {
+            min_free_bytes: Number(minFreeInput.value),
+            segment_len_sec: Number(segLenInput.value),
+            slot_bytes: Number(slotBytesInput.value),
+          };
+          if (storageDirInput.value.trim() !== '') {
+            payload.storage_dir = storageDirInput.value.trim();
+          }
+          sysData = await apiFetch('/api/v1/system/settings', {
+            method: 'PUT',
+            body: payload,
+          });
+          showToast('System settings saved.', 'ok');
+          render();
+        } catch (err) {
+          formErr.style.display = '';
+          formErr.textContent = err.message;
+        } finally {
+          saveBtn.disabled = false;
+        }
+      },
+    },
+      formErr,
+      el('div', { className: 'field' }, el('label', { text: 'Storage Directory' }), storageDirInput),
+      el('div', { className: 'form-row' },
+        el('div', { className: 'field' }, el('label', { text: 'Min Free Space Floor (bytes)' }), minFreeInput),
+        el('div', { className: 'field' }, el('label', { text: 'Segment Length (sec, 10–3600)' }), segLenInput),
+        el('div', { className: 'field' }, el('label', { text: 'Slot Size (bytes, 0 = auto, or 65536–16777216)' }), slotBytesInput),
+      ),
+      el('div', { className: 'action-row' }, saveBtn),
+    );
+
+    container.appendChild(el('div', { className: 'page-header' },
+      el('h1', { text: 'System' }),
+      el('button', { type: 'button', text: 'Refresh', onclick: load }),
+    ));
+    container.appendChild(el('div', { className: 'sys-grid' }, storageCard, ffmpegCard));
+    container.appendChild(el('div', { className: 'card' },
+      el('h3', { style: 'margin-top:0', text: 'Storage & Segment Settings' }),
+      settingsForm,
+    ));
+  }
+
+  async function load() {
+    clearEl(container);
+    container.appendChild(el('div', { className: 'muted', text: 'Loading system status...' }));
+    try {
+      sysData = await apiFetch('/api/v1/system');
+      if (!disposed) render();
+    } catch (err) {
+      if (!disposed) {
+        clearEl(container);
+        container.appendChild(el('div', { className: 'alert error', text: err.message }));
+      }
+    }
+  }
+
+  const unsub = subscribeStatus((ev) => {
+    if (disposed || !sysData || !ev.system) return;
+    if (ev.type === 'system_status' || ev.type === 'status') {
+      sysData = {
+        ...sysData,
+        storage_available: ev.system.storage_available,
+        storage_error: ev.system.storage_error,
+        unfinalised_count: ev.system.unfinalised_count,
+        damaged_count: ev.system.damaged_count,
+        keyframe_mismatches: ev.system.keyframe_mismatches,
+        floor_paused: ev.system.floor_paused,
+        ffmpeg_available: ev.system.ffmpeg_available,
+        ffmpeg_error: ev.system.ffmpeg_error,
+      };
+      // Avoid resetting active settings form inputs while user may be typing;
+      // refresh only when no input inside the settings form is focused.
+      const activeEl = document.activeElement;
+      if (!activeEl || !container.contains(activeEl) || activeEl.tagName !== 'INPUT') {
+        render();
+      }
+    }
+  });
+
+  await load();
+
+  return () => {
+    disposed = true;
+    unsub();
+  };
+}
+
+// =========================================================================
+// Bootstrap
+// =========================================================================
+
+window.addEventListener('popstate', () => {
+  if (authState.authenticated) {
+    renderRoute();
+  }
+});
+
+window.addEventListener('beforeunload', () => {
+  closeSSE();
+  teardownActiveView();
+});
+
+async function bootstrap() {
+  try {
+    authState = await apiFetch('/api/v1/auth/status', { skipAuthRedirect: true });
+    if (authState.authenticated) {
+      startAuthenticatedShell();
+    } else {
+      renderAuthView();
+    }
+  } catch (err) {
+    clearEl(rootEl);
+    rootEl.appendChild(el('div', { className: 'auth-wrap' },
+      el('div', { className: 'card' },
+        el('div', { className: 'alert error', text: `Failed to contact wardreel server: ${err.message}` }),
+        el('button', { type: 'button', className: 'primary', text: 'Retry', onclick: bootstrap }),
+      ),
+    ));
+  }
+}
+
+bootstrap();
