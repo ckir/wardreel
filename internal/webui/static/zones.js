@@ -45,6 +45,9 @@ export async function mountZonesView(container, ctx, cameraId) {
 
   let snapshotImg = null;
   let snapshotURL = null;
+  let snapshotSeq = 0;
+  let unsub = null;
+  let removeListeners = () => {};
   let snapshotMessageEl = null;
   let canvasEl = null;
   let zoneListEl = null;
@@ -344,7 +347,12 @@ export async function mountZonesView(container, ctx, cameraId) {
     const state = (st && st.motion_state) || 'unknown';
     const reason = (st && st.motion_reason) || '';
     const scores = (st && st.motion_scores) || {};
-    const threshold = zonePercentInput ? Number(zonePercentInput.value) : (camera ? camera.motion_zone_percent : 1);
+    const fallbackThreshold = (camera && Number.isFinite(Number(camera.motion_zone_percent)))
+      ? Number(camera.motion_zone_percent)
+      : 1;
+    const rawThreshold = zonePercentInput ? String(zonePercentInput.value ?? '').trim() : '';
+    const parsedThreshold = rawThreshold === '' ? NaN : Number(rawThreshold);
+    const threshold = Number.isFinite(parsedThreshold) ? parsedThreshold : fallbackThreshold;
 
     const badgeClass = state === 'active' ? 'ok' : (state === 'unavailable' ? 'danger' : 'accent');
     meterBoxEl.appendChild(el('div', { className: 'action-row', style: 'margin-bottom:8px;align-items:center;' },
@@ -382,6 +390,7 @@ export async function mountZonesView(container, ctx, cameraId) {
 
   async function loadSnapshot() {
     if (!snapshotMessageEl || disposed) return;
+    const mySeq = ++snapshotSeq;
     snapshotMessageEl.className = 'muted';
     snapshotMessageEl.textContent = 'Loading snapshot...';
     try {
@@ -389,7 +398,7 @@ export async function mountZonesView(container, ctx, cameraId) {
         method: 'GET',
         credentials: 'same-origin',
       });
-      if (disposed) return;
+      if (disposed || mySeq !== snapshotSeq) return;
       if (res.status === 401) {
         ctx.onUnauthorized();
         return;
@@ -402,6 +411,7 @@ export async function mountZonesView(container, ctx, cameraId) {
         } catch {
           // Ignore non-JSON bodies.
         }
+        if (disposed || mySeq !== snapshotSeq) return;
         snapshotImg = null;
         revokeSnapshotURL();
         snapshotMessageEl.className = 'alert warn';
@@ -411,12 +421,16 @@ export async function mountZonesView(container, ctx, cameraId) {
       }
 
       const blob = await res.blob();
-      if (disposed) return;
-      revokeSnapshotURL();
-      snapshotURL = URL.createObjectURL(blob);
+      if (disposed || mySeq !== snapshotSeq) return;
+      const nextURL = URL.createObjectURL(blob);
       const img = new Image();
       img.onload = () => {
-        if (disposed) return;
+        if (disposed || mySeq !== snapshotSeq) {
+          URL.revokeObjectURL(nextURL);
+          return;
+        }
+        revokeSnapshotURL();
+        snapshotURL = nextURL;
         snapshotImg = img;
         if (img.naturalWidth > 0 && img.naturalHeight > 0) {
           canvasEl.width = 960;
@@ -427,16 +441,22 @@ export async function mountZonesView(container, ctx, cameraId) {
         drawCanvas();
       };
       img.onerror = () => {
-        if (disposed) return;
+        if (disposed || mySeq !== snapshotSeq) {
+          URL.revokeObjectURL(nextURL);
+          return;
+        }
+        URL.revokeObjectURL(nextURL);
         snapshotImg = null;
+        revokeSnapshotURL();
         snapshotMessageEl.className = 'alert warn';
         snapshotMessageEl.textContent = 'Failed to decode snapshot JPEG.';
         drawCanvas();
       };
-      img.src = snapshotURL;
+      img.src = nextURL;
     } catch {
-      if (!disposed) {
+      if (!disposed && mySeq === snapshotSeq) {
         snapshotImg = null;
+        revokeSnapshotURL();
         snapshotMessageEl.className = 'alert warn';
         snapshotMessageEl.textContent = 'Failed to load snapshot.';
         drawCanvas();
@@ -502,6 +522,9 @@ export async function mountZonesView(container, ctx, cameraId) {
     canvasEl = el('canvas', { width: 960, height: 540 });
 
     canvasEl.addEventListener('mousedown', (evt) => {
+      if (drawMode && evt.detail >= 2) {
+        return;
+      }
       const [nx, ny] = canvasCoords(evt);
       if (drawMode) {
         if (draftPoints.length >= 3) {
@@ -510,6 +533,14 @@ export async function mountZonesView(container, ctx, cameraId) {
           const dy = (ny - fy) * canvasEl.height;
           if (Math.hypot(dx, dy) <= 14) {
             commitDraft();
+            return;
+          }
+        }
+        if (draftPoints.length > 0) {
+          const [lx, ly] = draftPoints[draftPoints.length - 1];
+          const ldx = (nx - lx) * canvasEl.width;
+          const ldy = (ny - ly) * canvasEl.height;
+          if (Math.hypot(ldx, ldy) < 3) {
             return;
           }
         }
@@ -545,11 +576,12 @@ export async function mountZonesView(container, ctx, cameraId) {
       drawCanvas();
     });
 
-    canvasEl.addEventListener('mousemove', (evt) => {
+    const onDragMove = (evt) => {
       if (!dragVertex || !zones[dragVertex.zoneIdx]) return;
       zones[dragVertex.zoneIdx].points[dragVertex.ptIdx] = canvasCoords(evt);
       drawCanvas();
-    });
+    };
+    window.addEventListener('mousemove', onDragMove);
 
     const stopDrag = () => {
       dragVertex = null;
@@ -577,7 +609,7 @@ export async function mountZonesView(container, ctx, cameraId) {
 
     // Sensitivity form
     const pxThreshRange = el('input', { type: 'range', min: 1, max: 255, value: camera.motion_pixel_threshold });
-    const pxThreshNum = el('input', { type: 'number', min: 0, max: 255, value: camera.motion_pixel_threshold });
+    const pxThreshNum = el('input', { type: 'number', min: 1, max: 255, value: camera.motion_pixel_threshold });
     pxThreshRange.addEventListener('input', () => { pxThreshNum.value = pxThreshRange.value; });
     pxThreshNum.addEventListener('input', () => { pxThreshRange.value = pxThreshNum.value; });
 
@@ -617,7 +649,7 @@ export async function mountZonesView(container, ctx, cameraId) {
       },
     },
       el('div', { className: 'field' },
-        el('label', { text: 'Pixel Threshold (0–255)' }),
+        el('label', { text: 'Pixel Threshold (1–255)' }),
         pxThreshRange,
         pxThreshNum,
       ),
@@ -666,26 +698,50 @@ export async function mountZonesView(container, ctx, cameraId) {
     renderMotionMeter(ctx.getCameraStatus(camera.id) || camera.status);
 
     return () => {
+      window.removeEventListener('mousemove', onDragMove);
       window.removeEventListener('mouseup', stopDrag);
     };
+  }
+
+  const cleanup = () => {
+    disposed = true;
+    if (unsub) {
+      unsub();
+      unsub = null;
+    }
+    removeListeners();
+    removeListeners = () => {};
+    revokeSnapshotURL();
+  };
+  if (typeof ctx.onDispose === 'function') {
+    ctx.onDispose(cleanup);
   }
 
   clearEl(container);
   container.appendChild(el('div', { className: 'muted', text: 'Loading zone editor...' }));
 
-  let removeListeners = () => {};
   try {
     const [camData, zoneData] = await Promise.all([
       ctx.apiFetch(`/api/v1/cameras/${encodeURIComponent(cameraId)}`),
       ctx.apiFetch(`/api/v1/cameras/${encodeURIComponent(cameraId)}/zones`),
     ]);
-    if (disposed) return () => {};
+    if (disposed) return cleanup;
     camera = camData;
     zones = zoneData.map((z) => ({
       name: z.name,
       mode: z.mode,
       points: parseZonePoints(z),
     }));
+    unsub = ctx.subscribeStatus((ev) => {
+      if (disposed || !camera) return;
+      if (ev.type === 'camera_status' && ev.camera_id === camera.id) {
+        camera.status = ev.status || null;
+        renderMotionMeter(camera.status);
+      } else if ((ev.type === 'status' || ev.type === 'system_status') && ev.cameras) {
+        camera.status = ev.cameras[camera.id] || null;
+        renderMotionMeter(camera.status);
+      }
+    });
     removeListeners = renderView();
     await loadSnapshot();
   } catch (err) {
@@ -698,21 +754,5 @@ export async function mountZonesView(container, ctx, cameraId) {
     }
   }
 
-  const unsub = ctx.subscribeStatus((ev) => {
-    if (disposed || !camera) return;
-    if (ev.type === 'camera_status' && ev.camera_id === camera.id) {
-      camera.status = ev.status || null;
-      renderMotionMeter(camera.status);
-    } else if ((ev.type === 'status' || ev.type === 'system_status') && ev.cameras) {
-      camera.status = ev.cameras[camera.id] || null;
-      renderMotionMeter(camera.status);
-    }
-  });
-
-  return () => {
-    disposed = true;
-    unsub();
-    removeListeners();
-    revokeSnapshotURL();
-  };
+  return cleanup;
 }

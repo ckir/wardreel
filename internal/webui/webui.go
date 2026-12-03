@@ -4,7 +4,10 @@ package webui
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
+	"fmt"
 	"io/fs"
 	"mime"
 	"net/http"
@@ -16,13 +19,47 @@ import (
 //go:embed static/*
 var staticFS embed.FS
 
+type staticAsset struct {
+	data        []byte
+	etag        string
+	contentType string
+}
+
 // Handler returns an http.Handler serving the embedded static web UI with
 // extensionless SPA fallback, strict GET/HEAD enforcement, nosniff headers,
-// and 404 isolation for /api paths.
+// strong ETag / no-cache headers, and 404 isolation for /api paths.
 func Handler() http.Handler {
 	sub, err := fs.Sub(staticFS, "static")
 	if err != nil {
 		panic("webui: static sub-fs: " + err.Error())
+	}
+
+	assets := make(map[string]staticAsset)
+	if err := fs.WalkDir(sub, ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		data, readErr := fs.ReadFile(sub, p)
+		if readErr != nil {
+			return readErr
+		}
+		sum := sha256.Sum256(data)
+		assets[p] = staticAsset{
+			data:        data,
+			etag:        fmt.Sprintf("%q", hex.EncodeToString(sum[:])),
+			contentType: contentTypeFor(p),
+		}
+		return nil
+	}); err != nil {
+		panic("webui: load static assets: " + err.Error())
+	}
+
+	indexAsset, ok := assets["index.html"]
+	if !ok {
+		panic("webui: missing static/index.html")
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -41,18 +78,14 @@ func Handler() http.Handler {
 		}
 
 		if clean == "/" || clean == "/index.html" {
-			serveStaticFile(w, r, sub, "index.html", "no-cache")
+			serveStaticAsset(w, r, "index.html", indexAsset)
 			return
 		}
 
 		rel := strings.TrimPrefix(clean, "/")
-		if f, err := sub.Open(rel); err == nil {
-			info, statErr := f.Stat()
-			_ = f.Close()
-			if statErr == nil && !info.IsDir() {
-				serveStaticFile(w, r, sub, rel, "")
-				return
-			}
+		if asset, exists := assets[rel]; exists {
+			serveStaticAsset(w, r, rel, asset)
+			return
 		}
 
 		if path.Ext(clean) != "" {
@@ -60,29 +93,23 @@ func Handler() http.Handler {
 			return
 		}
 
-		serveStaticFile(w, r, sub, "index.html", "no-cache")
+		serveStaticAsset(w, r, "index.html", indexAsset)
 	})
 }
 
 func isAPIPath(p string) bool {
-	return p == "/api" || strings.HasPrefix(p, "/api/")
+	trimmed := strings.TrimLeft(p, "/")
+	return trimmed == "api" || strings.HasPrefix(trimmed, "api/")
 }
 
-func serveStaticFile(w http.ResponseWriter, r *http.Request, fsys fs.FS, name, cacheControl string) {
-	data, err := fs.ReadFile(fsys, name)
-	if err != nil {
-		http.NotFound(w, r)
-		return
+func serveStaticAsset(w http.ResponseWriter, r *http.Request, name string, asset staticAsset) {
+	if asset.contentType != "" {
+		w.Header().Set("Content-Type", asset.contentType)
 	}
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", asset.etag)
 
-	if ct := contentTypeFor(name); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
-	if cacheControl != "" {
-		w.Header().Set("Cache-Control", cacheControl)
-	}
-
-	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
+	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(asset.data))
 }
 
 func contentTypeFor(name string) string {

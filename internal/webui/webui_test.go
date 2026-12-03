@@ -64,36 +64,93 @@ func TestWebUIEmbeddedAssetsAndRoutes(t *testing.T) {
 		if !asset.mimeCheck(ct) {
 			t.Errorf("GET %s Content-Type = %q, want %s", asset.path, ct, asset.wantDesc)
 		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
+			t.Errorf("GET %s Cache-Control = %q, want no-cache", asset.path, cc)
+		}
+		etag := rec.Header().Get("ETag")
+		if etag == "" || !strings.HasPrefix(etag, `"`) || !strings.HasSuffix(etag, `"`) {
+			t.Errorf("GET %s ETag = %q, want non-empty strong quoted ETag", asset.path, etag)
+		}
 		if xcto := rec.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
 			t.Errorf("GET %s X-Content-Type-Options = %q, want nosniff", asset.path, xcto)
 		}
 		if rec.Body.Len() == 0 {
 			t.Errorf("GET %s returned empty body", asset.path)
 		}
+
+		// Conditional GET with If-None-Match returns 304 Not Modified.
+		condReq := httptest.NewRequest(http.MethodGet, asset.path, nil)
+		condReq.Header.Set("If-None-Match", etag)
+		condRec := httptest.NewRecorder()
+		h.ServeHTTP(condRec, condReq)
+		if condRec.Code != http.StatusNotModified {
+			t.Errorf("GET %s with If-None-Match=%s status = %d, want 304", asset.path, etag, condRec.Code)
+		}
+		if condRec.Body.Len() != 0 {
+			t.Errorf("GET %s 304 returned non-empty body (%d bytes)", asset.path, condRec.Body.Len())
+		}
+
+		// HEAD on static asset returns 200 with empty body.
+		headReq := httptest.NewRequest(http.MethodHead, asset.path, nil)
+		headRec := httptest.NewRecorder()
+		h.ServeHTTP(headRec, headReq)
+		if headRec.Code != http.StatusOK {
+			t.Errorf("HEAD %s status = %d, want 200", asset.path, headRec.Code)
+		}
+		if headRec.Body.Len() != 0 {
+			t.Errorf("HEAD %s returned non-empty body (%d bytes)", asset.path, headRec.Body.Len())
+		}
 	}
 
-	// 3. Extensionless SPA routes fall back to index.html with 200.
-	spaRoutes := []string{"/live", "/cameras", "/cameras/cam1", "/zones/cam1", "/system"}
-	for _, route := range spaRoutes {
-		req := httptest.NewRequest(http.MethodGet, route, nil)
+	// 1b. Root / also returns a strong quoted ETag and supports If-None-Match -> 304.
+	{
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
+		etag := rec.Header().Get("ETag")
+		if etag == "" || !strings.HasPrefix(etag, `"`) || !strings.HasSuffix(etag, `"`) {
+			t.Errorf("GET / ETag = %q, want non-empty strong quoted ETag", etag)
+		} else {
+			condReq := httptest.NewRequest(http.MethodGet, "/", nil)
+			condReq.Header.Set("If-None-Match", etag)
+			condRec := httptest.NewRecorder()
+			h.ServeHTTP(condRec, condReq)
+			if condRec.Code != http.StatusNotModified {
+				t.Errorf("GET / with If-None-Match=%s status = %d, want 304", etag, condRec.Code)
+			}
+		}
+	}
 
-		if rec.Code != http.StatusOK {
-			t.Fatalf("GET %s status = %d, want 200", route, rec.Code)
-		}
-		ct := rec.Header().Get("Content-Type")
-		if !strings.HasPrefix(ct, "text/html") {
-			t.Errorf("GET %s Content-Type = %q, want text/html...", route, ct)
-		}
-		if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
-			t.Errorf("GET %s Cache-Control = %q, want no-cache", route, cc)
-		}
-		if xcto := rec.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
-			t.Errorf("GET %s X-Content-Type-Options = %q, want nosniff", route, xcto)
-		}
-		if !strings.Contains(rec.Body.String(), "<html") {
-			t.Errorf("GET %s did not return index.html", route)
+	// 3. Extensionless SPA routes fall back to index.html with 200 for GET and HEAD.
+	spaRoutes := []string{"/live", "/cameras", "/cameras/cam1", "/zones/cam1", "/system"}
+	for _, route := range spaRoutes {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			req := httptest.NewRequest(method, route, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s %s status = %d, want 200", method, route, rec.Code)
+			}
+			ct := rec.Header().Get("Content-Type")
+			if !strings.HasPrefix(ct, "text/html") {
+				t.Errorf("%s %s Content-Type = %q, want text/html...", method, route, ct)
+			}
+			if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
+				t.Errorf("%s %s Cache-Control = %q, want no-cache", method, route, cc)
+			}
+			if etag := rec.Header().Get("ETag"); etag == "" || !strings.HasPrefix(etag, `"`) {
+				t.Errorf("%s %s ETag = %q, want strong quoted ETag", method, route, etag)
+			}
+			if xcto := rec.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
+				t.Errorf("%s %s X-Content-Type-Options = %q, want nosniff", method, route, xcto)
+			}
+			if method == http.MethodHead && rec.Body.Len() != 0 {
+				t.Errorf("HEAD %s returned non-empty body (%d bytes)", route, rec.Body.Len())
+			}
+			if method == http.MethodGet && !strings.Contains(rec.Body.String(), "<html") {
+				t.Errorf("GET %s did not return index.html", route)
+			}
 		}
 	}
 
@@ -113,7 +170,16 @@ func TestWebUIEmbeddedAssetsAndRoutes(t *testing.T) {
 	}
 
 	// 5. /api and /api/... never fall back to index.html; return 404.
-	apiPaths := []string{"/api", "/api/", "/api/v1/system", "/api/v1/cameras/cam1", "/foo/../api/v1/auth/status"}
+	apiPaths := []string{
+		"/api",
+		"/api/",
+		"/api/v1/system",
+		"/api/v1/cameras/cam1",
+		"/foo/../api/v1/auth/status",
+		"//api/v1/auth/status",
+		"/api/../index.html",
+		"//api/../index.html",
+	}
 	for _, p := range apiPaths {
 		req := httptest.NewRequest(http.MethodGet, p, nil)
 		rec := httptest.NewRecorder()

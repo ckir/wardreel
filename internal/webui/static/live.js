@@ -1,7 +1,7 @@
 // WebRTC LAN-only live view player and Live Grid view.
 
-function waitForIceGathering(pc, timeoutMs = 1500) {
-  if (pc.iceGatheringState === 'complete') {
+function waitForIceGathering(pc, timeoutMs = 1500, signal = null) {
+  if (pc.iceGatheringState === 'complete' || (signal && signal.aborted)) {
     return Promise.resolve();
   }
   return new Promise((resolve) => {
@@ -10,6 +10,7 @@ function waitForIceGathering(pc, timeoutMs = 1500) {
       if (settled) return;
       settled = true;
       pc.removeEventListener('icegatheringstatechange', onState);
+      if (signal) signal.removeEventListener('abort', finish);
       clearTimeout(timer);
       resolve();
     };
@@ -20,16 +21,17 @@ function waitForIceGathering(pc, timeoutMs = 1500) {
     };
     const timer = setTimeout(finish, timeoutMs);
     pc.addEventListener('icegatheringstatechange', onState);
+    if (signal) signal.addEventListener('abort', finish, { once: true });
   });
 }
 
-function formatLiveError(err, camera) {
+function formatLiveError(err, hasB) {
   const status = err && err.status;
   const msg = (err && err.message) ? err.message : 'Live stream unavailable';
   if (status === 429) {
     return 'Viewer limit reached (429). Close another live viewer and retry.';
   }
-  if (camera && camera.status && camera.status.has_b_frames) {
+  if (hasB) {
     return 'Stream uses B-frames (unsupported in browser WebRTC). Disable B-frames on camera or view recordings.';
   }
   if (status === 503) {
@@ -43,17 +45,24 @@ export function createLiveSession(ctx, camera, videoEl, overlayEl, options = {})
   let pc = null;
   let closed = false;
   let stream = null;
+  let attemptController = null;
 
   videoEl.autoplay = true;
   videoEl.playsInline = true;
   videoEl.muted = options.muted !== false;
+
+  function hasBFrames() {
+    const liveSt = typeof ctx.getCameraStatus === 'function' ? ctx.getCameraStatus(camera.id) : null;
+    const st = liveSt || (camera && camera.status) || null;
+    return !!(st && st.has_b_frames);
+  }
 
   function showOverlay(text, allowRetry = false) {
     if (!overlayEl) return;
     clearEl(overlayEl);
     overlayEl.classList.remove('hidden');
     overlayEl.appendChild(el('div', { text }));
-    if (allowRetry && !closed) {
+    if (allowRetry && !closed && !hasBFrames()) {
       overlayEl.appendChild(el('button', {
         type: 'button',
         className: 'small',
@@ -70,6 +79,12 @@ export function createLiveSession(ctx, camera, videoEl, overlayEl, options = {})
   }
 
   function closePeer() {
+    if (attemptController) {
+      try {
+        attemptController.abort();
+      } catch (_) {}
+      attemptController = null;
+    }
     if (pc) {
       pc.ontrack = null;
       pc.onconnectionstatechange = null;
@@ -81,6 +96,9 @@ export function createLiveSession(ctx, camera, videoEl, overlayEl, options = {})
       }
       pc = null;
     }
+    try {
+      videoEl.pause();
+    } catch (_) {}
     if (videoEl.srcObject) {
       videoEl.srcObject = null;
     }
@@ -91,7 +109,7 @@ export function createLiveSession(ctx, camera, videoEl, overlayEl, options = {})
     if (closed) return;
     closePeer();
 
-    if (camera.status && camera.status.has_b_frames) {
+    if (hasBFrames()) {
       showOverlay('B-frames detected on stream — WebRTC live view is unsupported by browsers.', false);
       return;
     }
@@ -103,9 +121,13 @@ export function createLiveSession(ctx, camera, videoEl, overlayEl, options = {})
 
     showOverlay('Connecting live stream...', false);
 
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    attemptController = controller;
+    let activePC = null;
+
     try {
       pc = new RTCPeerConnection({ iceServers: [] });
-      const activePC = pc;
+      activePC = pc;
       stream = new MediaStream();
 
       activePC.addTransceiver('video', { direction: 'recvonly' });
@@ -130,17 +152,32 @@ export function createLiveSession(ctx, camera, videoEl, overlayEl, options = {})
         if (state === 'connected') {
           hideOverlay();
         } else if (state === 'failed' || state === 'closed') {
-          showOverlay(`WebRTC connection ${state}.`, true);
+          if (state === 'failed') {
+            closePeer();
+          }
+          const hasB = hasBFrames();
+          showOverlay(
+            hasB
+              ? 'Stream uses B-frames (unsupported in browser WebRTC). Disable B-frames on camera or view recordings.'
+              : `WebRTC connection ${state}.`,
+            !hasB,
+          );
         } else if (state === 'disconnected') {
-          showOverlay('WebRTC connection interrupted.', true);
+          const hasB = hasBFrames();
+          showOverlay(
+            hasB
+              ? 'Stream uses B-frames (unsupported in browser WebRTC). Disable B-frames on camera or view recordings.'
+              : 'WebRTC connection interrupted.',
+            !hasB,
+          );
         }
       };
 
       const offer = await activePC.createOffer();
-      if (closed || pc !== activePC) return;
+      if (closed || pc !== activePC || (controller && controller.signal.aborted)) return;
       await activePC.setLocalDescription(offer);
-      await waitForIceGathering(activePC, 1500);
-      if (closed || pc !== activePC) return;
+      await waitForIceGathering(activePC, 1500, controller ? controller.signal : null);
+      if (closed || pc !== activePC || (controller && controller.signal.aborted)) return;
 
       const localSDP = activePC.localDescription ? activePC.localDescription.sdp : offer.sdp;
       const ans = await ctx.apiFetch(
@@ -148,15 +185,29 @@ export function createLiveSession(ctx, camera, videoEl, overlayEl, options = {})
         {
           method: 'POST',
           body: { sdp: localSDP },
+          signal: controller ? controller.signal : undefined,
         },
       );
-      if (closed || pc !== activePC) return;
+      if (closed || pc !== activePC || (controller && controller.signal.aborted)) return;
 
       await activePC.setRemoteDescription({ type: 'answer', sdp: ans.sdp });
     } catch (err) {
-      if (closed) return;
+      if (closed || (controller && controller.signal.aborted)) {
+        return;
+      }
+      if (err && err.name === 'AbortError') {
+        if (activePC && pc === activePC) {
+          closePeer();
+        }
+        return;
+      }
       closePeer();
-      showOverlay(formatLiveError(err, camera), true);
+      const hasB = hasBFrames();
+      showOverlay(formatLiveError(err, hasB), !hasB);
+    } finally {
+      if (attemptController === controller) {
+        attemptController = null;
+      }
     }
   }
 
@@ -184,6 +235,7 @@ export async function mountLiveGrid(container, ctx) {
   let sessions = [];
   let enlargedId = null;
   let cameras = [];
+  let loadSeq = 0;
   const tileStatusEls = new Map();
 
   function closeAllSessions() {
@@ -325,15 +377,18 @@ export async function mountLiveGrid(container, ctx) {
   }
 
   async function load() {
+    const myLoadSeq = ++loadSeq;
+    closeAllSessions();
+    tileStatusEls.clear();
     clearEl(container);
     container.appendChild(el('div', { className: 'muted', text: 'Loading live cameras...' }));
     try {
-      cameras = await ctx.apiFetch('/api/v1/cameras');
-      if (!disposed) {
-        render();
-      }
+      const fetched = await ctx.apiFetch('/api/v1/cameras');
+      if (disposed || myLoadSeq !== loadSeq) return;
+      cameras = fetched;
+      render();
     } catch (err) {
-      if (disposed) return;
+      if (disposed || myLoadSeq !== loadSeq) return;
       clearEl(container);
       container.appendChild(el('div', { className: 'alert error', text: err.message }));
     }
@@ -350,11 +405,16 @@ export async function mountLiveGrid(container, ctx) {
     }
   });
 
-  await load();
-
-  return () => {
+  const cleanup = () => {
     disposed = true;
     unsub();
     closeAllSessions();
   };
+  if (typeof ctx.onDispose === 'function') {
+    ctx.onDispose(cleanup);
+  }
+
+  await load();
+
+  return cleanup;
 }

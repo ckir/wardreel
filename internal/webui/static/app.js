@@ -160,15 +160,32 @@ function startSSE() {
   eventSource = es;
 
   es.onopen = () => {
+    if (eventSource !== es) return;
     setSSEState('Events: Live', 'ok');
   };
-  es.onerror = () => {
-    if (eventSource === es) {
-      setSSEState('Events: Reconnecting', 'warn');
+  es.onerror = async () => {
+    if (eventSource !== es) return;
+    if (typeof EventSource !== 'undefined' && es.readyState === EventSource.CLOSED) {
+      setSSEState('Events: Disconnected', 'danger');
+      try {
+        const st = await apiFetch('/api/v1/auth/status', { skipAuthRedirect: true });
+        if (eventSource !== es) return;
+        if (!st || !st.authenticated) {
+          handleUnauthorized();
+        } else {
+          setSSEState('Events: Disconnected', 'danger');
+        }
+      } catch {
+        if (eventSource !== es) return;
+        setSSEState('Events: Disconnected', 'danger');
+      }
+      return;
     }
+    setSSEState('Events: Reconnecting', 'warn');
   };
 
   const handleSnapshot = (rawEvent) => {
+    if (eventSource !== es) return;
     try {
       const payload = JSON.parse(rawEvent.data);
       if (payload.system) latestSystemSummary = payload.system;
@@ -193,6 +210,7 @@ function startSSE() {
   es.addEventListener('status', handleSnapshot);
   es.addEventListener('system_status', handleSnapshot);
   es.addEventListener('camera_status', (rawEvent) => {
+    if (eventSource !== es) return;
     try {
       const payload = JSON.parse(rawEvent.data);
       if (payload.camera_id && payload.status) {
@@ -256,6 +274,9 @@ async function apiFetch(url, options = {}) {
     credentials: 'same-origin',
     headers: { ...(options.headers || {}) },
   };
+  if (options.signal) {
+    fetchOpts.signal = options.signal;
+  }
   if (options.body !== undefined) {
     fetchOpts.body = typeof options.body === 'string'
       ? options.body
@@ -315,6 +336,8 @@ function navigate(toPath, replace = false) {
 function renderAuthView() {
   closeSSE();
   teardownActiveView();
+  navMountEl = null;
+  viewMountEl = null;
   clearEl(rootEl);
 
   const errorBox = el('div', { className: 'alert error', style: 'display:none' });
@@ -491,6 +514,14 @@ function startAuthenticatedShell() {
   renderRoute();
 }
 
+function safeDecodeRouteParam(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return '';
+  }
+}
+
 async function renderRoute() {
   if (!authState.authenticated || !viewMountEl) return;
   const seq = ++routeSeq;
@@ -498,11 +529,11 @@ async function renderRoute() {
   if (seq !== routeSeq || !authState.authenticated) return;
 
   const pathname = window.location.pathname || '/';
-  if (pathname.startsWith('/cameras/') && !decodeURIComponent(pathname.slice('/cameras/'.length))) {
+  if (pathname.startsWith('/cameras/') && !safeDecodeRouteParam(pathname.slice('/cameras/'.length))) {
     navigate('/cameras', true);
     return;
   }
-  if (pathname.startsWith('/zones/') && !decodeURIComponent(pathname.slice('/zones/'.length))) {
+  if (pathname.startsWith('/zones/') && !safeDecodeRouteParam(pathname.slice('/zones/'.length))) {
     navigate('/cameras', true);
     return;
   }
@@ -512,25 +543,56 @@ async function renderRoute() {
   const routeContainer = el('div', { className: 'route-view' });
   viewMountEl.appendChild(routeContainer);
 
+  const disposeSet = new Set();
+  let routeDisposed = false;
+  const runDispose = () => {
+    if (routeDisposed) return;
+    routeDisposed = true;
+    for (const fn of [...disposeSet]) {
+      try {
+        fn();
+      } catch {
+        // Ignore view teardown errors.
+      }
+    }
+  };
+  const routeCtx = {
+    ...ctx,
+    onDispose(fn) {
+      if (typeof fn !== 'function') return;
+      if (routeDisposed) {
+        try {
+          fn();
+        } catch {
+          // Ignore view teardown errors.
+        }
+        return;
+      }
+      disposeSet.add(fn);
+    },
+  };
+  activeCleanup = runDispose;
+
   let cleanup = null;
   if (pathname === '/' || pathname === '/live') {
-    cleanup = await mountLiveGrid(routeContainer, ctx);
+    cleanup = await mountLiveGrid(routeContainer, routeCtx);
   } else if (pathname === '/cameras') {
-    cleanup = await mountCamerasView(routeContainer, ctx);
+    cleanup = await mountCamerasView(routeContainer, routeCtx);
   } else if (pathname.startsWith('/cameras/')) {
-    const id = decodeURIComponent(pathname.slice('/cameras/'.length));
-    cleanup = await mountCameraView(routeContainer, ctx, id);
+    const id = safeDecodeRouteParam(pathname.slice('/cameras/'.length));
+    cleanup = await mountCameraView(routeContainer, routeCtx, id);
   } else if (pathname.startsWith('/zones/')) {
-    const id = decodeURIComponent(pathname.slice('/zones/'.length));
-    cleanup = await mountZonesView(routeContainer, ctx, id);
+    const id = safeDecodeRouteParam(pathname.slice('/zones/'.length));
+    cleanup = await mountZonesView(routeContainer, routeCtx, id);
   } else if (pathname === '/system') {
-    cleanup = await mountSystemView(routeContainer, ctx);
+    cleanup = await mountSystemView(routeContainer, routeCtx);
   } else {
-    cleanup = await mountLiveGrid(routeContainer, ctx);
+    cleanup = await mountLiveGrid(routeContainer, routeCtx);
   }
 
   if (seq !== routeSeq || !authState.authenticated) {
-    if (typeof cleanup === 'function') {
+    runDispose();
+    if (typeof cleanup === 'function' && !disposeSet.has(cleanup)) {
       try {
         cleanup();
       } catch {
@@ -543,7 +605,12 @@ async function renderRoute() {
     return;
   }
 
-  activeCleanup = typeof cleanup === 'function' ? cleanup : null;
+  activeCleanup = () => {
+    runDispose();
+    if (typeof cleanup === 'function' && !disposeSet.has(cleanup)) {
+      cleanup();
+    }
+  };
 }
 
 // =========================================================================
@@ -555,9 +622,11 @@ function buildTestRTSPURL(rawURL, username, password) {
   if (!username && !password) return trimmed;
   try {
     const u = new URL(trimmed);
-    if (!u.username && !u.password) {
-      if (username) u.username = username;
-      if (password) u.password = password;
+    if (!u.username && username) {
+      u.username = username;
+    }
+    if (!u.password && password) {
+      u.password = password;
     }
     return u.toString();
   } catch {
@@ -568,6 +637,7 @@ function buildTestRTSPURL(rawURL, username, password) {
 async function mountCamerasView(container, appCtx) {
   let disposed = false;
   let cameras = [];
+  let loadSeq = 0;
   const cardRefs = new Map();
 
   function updateCardStatus(camId, st) {
@@ -721,6 +791,18 @@ async function mountCamerasView(container, appCtx) {
       const clearPassCheck = (isEdit && hasExistingPass)
         ? el('input', { type: 'checkbox', checked: false })
         : null;
+      if (clearPassCheck) {
+        passInput.addEventListener('input', () => {
+          if (passInput.value !== '') {
+            clearPassCheck.checked = false;
+          }
+        });
+        clearPassCheck.addEventListener('change', () => {
+          if (clearPassCheck.checked) {
+            passInput.value = '';
+          }
+        });
+      }
       const transportSelect = el('select', {},
         el('option', { value: 'tcp', text: 'tcp' }),
         el('option', { value: 'udp', text: 'udp' }),
@@ -942,8 +1024,21 @@ async function mountCamerasView(container, appCtx) {
     activeModalClosers.add(closeModal);
     const errEl = el('div', { className: 'alert error', style: 'display:none' });
 
+    const closeBtn = el('button', { type: 'button', className: 'small', text: 'Close', onclick: closeModal });
+    const cancelBtn = el('button', { type: 'button', text: 'Cancel', onclick: closeModal });
+    const keepBtn = el('button', { type: 'button', text: 'Keep recordings', onclick: () => doDelete(false) });
+    const deleteBtn = el('button', { type: 'button', className: 'danger', text: 'Delete recordings now', onclick: () => doDelete(true) });
+
+    const setBusy = (busy) => {
+      keepBtn.disabled = busy;
+      deleteBtn.disabled = busy;
+      cancelBtn.disabled = busy;
+      closeBtn.disabled = busy;
+    };
+
     const doDelete = async (deleteRecordings) => {
       errEl.style.display = 'none';
+      setBusy(true);
       try {
         await apiFetch(
           `/api/v1/cameras/${encodeURIComponent(cam.id)}?delete_recordings=${deleteRecordings ? 'true' : 'false'}`,
@@ -955,20 +1050,22 @@ async function mountCamerasView(container, appCtx) {
       } catch (err) {
         errEl.style.display = '';
         errEl.textContent = err.message;
+      } finally {
+        setBusy(false);
       }
     };
 
     backdrop.appendChild(el('div', { className: 'modal', style: 'max-width:480px;' },
       el('div', { className: 'modal-header' },
         el('h2', { text: `Remove Camera: ${cam.name || cam.id}` }),
-        el('button', { type: 'button', className: 'small', text: 'Close', onclick: closeModal }),
+        closeBtn,
       ),
       errEl,
       el('p', { text: 'Choose whether to keep existing recordings on disk (soft-remove) or permanently delete all recordings and events for this camera.' }),
       el('div', { className: 'action-row', style: 'justify-content:flex-end;margin-top:16px;' },
-        el('button', { type: 'button', text: 'Cancel', onclick: closeModal }),
-        el('button', { type: 'button', text: 'Keep recordings', onclick: () => doDelete(false) }),
-        el('button', { type: 'button', className: 'danger', text: 'Delete recordings now', onclick: () => doDelete(true) }),
+        cancelBtn,
+        keepBtn,
+        deleteBtn,
       ),
     ));
     document.body.appendChild(backdrop);
@@ -1071,13 +1168,16 @@ async function mountCamerasView(container, appCtx) {
   }
 
   async function loadCameras() {
+    const myLoadSeq = ++loadSeq;
     clearEl(container);
     container.appendChild(el('div', { className: 'muted', text: 'Loading cameras...' }));
     try {
-      cameras = await apiFetch('/api/v1/cameras?include_removed=true');
-      if (!disposed) render();
+      const fetched = await apiFetch('/api/v1/cameras?include_removed=true');
+      if (disposed || myLoadSeq !== loadSeq) return;
+      cameras = fetched;
+      render();
     } catch (err) {
-      if (!disposed) {
+      if (!disposed && myLoadSeq === loadSeq) {
         clearEl(container);
         container.appendChild(el('div', { className: 'alert error', text: err.message }));
       }
@@ -1095,21 +1195,27 @@ async function mountCamerasView(container, appCtx) {
     }
   });
 
-  await loadCameras();
-
-  return () => {
+  const cleanup = () => {
     disposed = true;
     unsub();
   };
+  if (appCtx && typeof appCtx.onDispose === 'function') {
+    appCtx.onDispose(cleanup);
+  }
+
+  await loadCameras();
+
+  return cleanup;
 }
 
 // =========================================================================
 // System View
 // =========================================================================
 
-async function mountSystemView(container) {
+async function mountSystemView(container, appCtx) {
   let disposed = false;
   let sysData = null;
+  let loadSeq = 0;
   let statusRefs = null;
   let formRefs = null;
 
@@ -1317,15 +1423,18 @@ async function mountSystemView(container) {
   }
 
   async function load() {
+    const myLoadSeq = ++loadSeq;
     statusRefs = null;
     formRefs = null;
     clearEl(container);
     container.appendChild(el('div', { className: 'muted', text: 'Loading system status...' }));
     try {
-      sysData = await apiFetch('/api/v1/system');
-      if (!disposed) renderShell();
+      const fetched = await apiFetch('/api/v1/system');
+      if (disposed || myLoadSeq !== loadSeq) return;
+      sysData = fetched;
+      renderShell();
     } catch (err) {
-      if (!disposed) {
+      if (!disposed && myLoadSeq === loadSeq) {
         clearEl(container);
         container.appendChild(el('div', { className: 'alert error', text: err.message }));
       }
@@ -1350,12 +1459,17 @@ async function mountSystemView(container) {
     }
   });
 
-  await load();
-
-  return () => {
+  const cleanup = () => {
     disposed = true;
     unsub();
   };
+  if (appCtx && typeof appCtx.onDispose === 'function') {
+    appCtx.onDispose(cleanup);
+  }
+
+  await load();
+
+  return cleanup;
 }
 
 // =========================================================================

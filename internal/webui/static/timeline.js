@@ -12,24 +12,27 @@ function todayInputValue() {
 
 function dayRangeFromInput(dateStr) {
   const parts = String(dateStr || '').split('-').map(Number);
-  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
-    const now = new Date();
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-    return {
-      fromMs: start.getTime(),
-      toMs: start.getTime() + DAY_MS,
-      fromISO: start.toISOString(),
-      toISO: new Date(start.getTime() + DAY_MS).toISOString(),
-    };
+  let d = null;
+  if (parts.length === 3 && parts.every((n) => Number.isFinite(n))) {
+    const [y, m, day] = parts;
+    const candidate = new Date(y, m - 1, day, 0, 0, 0, 0);
+    if (!Number.isNaN(candidate.getTime())) {
+      const endCandidate = new Date(candidate.getTime() + DAY_MS);
+      if (!Number.isNaN(endCandidate.getTime())) {
+        d = candidate;
+      }
+    }
   }
-  const [y, m, d] = parts;
-  const start = new Date(y, m - 1, d, 0, 0, 0, 0);
-  const fromMs = start.getTime();
+  if (!d || Number.isNaN(d.getTime())) {
+    const now = new Date();
+    d = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+  }
+  const fromMs = d.getTime();
   const toMs = fromMs + DAY_MS;
   return {
     fromMs,
     toMs,
-    fromISO: new Date(fromMs).toISOString(),
+    fromISO: d.toISOString(),
     toISO: new Date(toMs).toISOString(),
   };
 }
@@ -55,11 +58,38 @@ export async function mountCameraView(container, ctx, cameraId) {
   let timelineData = { segments: [], events: [] };
   let currentRange = dayRangeFromInput(todayInputValue());
   let currentSegmentId = null;
+  let playSeq = 0;
+  let timelineSeq = 0;
+  let unsub = null;
   let playbackVideo = null;
   let playbackStatusEl = null;
   let timelineAreaEl = null;
   let statusBadgeEl = null;
   let statusMetaEl = null;
+
+  const cleanup = () => {
+    disposed = true;
+    if (unsub) {
+      unsub();
+      unsub = null;
+    }
+    if (liveSession) {
+      liveSession.close();
+      liveSession = null;
+    }
+    if (playbackVideo) {
+      const video = playbackVideo;
+      playbackVideo = null;
+      try {
+        video.pause();
+      } catch (_) {}
+      video.removeAttribute('src');
+      video.load();
+    }
+  };
+  if (typeof ctx.onDispose === 'function') {
+    ctx.onDispose(cleanup);
+  }
 
   function setPlaybackStatus(kind, msg) {
     if (!playbackStatusEl) return;
@@ -101,7 +131,8 @@ export async function mountCameraView(container, ctx, cameraId) {
     statusMetaEl.textContent = parts.join(' | ') || 'No live status yet';
   }
 
-  async function inspectSegmentFailure(segId, fallbackStatus) {
+  async function inspectSegmentFailure(segId, fallbackStatus, expectedPlaySeq) {
+    const myPlaySeq = expectedPlaySeq !== undefined ? expectedPlaySeq : ++playSeq;
     try {
       const res = await fetch(`/api/v1/segments/${segId}`, {
         method: 'GET',
@@ -110,7 +141,7 @@ export async function mountCameraView(container, ctx, cameraId) {
           Range: 'bytes=0-0',
         },
       });
-      if (disposed) return;
+      if (disposed || currentSegmentId !== segId || playSeq !== myPlaySeq) return;
       if (res.status === 401) {
         ctx.onUnauthorized();
         return;
@@ -129,18 +160,20 @@ export async function mountCameraView(container, ctx, cameraId) {
       let msg = `Segment #${segId} unavailable (${res.status})`;
       try {
         const body = await res.json();
+        if (disposed || currentSegmentId !== segId || playSeq !== myPlaySeq) return;
         if (body && body.error) {
           msg = `HTTP ${res.status}: ${body.error}`;
         }
       } catch {
         // Ignore non-JSON error bodies.
       }
+      if (disposed || currentSegmentId !== segId || playSeq !== myPlaySeq) return;
       if (retryAfter) {
         msg += ` (retry after ${retryAfter}s)`;
       }
       setPlaybackStatus('error', msg);
     } catch {
-      if (!disposed) {
+      if (!disposed && currentSegmentId === segId && playSeq === myPlaySeq) {
         setPlaybackStatus('error', `Failed to fetch segment #${segId}${fallbackStatus ? ` (${fallbackStatus})` : ''}.`);
       }
     }
@@ -148,33 +181,36 @@ export async function mountCameraView(container, ctx, cameraId) {
 
   async function playSegment(seg) {
     if (!seg || disposed || !playbackVideo) return;
-    currentSegmentId = seg.id;
+    const segId = seg.id;
+    const myPlaySeq = ++playSeq;
+    currentSegmentId = segId;
     renderTimelineContent();
-    setPlaybackStatus('ok', `Loading segment #${seg.id} (${ctx.formatTimeLocal(seg.start_utc)})...`);
+    setPlaybackStatus('ok', `Loading segment #${segId} (${ctx.formatTimeLocal(seg.start_utc)})...`);
 
-    const url = `/api/v1/segments/${seg.id}`;
+    const url = `/api/v1/segments/${segId}`;
     try {
       const headRes = await fetch(url, {
         method: 'HEAD',
         credentials: 'same-origin',
       });
-      if (disposed) return;
+      if (disposed || currentSegmentId !== segId || playSeq !== myPlaySeq) return;
       if (headRes.status === 401) {
         ctx.onUnauthorized();
         return;
       }
       if (!headRes.ok) {
-        await inspectSegmentFailure(seg.id, headRes.status);
+        await inspectSegmentFailure(segId, headRes.status, myPlaySeq);
         return;
       }
 
+      if (disposed || currentSegmentId !== segId || playSeq !== myPlaySeq || !playbackVideo) return;
       playbackVideo.src = url;
       playbackVideo.load();
-      setPlaybackStatus('ok', `Playing segment #${seg.id} — ${ctx.formatTimeLocal(seg.start_utc)} (${seg.state}${seg.fallback ? ', fallback' : ''})`);
+      setPlaybackStatus('ok', `Playing segment #${segId} — ${ctx.formatTimeLocal(seg.start_utc)} (${seg.state}${seg.fallback ? ', fallback' : ''})`);
       playbackVideo.play().catch(() => {});
     } catch {
-      if (!disposed) {
-        setPlaybackStatus('error', `Network error loading segment #${seg.id}.`);
+      if (!disposed && currentSegmentId === segId && playSeq === myPlaySeq) {
+        setPlaybackStatus('error', `Network error loading segment #${segId}.`);
       }
     }
   }
@@ -365,24 +401,27 @@ export async function mountCameraView(container, ctx, cameraId) {
   }
 
   async function loadTimeline(dateStr) {
-    currentRange = dayRangeFromInput(dateStr);
+    const myTimelineSeq = ++timelineSeq;
+    const range = dayRangeFromInput(dateStr);
+    currentRange = range;
     if (timelineAreaEl) {
       clearEl(timelineAreaEl);
       timelineAreaEl.appendChild(el('div', { className: 'muted', text: 'Loading 24h timeline...' }));
     }
     try {
       const q = new URLSearchParams({
-        from: currentRange.fromISO,
-        to: currentRange.toISO,
+        from: range.fromISO,
+        to: range.toISO,
       });
-      timelineData = await ctx.apiFetch(
+      const data = await ctx.apiFetch(
         `/api/v1/cameras/${encodeURIComponent(cameraId)}/timeline?${q.toString()}`,
       );
-      if (!disposed) {
-        renderTimelineContent();
-      }
+      if (disposed || myTimelineSeq !== timelineSeq) return;
+      timelineData = data;
+      currentRange = range;
+      renderTimelineContent();
     } catch (err) {
-      if (disposed || !timelineAreaEl) return;
+      if (disposed || myTimelineSeq !== timelineSeq || !timelineAreaEl) return;
       clearEl(timelineAreaEl);
       timelineAreaEl.appendChild(el('div', { className: 'alert error', text: err.message }));
     }
@@ -460,7 +499,7 @@ export async function mountCameraView(container, ctx, cameraId) {
     });
     playbackVideo.addEventListener('error', () => {
       if (!disposed && currentSegmentId) {
-        inspectSegmentFailure(currentSegmentId);
+        inspectSegmentFailure(currentSegmentId, null, playSeq);
       }
     });
 
@@ -499,7 +538,7 @@ export async function mountCameraView(container, ctx, cameraId) {
 
   try {
     const allCams = await ctx.apiFetch('/api/v1/cameras?include_removed=true');
-    if (disposed) return () => {};
+    if (disposed) return cleanup;
     camera = allCams.find((c) => c.id === cameraId) || null;
     if (!camera) {
       clearEl(container);
@@ -507,8 +546,18 @@ export async function mountCameraView(container, ctx, cameraId) {
         el('div', { className: 'alert error', text: `Camera "${cameraId}" was not found.` }),
         el('button', { type: 'button', text: 'Back to Cameras', onclick: () => ctx.navigate('/cameras') }),
       ));
-      return () => { disposed = true; };
+      return cleanup;
     }
+    unsub = ctx.subscribeStatus((ev) => {
+      if (disposed || !camera) return;
+      if (ev.type === 'camera_status' && ev.camera_id === camera.id) {
+        camera.status = ev.status || null;
+        updateHeaderStatus(camera.status);
+      } else if ((ev.type === 'status' || ev.type === 'system_status') && ev.cameras) {
+        camera.status = ev.cameras[camera.id] || null;
+        updateHeaderStatus(camera.status);
+      }
+    });
     renderShell();
     await loadTimeline(todayInputValue());
   } catch (err) {
@@ -518,28 +567,5 @@ export async function mountCameraView(container, ctx, cameraId) {
     }
   }
 
-  const unsub = ctx.subscribeStatus((ev) => {
-    if (disposed || !camera) return;
-    if (ev.type === 'camera_status' && ev.camera_id === camera.id) {
-      camera.status = ev.status || null;
-      updateHeaderStatus(camera.status);
-    } else if ((ev.type === 'status' || ev.type === 'system_status') && ev.cameras) {
-      camera.status = ev.cameras[camera.id] || null;
-      updateHeaderStatus(camera.status);
-    }
-  });
-
-  return () => {
-    disposed = true;
-    unsub();
-    if (liveSession) {
-      liveSession.close();
-      liveSession = null;
-    }
-    if (playbackVideo) {
-      playbackVideo.pause();
-      playbackVideo.removeAttribute('src');
-      playbackVideo.load();
-    }
-  };
+  return cleanup;
 }
