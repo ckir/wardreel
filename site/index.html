@@ -33,12 +33,72 @@
 
 <header class="hero">
   <div class="wrap">
-    <p class="eyebrow"><span class="rec-dot" aria-hidden="true"></span> Network video recorder</p>
-    <h1>Record every camera. Find any moment.</h1>
-    <p class="subline">wardreel records RTSP cameras (H.264 or H.265) to fragmented MP4, indexed in SQLite, in a single self-contained binary for Windows, Linux and macOS.</p>
-    <div class="hero-actions">
-      <a class="cta" href="https://github.com/ckir/wardreel/releases">Get the latest release</a>
-      <a class="cta-secondary" href="#run">Quick start</a>
+    <div class="hero-grid">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="rec-dot" aria-hidden="true"></span> Network video recorder</p>
+        <h1>Record every camera. Find any moment.</h1>
+        <p class="subline">wardreel records RTSP cameras (H.264 or H.265) to fragmented MP4, indexed in SQLite, in a single self-contained binary for Windows, Linux and macOS.</p>
+        <div class="hero-actions">
+          <a class="cta" href="https://github.com/ckir/wardreel/releases">Get the latest release</a>
+          <a class="cta-secondary" href="#run">Quick start</a>
+        </div>
+        <ul class="hero-facts" aria-label="Key facts">
+          <li>H.264 / H.265</li>
+          <li>Fragmented MP4</li>
+          <li>WebRTC live view</li>
+        </ul>
+      </div>
+
+      <figure class="camview" aria-labelledby="cv-cap">
+        <div class="cv-screen" role="img" aria-label="Illustration of a night-time driveway camera feed. A person walking up the drive is outlined by a motion detection box.">
+          <svg class="cv-scene" viewBox="0 0 480 270" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">
+            <defs>
+              <linearGradient id="cv-sky" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0" stop-color="#0f1a24"/>
+                <stop offset="1" stop-color="#1c2a33"/>
+              </linearGradient>
+              <linearGradient id="cv-ground" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0" stop-color="#22302f"/>
+                <stop offset="1" stop-color="#151d1d"/>
+              </linearGradient>
+              <radialGradient id="cv-lamp" cx="0.5" cy="0" r="0.9">
+                <stop offset="0" stop-color="#ffd58a" stop-opacity="0.35"/>
+                <stop offset="1" stop-color="#ffd58a" stop-opacity="0"/>
+              </radialGradient>
+            </defs>
+            <rect width="480" height="270" fill="url(#cv-sky)"/>
+            <path d="M0 150 L480 135 L480 270 L0 270 Z" fill="url(#cv-ground)"/>
+            <!-- house -->
+            <path d="M250 140 L250 70 L320 30 L400 70 L400 137 Z" fill="#1d2830"/>
+            <rect x="340" y="88" width="34" height="26" fill="#ffcf7a" opacity="0.55"/>
+            <rect x="272" y="96" width="44" height="41" fill="#0d1318"/>
+            <!-- lamp -->
+            <rect x="96" y="60" width="4" height="88" fill="#0d1318"/>
+            <circle cx="98" cy="60" r="5" fill="#ffd58a"/>
+            <path d="M98 60 L30 200 L170 200 Z" fill="url(#cv-lamp)"/>
+            <!-- driveway -->
+            <path d="M200 270 L250 141 L300 139 L380 270 Z" fill="#2a3533" opacity="0.8"/>
+            <!-- parked car -->
+            <path d="M48 196 L62 176 Q68 168 80 168 L126 168 Q138 168 144 176 L158 196 L162 214 L44 214 Z" fill="#0c1216"/>
+            <circle cx="70" cy="214" r="9" fill="#06090b"/>
+            <circle cx="138" cy="214" r="9" fill="#06090b"/>
+            <!-- person -->
+            <g fill="#06090b">
+              <circle cx="292" cy="160" r="7"/>
+              <path d="M284 170 Q292 166 300 170 L303 198 L297 198 L296 224 L290 224 L289 198 L281 198 Z"/>
+            </g>
+          </svg>
+          <div class="cv-scan" aria-hidden="true"></div>
+          <div class="cv-motion" aria-hidden="true"><span>motion</span></div>
+          <div class="cv-hud" aria-hidden="true">
+            <span class="cv-tl">cam-01 &middot; driveway</span>
+            <span class="cv-tr"><span class="rec-dot"></span>REC</span>
+            <span class="cv-bl"><span id="cv-clock">2026-12-04 23:41:07</span></span>
+            <span class="cv-br">H.265 &middot; 2560&times;1440</span>
+          </div>
+        </div>
+        <figcaption id="cv-cap">Illustration: live view with a motion zone triggered.</figcaption>
+      </figure>
     </div>
 
     <figure class="timeline" aria-labelledby="tl-cap">

@@ -12,3 +12,15 @@ document.querySelectorAll('button[data-copy]').forEach((btn) => {
     setTimeout(() => { btn.textContent = 'Copy'; }, 1800);
   });
 });
+
+
+const clock = document.getElementById('cv-clock');
+if (clock) {
+  const pad = (n) => String(n).padStart(2, '0');
+  const tick = () => {
+    const d = new Date();
+    clock.textContent = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  };
+  tick();
+  setInterval(tick, 1000);
+}

@@ -40,7 +40,29 @@ code, kbd { font-family: var(--mono); font-size: 0.9em; background: var(--bg-rai
 .cta-secondary:hover { border-color: var(--amber); color: var(--text); }
 .hero-actions { display: flex; gap: 0.75rem; flex-wrap: wrap; margin: 1.5rem 0 2.5rem; }
 
-.hero { padding: 3rem 0 1rem; border-bottom: 1px solid var(--line); }
+.hero { padding: 3rem 0 1rem; border-bottom: 1px solid var(--line); background: radial-gradient(60rem 30rem at 85% 0%, rgba(255, 181, 71, 0.08), transparent 70%), radial-gradient(40rem 24rem at 0% 100%, rgba(255, 77, 61, 0.06), transparent 70%); }
+.hero-grid { display: grid; gap: 2rem; grid-template-columns: 1fr; align-items: center; margin-bottom: 2.5rem; }
+.hero-grid .hero-actions { margin: 1.5rem 0 1.25rem; }
+.hero-facts { display: flex; flex-wrap: wrap; gap: 0.5rem; list-style: none; margin: 0; padding: 0; }
+.hero-facts li { font-family: var(--mono); font-size: 0.8rem; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0.2rem 0.7rem; }
+@media (min-width: 860px) { .hero-grid { grid-template-columns: 1.05fr 1fr; gap: 2.5rem; } }
+
+.camview { margin: 0; }
+.cv-screen { position: relative; aspect-ratio: 16 / 9; overflow: hidden; border-radius: var(--radius); border: 1px solid var(--line); background: #0a0f14; box-shadow: 0 1.5rem 3rem -1rem rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.02) inset; }
+.cv-scene { position: absolute; inset: 0; width: 100%; height: 100%; display: block; filter: saturate(0.6) contrast(1.05); }
+.cv-scan { position: absolute; inset: 0; pointer-events: none; background: repeating-linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 0 1px, transparent 1px 3px), radial-gradient(ellipse at center, transparent 55%, rgba(0, 0, 0, 0.55)); }
+.cv-motion { position: absolute; left: 56%; top: 54%; width: 10%; height: 31%; border: 2px solid var(--amber); border-radius: 2px; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5), 0 0 12px rgba(255, 181, 71, 0.35); animation: track 6s ease-in-out infinite alternate; }
+.cv-motion span { position: absolute; left: -2px; bottom: 100%; font-family: var(--mono); font-size: 0.65rem; line-height: 1; color: #1a0d00; background: var(--amber); padding: 0.2rem 0.35rem; border-radius: 2px 2px 0 0; white-space: nowrap; }
+@keyframes track { from { transform: translate(0, 0); } to { transform: translate(-6%, -3%); } }
+.cv-hud { position: absolute; inset: 0; padding: 0.6rem 0.75rem; font-family: var(--mono); font-size: clamp(0.62rem, 1.6vw, 0.78rem); color: #e8edf4; text-shadow: 0 1px 2px #000; pointer-events: none; }
+.cv-hud > span { position: absolute; display: inline-flex; align-items: center; background: rgba(0, 0, 0, 0.45); padding: 0.15rem 0.45rem; border-radius: 3px; }
+.cv-tl { top: 0.6rem; left: 0.75rem; }
+.cv-tr { top: 0.6rem; right: 0.75rem; color: var(--rec); font-weight: 700; }
+.cv-tr .rec-dot { width: 0.5rem; height: 0.5rem; margin-right: 0.35rem; }
+.cv-bl { bottom: 0.6rem; left: 0.75rem; font-variant-numeric: tabular-nums; }
+.cv-br { bottom: 0.6rem; right: 0.75rem; color: var(--muted); }
+@media (max-width: 420px) { .cv-br { display: none; } }
+@media (prefers-reduced-motion: reduce) { .cv-motion { animation: none; } }
 .eyebrow { display: inline-flex; align-items: center; color: var(--muted); font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.08em; margin: 0; }
 h1 { font-size: clamp(2rem, 6vw, 3.4rem); line-height: 1.1; margin: 0.75rem 0 1rem; max-width: 18ch; }
 .subline { font-size: 1.15rem; color: var(--muted); max-width: 42rem; margin: 0; }
