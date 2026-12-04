@@ -307,8 +307,9 @@ jobs:
           DATE: ${{ needs.prepare.outputs.date }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $actual = (& "winbin\windows_amd64\wardreel.exe" version).Trim()
+          $raw = & "winbin\windows_amd64\wardreel.exe" version
           if ($LASTEXITCODE -ne 0) { throw "wardreel.exe version exited with $LASTEXITCODE" }
+          $actual = ($raw | Out-String).Trim()
           $expected = "wardreel $($env:VERSION) ($($env:SHORT_COMMIT), $($env:DATE))"
           if ($actual -ne $expected) {
             throw "Unexpected version output: got '$actual', expected '$expected'"
@@ -439,8 +440,9 @@ jobs:
             if (!(Test-Path $exePath)) {
               throw "Installed binary not found at $exePath"
             }
-            $actual = (& $exePath version).Trim()
+            $raw = & $exePath version
             if ($LASTEXITCODE -ne 0) { throw "installed wardreel.exe version exited with $LASTEXITCODE" }
+            $actual = ($raw | Out-String).Trim()
             $expected = "wardreel $($env:VERSION) ($($env:SHORT_COMMIT), $($env:DATE))"
             if ($actual -ne $expected) {
               throw "Unexpected installed version output: got '$actual', expected '$expected'"

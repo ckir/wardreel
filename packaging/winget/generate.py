@@ -173,6 +173,7 @@ def _validate_written_manifests(
     msi_version: str,
     upgrade_code: str,
     repo: str,
+    owner: str,
     expected_installers: list[dict[str, str]],
 ) -> None:
     version_doc = yaml.safe_load(version_file.read_text(encoding="utf-8"))
@@ -231,7 +232,6 @@ def _validate_written_manifests(
         }:
             raise ValueError("AppsAndFeaturesEntries content failed post-write validation")
 
-    owner = repo.split("/", 1)[0]
     locale_doc = yaml.safe_load(locale_file.read_text(encoding="utf-8"))
     if not isinstance(locale_doc, dict):
         raise ValueError("locale manifest did not parse to a mapping")
@@ -402,6 +402,7 @@ def generate(
         msi_version=msi_version,
         upgrade_code=normalized_upgrade_code,
         repo=repo,
+        owner=owner,
         expected_installers=arch_specs,
     )
 
