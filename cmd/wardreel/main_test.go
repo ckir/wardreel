@@ -4,120 +4,47 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
-	"log/slog"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/ckir/wardreel/internal/lock"
 	"github.com/ckir/wardreel/internal/media"
-	"github.com/ckir/wardreel/internal/rtsptest"
 	"github.com/ckir/wardreel/internal/segment"
 	"github.com/ckir/wardreel/internal/storage"
 	"github.com/ckir/wardreel/internal/store"
-	"github.com/ckir/wardreel/internal/testclip"
 )
 
 func TestUsageErrors(t *testing.T) {
 	cases := map[string][]string{
-		"no arguments":    {},
-		"unknown command": {"serve"},
-		"no address":      {"record", "--out", "x"},
-		"no folder":       {"record", "--url", "rtsp://h/s"},
-		"stray argument":  {"record", "--url", "rtsp://h/s", "--out", "x", "extra"},
-		"unknown flag":    {"record", "--nope"},
+		"no arguments":           {},
+		"unknown command":        {"unknown"},
+		"removed record command": {"record", "--url", "rtsp://h/s", "--out", "x"},
+		"serve missing data":     {"serve"},
+		"serve unknown flag":     {"serve", "--nope"},
+		"serve stray arg":        {"serve", "--data", "d", "extra"},
+		"default unknown flag":   {"--nope"},
+		"default missing data":   {"--listen", "127.0.0.1:0"},
 	}
 	for name, args := range cases {
 		var stderr bytes.Buffer
-		if code := run(context.Background(), args, &stderr); code != 2 {
-			t.Errorf("%s: exit code %d, want 2", name, code)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		code := run(ctx, args, &stderr)
+		cancel()
+		if code != 2 {
+			t.Errorf("%s: exit code %d, want 2 (stderr: %s)", name, code, stderr.String())
 		}
-		if !strings.Contains(stderr.String(), "usage: wardreel record") {
-			t.Errorf("%s: usage not printed", name)
+		if !strings.Contains(stderr.String(), "usage: wardreel") {
+			t.Errorf("%s: usage not printed: %s", name, stderr.String())
 		}
-	}
-}
-
-func TestBadCameraNameFails(t *testing.T) {
-	var stderr bytes.Buffer
-	code := run(context.Background(), []string{"record", "--url", "rtsp://h/s", "--out", t.TempDir(), "--camera", "../x"}, &stderr)
-	if code != 1 {
-		t.Fatalf("exit code %d, want 1", code)
-	}
-	if !strings.Contains(stderr.String(), "camera name") {
-		t.Fatalf("stderr = %q", stderr.String())
-	}
-}
-
-// Being told to stop is not a failure: the command exits with 0 even when the
-// camera was never reached.
-func TestStopRequestExitsCleanly(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(300*time.Millisecond, cancel)
-	var stderr bytes.Buffer
-	code := run(ctx, []string{"record", "--url", "rtsp://127.0.0.1:1/none", "--out", t.TempDir()}, &stderr)
-	if code != 0 {
-		t.Fatalf("exit code %d, want 0; stderr: %s", code, stderr.String())
-	}
-}
-
-func TestOptionsComeFromTheCommandLine(t *testing.T) {
-	var stderr bytes.Buffer
-	o, ok := options([]string{"record", "--url", "rtsp://h/s", "--out", "d", "--camera", "yard", "--segment", "90s", "--udp"}, &stderr)
-	if !ok {
-		t.Fatalf("not accepted: %s", stderr.String())
-	}
-	if o.URL != "rtsp://h/s" || o.Dir != "d" || o.Camera != "yard" || o.SegmentLen != 90*time.Second || !o.UDP {
-		t.Fatalf("options = %+v", o)
-	}
-	o, ok = options([]string{"record", "--url", "rtsp://h/s", "--out", "d"}, &stderr)
-	if !ok || o.Camera != "camera" || o.SegmentLen != time.Minute || o.UDP {
-		t.Fatalf("defaults = %+v", o)
-	}
-}
-
-func TestReportSaysWhatHappenedToASegment(t *testing.T) {
-	var out bytes.Buffer
-	log := slog.New(slog.NewTextHandler(&out, nil))
-	report(log, "yard", segment.Info{Path: "a.mp4", State: segment.Closed, Duration: 5 * time.Second, Bytes: 1234})
-	good := out.String()
-	for _, want := range []string{"level=INFO", "segment closed", "camera=yard", "path=a.mp4", "state=closed", "duration=5s", "bytes=1234"} {
-		if !strings.Contains(good, want) {
-			t.Errorf("good segment: %q not in %s", want, good)
-		}
-	}
-	out.Reset()
-	report(log, "yard", segment.Info{Path: "b.mp4", State: segment.Damaged, Duration: 3 * time.Second, Bytes: 99, Damaged: true, Err: errors.New("disc gone")})
-	bad := out.String()
-	for _, want := range []string{"level=ERROR", "camera=yard", "path=b.mp4", "state=damaged", "duration=3s", "bytes=99", "disc gone"} {
-		if !strings.Contains(bad, want) {
-			t.Errorf("damaged segment: %q not in %s", want, bad)
-		}
-	}
-}
-
-// The command tells the operator about every file it closes.
-func TestRecordingLogsItsClosedSegments(t *testing.T) {
-	clip := testclip.Make(t, media.H264)
-	srv, err := rtsptest.Start(clip, media.H264, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	var stderr bytes.Buffer
-	code := run(ctx, []string{"record", "--url", srv.URL(), "--out", t.TempDir(), "--camera", "yard"}, &stderr)
-	if code != 0 {
-		t.Fatalf("exit code %d; stderr: %s", code, stderr.String())
-	}
-	// The file open at the stop is finalised within the shutdown limit.
-	if got := stderr.String(); !strings.Contains(got, "segment closed") || !strings.Contains(got, "camera=yard") ||
-		!strings.Contains(got, ".mp4") || !strings.Contains(got, "state=closed") {
-		t.Fatalf("no finalised segment in the log: %s", got)
 	}
 }
 
@@ -194,10 +121,13 @@ func TestSubcommandUsageErrors(t *testing.T) {
 	}
 	for name, args := range cases {
 		var stderr bytes.Buffer
-		if code := run(context.Background(), args, &stderr); code != 2 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		code := run(ctx, args, &stderr)
+		cancel()
+		if code != 2 {
 			t.Errorf("%s: exit code %d, want 2 (stderr: %s)", name, code, stderr.String())
 		}
-		if !strings.Contains(stderr.String(), "usage: wardreel record") {
+		if !strings.Contains(stderr.String(), "usage: wardreel") {
 			t.Errorf("%s: usage not printed: %s", name, stderr.String())
 		}
 	}
@@ -624,5 +554,243 @@ func TestBackupDatabaseFilesMovesSidecarsAndAvoidsCollisions(t *testing.T) {
 	}
 	if string(gotFirst) != "first" {
 		t.Errorf("first backup was overwritten: got %q, want %q", gotFirst, "first")
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+var (
+	listenAddrRe = regexp.MustCompile(`addr=([^\s"]+)`)
+	setupCodeRe  = regexp.MustCompile(`One-time setup code:\s*([0-9a-fA-F]+)`)
+)
+
+func waitForServeReady(t *testing.T, stderr *syncBuffer, exitCh <-chan int) (addr string, setupCode string) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case code := <-exitCh:
+			t.Fatalf("serve exited unexpectedly with code %d; stderr:\n%s", code, stderr.String())
+		default:
+		}
+		out := stderr.String()
+		if strings.Contains(out, "wardreel listening") {
+			if m := listenAddrRe.FindStringSubmatch(out); len(m) == 2 {
+				addr = m[1]
+				if cm := setupCodeRe.FindStringSubmatch(out); len(cm) == 2 {
+					setupCode = cm[1]
+				}
+				return addr, setupCode
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for wardreel listening log; stderr:\n%s", stderr.String())
+	return "", ""
+}
+
+func stopServeAndWait(t *testing.T, cancel context.CancelFunc, exitCh <-chan int, stderr *syncBuffer) {
+	t.Helper()
+	cancel()
+	select {
+	case code := <-exitCh:
+		if code != 0 {
+			t.Fatalf("serve exit code = %d, want 0; stderr:\n%s", code, stderr.String())
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatalf("timed out waiting for serve shutdown; stderr:\n%s", stderr.String())
+	}
+}
+
+func getAuthStatus(t *testing.T, client *http.Client, baseURL string) (setupRequired, authenticated bool) {
+	t.Helper()
+	resp, err := client.Get(baseURL + "/api/v1/auth/status")
+	if err != nil {
+		t.Fatalf("GET /api/v1/auth/status: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("GET /api/v1/auth/status status = %d, body = %s", resp.StatusCode, body)
+	}
+	var payload struct {
+		SetupRequired bool `json:"setup_required"`
+		Authenticated bool `json:"authenticated"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode auth status: %v", err)
+	}
+	return payload.SetupRequired, payload.Authenticated
+}
+
+func TestServeCommandLifecycleAndRemovedRecord(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. Start serve with default subcommand syntax (--data ... --listen 127.0.0.1:0).
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	stderr1 := &syncBuffer{}
+	exitCh1 := make(chan int, 1)
+	go func() {
+		exitCh1 <- run(ctx1, []string{"--data", dataDir, "--listen", "127.0.0.1:0"}, stderr1)
+	}()
+
+	addr1, setupCode1 := waitForServeReady(t, stderr1, exitCh1)
+	if setupCode1 == "" {
+		t.Fatalf("expected one-time setup code on first run; stderr:\n%s", stderr1.String())
+	}
+	baseURL1 := "http://" + addr1
+
+	setupReq, authed := getAuthStatus(t, client, baseURL1)
+	if !setupReq || authed {
+		t.Fatalf("auth status = (setup_required=%v, authenticated=%v), want (true, false)", setupReq, authed)
+	}
+
+	// Verify embedded Web UI is served at "/".
+	uiResp, err := client.Get(baseURL1 + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	uiBody, _ := io.ReadAll(uiResp.Body)
+	uiResp.Body.Close()
+	if uiResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200; body = %s", uiResp.StatusCode, uiBody)
+	}
+	if ct := uiResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("GET / Content-Type = %q, want text/html...", ct)
+	}
+
+	// Complete first-run setup and verify authenticated /api/v1/system works.
+	setupBody, err := json.Marshal(map[string]string{
+		"code":     setupCode1,
+		"password": "test-password-123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setupResp, err := client.Post(baseURL1+"/api/v1/auth/setup", "application/json", bytes.NewReader(setupBody))
+	if err != nil {
+		t.Fatalf("POST /api/v1/auth/setup: %v", err)
+	}
+	setupRespBody, _ := io.ReadAll(setupResp.Body)
+	setupResp.Body.Close()
+	if setupResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/auth/setup status = %d, want 200; body = %s", setupResp.StatusCode, setupRespBody)
+	}
+
+	var sessionCookie *http.Cookie
+	for _, c := range setupResp.Cookies() {
+		if c.Name == "wardreel_session" {
+			sessionCookie = c
+			break
+		}
+	}
+	if sessionCookie == nil || sessionCookie.Value == "" {
+		t.Fatalf("expected wardreel_session cookie from setup response")
+	}
+
+	sysReq, err := http.NewRequest(http.MethodGet, baseURL1+"/api/v1/system", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sysReq.AddCookie(sessionCookie)
+	sysResp, err := client.Do(sysReq)
+	if err != nil {
+		t.Fatalf("GET /api/v1/system: %v", err)
+	}
+	sysBody, _ := io.ReadAll(sysResp.Body)
+	sysResp.Body.Close()
+	if sysResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/system status = %d, want 200; body = %s", sysResp.StatusCode, sysBody)
+	}
+
+	// Second instance against the same data directory must fail immediately.
+	var stderrDup bytes.Buffer
+	dupCode := run(context.Background(), []string{"serve", "--data", dataDir, "--listen", "127.0.0.1:0"}, &stderrDup)
+	if dupCode != 1 {
+		t.Fatalf("duplicate serve exit code = %d, want 1; stderr:\n%s", dupCode, stderrDup.String())
+	}
+	if !strings.Contains(stderrDup.String(), "already in use") {
+		t.Fatalf("expected lock error in duplicate serve stderr, got:\n%s", stderrDup.String())
+	}
+
+	// Shut down first instance cleanly and verify lock is released.
+	stopServeAndWait(t, cancel1, exitCh1, stderr1)
+	lk, err := lock.Acquire(dataDir)
+	if err != nil {
+		t.Fatalf("lock.Acquire after serve shutdown failed: %v", err)
+	}
+	if err := lk.Release(); err != nil {
+		t.Fatalf("lock.Release failed: %v", err)
+	}
+
+	// 2. Restart with explicit "serve": no setup code should be printed.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	stderr2 := &syncBuffer{}
+	exitCh2 := make(chan int, 1)
+	go func() {
+		exitCh2 <- run(ctx2, []string{"serve", "--data", dataDir, "--listen", "127.0.0.1:0"}, stderr2)
+	}()
+
+	addr2, setupCode2 := waitForServeReady(t, stderr2, exitCh2)
+	if setupCode2 != "" || strings.Contains(stderr2.String(), "setup code") {
+		t.Fatalf("unexpected setup code printed after admin already exists; stderr:\n%s", stderr2.String())
+	}
+	setupReq2, _ := getAuthStatus(t, client, "http://"+addr2)
+	if setupReq2 {
+		t.Fatalf("setup_required = true after admin setup, want false")
+	}
+	stopServeAndWait(t, cancel2, exitCh2, stderr2)
+
+	// 3. reset-admin clears admin so next serve prints a fresh setup code.
+	var resetStderr bytes.Buffer
+	if code := run(context.Background(), []string{"reset-admin", "--data", dataDir}, &resetStderr); code != 0 {
+		t.Fatalf("reset-admin exit code = %d, want 0; stderr:\n%s", code, resetStderr.String())
+	}
+
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	defer cancel3()
+	stderr3 := &syncBuffer{}
+	exitCh3 := make(chan int, 1)
+	go func() {
+		exitCh3 <- run(ctx3, []string{"serve", "--data", dataDir, "--listen", "127.0.0.1:0"}, stderr3)
+	}()
+
+	addr3, setupCode3 := waitForServeReady(t, stderr3, exitCh3)
+	if setupCode3 == "" {
+		t.Fatalf("expected fresh one-time setup code after reset-admin; stderr:\n%s", stderr3.String())
+	}
+	setupReq3, _ := getAuthStatus(t, client, "http://"+addr3)
+	if !setupReq3 {
+		t.Fatalf("setup_required = false after reset-admin, want true")
+	}
+	stopServeAndWait(t, cancel3, exitCh3, stderr3)
+
+	// 4. Removed record command exits 2 with usage text.
+	var recStderr bytes.Buffer
+	ctx4, cancel4 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel4()
+	if code := run(ctx4, []string{"record", "--url", "rtsp://h/s", "--out", "x"}, &recStderr); code != 2 {
+		t.Fatalf("removed record exit code = %d, want 2; stderr:\n%s", code, recStderr.String())
+	}
+	if !strings.Contains(recStderr.String(), "usage: wardreel") {
+		t.Fatalf("expected usage text for removed record command, got:\n%s", recStderr.String())
 	}
 }

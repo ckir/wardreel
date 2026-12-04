@@ -8,29 +8,39 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/ckir/wardreel/internal/api"
+	"github.com/ckir/wardreel/internal/auth"
+	"github.com/ckir/wardreel/internal/live"
 	"github.com/ckir/wardreel/internal/lock"
-	"github.com/ckir/wardreel/internal/record"
+	"github.com/ckir/wardreel/internal/manager"
 	"github.com/ckir/wardreel/internal/recovery"
 	"github.com/ckir/wardreel/internal/segment"
 	"github.com/ckir/wardreel/internal/storage"
 	"github.com/ckir/wardreel/internal/store"
+	"github.com/ckir/wardreel/internal/webui"
 )
 
-const usage = `usage: wardreel record --url <rtsp address> --out <folder> [options]
+var version = "dev"
+
+const usage = `usage: wardreel [serve] --data <folder> [--listen <addr>] [--ffmpeg <path>]
        wardreel reindex --data <folder> [--new-database --storage <folder>]
        wardreel reset-admin --data <folder>
 
 Commands:
-  record       Records one camera to fragmented MP4 files until interrupted.
-    --camera <name>     camera name, used as a folder name (default "camera")
-    --segment <length>  length of each file (default 1m0s)
-    --udp               use UDP instead of TCP for the stream
+  serve        Starts the wardreel server, recorder, and web UI (default).
+    --data <folder>     data folder for wardreel.db and lock file (required)
+    --listen <addr>     HTTP listen address (default "0.0.0.0:8710")
+    --ffmpeg <path>     path to ffmpeg executable (optional)
 
   reindex      Rebuilds the segment index from recordings on disc.
     --data <folder>     data folder containing wardreel.db (required)
@@ -47,51 +57,18 @@ func main() {
 	os.Exit(run(ctx, os.Args[1:], os.Stderr))
 }
 
-// options reads the command line. ok is false when it is not a usable record
-// command; the usage text has then been printed.
-func options(args []string, stderr io.Writer) (o record.Options, ok bool) {
-	if len(args) == 0 || args[0] != "record" {
-		fmt.Fprint(stderr, usage)
-		return o, false
-	}
-	fs := flag.NewFlagSet("record", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() { fmt.Fprint(stderr, usage) }
-	url := fs.String("url", "", "")
-	out := fs.String("out", "", "")
-	camera := fs.String("camera", "camera", "")
-	seg := fs.Duration("segment", time.Minute, "")
-	udp := fs.Bool("udp", false, "")
-	if err := fs.Parse(args[1:]); err != nil {
-		return o, false
-	}
-	if *url == "" || *out == "" || fs.NArg() != 0 {
-		fmt.Fprint(stderr, usage)
-		return o, false
-	}
-	return record.Options{URL: *url, UDP: *udp, Dir: *out, Camera: *camera, SegmentLen: *seg}, true
-}
-
-// report logs a segment file once its state is settled: closed (an ordinary
-// MP4), unfinalised, left open at shutdown, or damaged.
-func report(log *slog.Logger, camera string, i segment.Info) {
-	if i.Damaged {
-		log.Error("segment closed with errors; it may be incomplete", "camera", camera, "path", i.Path,
-			"state", i.State, "duration", i.Duration, "bytes", i.Bytes, "err", i.Err)
-		return
-	}
-	log.Info("segment closed", "camera", camera, "path", i.Path, "state", i.State, "duration", i.Duration, "bytes", i.Bytes)
-}
-
 // run is main without the process-wide parts, so it can be tested.
 func run(ctx context.Context, args []string, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
+	if strings.HasPrefix(args[0], "-") {
+		return runServe(ctx, args, stderr)
+	}
 	switch args[0] {
-	case "record":
-		return runRecord(ctx, args, stderr)
+	case "serve":
+		return runServe(ctx, args[1:], stderr)
 	case "reindex":
 		return runReindex(ctx, args[1:], stderr)
 	case "reset-admin":
@@ -102,16 +79,146 @@ func run(ctx context.Context, args []string, stderr io.Writer) int {
 	}
 }
 
-func runRecord(ctx context.Context, args []string, stderr io.Writer) int {
-	o, ok := options(args, stderr)
-	if !ok {
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
+func runServe(ctx context.Context, args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprint(stderr, usage) }
+	data := fs.String("data", "", "")
+	listen := fs.String("listen", "0.0.0.0:8710", "")
+	ffmpeg := fs.String("ffmpeg", "", "")
+	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	log := slog.New(slog.NewTextHandler(stderr, nil))
-	o.Log = log
-	o.OnSegment = func(i segment.Info) { report(log, o.Camera, i) }
-	if err := record.Run(ctx, o); err != nil {
-		fmt.Fprintln(stderr, "wardreel:", err)
+	if *data == "" || fs.NArg() != 0 {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+
+	out := &syncWriter{w: stderr}
+
+	lk, err := lock.Acquire(*data)
+	if err != nil {
+		fmt.Fprintln(out, "wardreel:", err)
+		return 1
+	}
+	defer lk.Release()
+
+	st, err := store.Open(filepath.Join(*data, "wardreel.db"))
+	if err != nil {
+		fmt.Fprintln(out, "wardreel:", err)
+		return 1
+	}
+	defer st.Close()
+
+	authSvc, err := auth.NewService(st, auth.Options{})
+	if err != nil {
+		fmt.Fprintln(out, "wardreel:", err)
+		return 1
+	}
+
+	log := slog.New(slog.NewTextHandler(out, nil))
+	mgr, err := manager.New(manager.Options{
+		Store:      st,
+		Log:        log,
+		DataDir:    *data,
+		FFmpegPath: *ffmpeg,
+	})
+	if err != nil {
+		fmt.Fprintln(out, "wardreel:", err)
+		return 1
+	}
+
+	liveSvc := live.NewService(live.Options{
+		BufferLookup: mgr.MainBuffer,
+		Log:          log,
+	})
+
+	apiSrv, err := api.NewServer(api.Options{
+		Store:   st,
+		Auth:    authSvc,
+		Manager: mgr,
+		Live:    liveSvc,
+		UI:      webui.Handler(),
+		Log:     log,
+		Version: version,
+	})
+	if err != nil {
+		liveSvc.Close()
+		fmt.Fprintln(out, "wardreel:", err)
+		return 1
+	}
+
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		apiSrv.Close()
+		liveSvc.Close()
+		fmt.Fprintln(out, "wardreel:", err)
+		return 1
+	}
+
+	if err := mgr.Start(ctx); err != nil {
+		_ = ln.Close()
+		apiSrv.Close()
+		liveSvc.Close()
+		fmt.Fprintln(out, "wardreel:", err)
+		return 1
+	}
+
+	httpServer := &http.Server{
+		Handler:           apiSrv,
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      0,
+	}
+
+	if code := authSvc.SetupCode(); code != "" {
+		fmt.Fprintf(out, "First-run setup required. One-time setup code: %s\n", code)
+	}
+	log.Info("wardreel listening", "addr", ln.Addr().String())
+
+	serveErrCh := make(chan error, 1)
+	go func() {
+		err := httpServer.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		serveErrCh <- err
+	}()
+
+	var serveErr error
+	var serveDone bool
+	select {
+	case <-ctx.Done():
+	case serveErr = <-serveErrCh:
+		serveDone = true
+	}
+
+	apiSrv.Close()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		log.Error("http shutdown failed", "err", err)
+		_ = httpServer.Close()
+	}
+	if !serveDone {
+		serveErr = <-serveErrCh
+	}
+
+	liveSvc.Close()
+	mgr.Stop()
+
+	if serveErr != nil {
+		log.Error("http server failed", "err", serveErr)
 		return 1
 	}
 	return 0
