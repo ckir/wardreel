@@ -36,6 +36,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       msi_version: ${{ steps.meta.outputs.msi_version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      commit: ${{ steps.meta.outputs.commit }}
       short_commit: ${{ steps.meta.outputs.short_commit }}
       date: ${{ steps.meta.outputs.date }}
       upgrade_code: ${{ steps.meta.outputs.upgrade_code }}
@@ -116,6 +117,7 @@ jobs:
             echo "version=${VERSION}"
             echo "msi_version=${MSI_VERSION}"
             echo "prerelease=${PRERELEASE}"
+            echo "commit=${GITHUB_SHA}"
             echo "short_commit=${SHORT_COMMIT}"
             echo "date=${DATE}"
             echo "upgrade_code=${UPGRADE_CODE}"

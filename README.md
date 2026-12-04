@@ -12,8 +12,12 @@ timeline playback, and an embedded web interface. See `docs/superpowers/specs/`.
 Download prebuilt releases from GitHub Releases:
 
 - **Archives (Linux, macOS, Windows):** `.tar.gz` (Linux/macOS) and `.zip` (Windows) archives for `amd64` and `arm64`, containing the self-contained `wardreel` binary, `LICENSE`, and `README.md`.
-- **Linux packages (`.deb` / `.rpm`):** Available for `amd64` and `arm64`, installing `/usr/bin/wardreel`. `ffmpeg` is recommended (`Recommends: ffmpeg`) and installed separately via your package manager if needed.
-- **Windows installers (`.msi`):** Available for `amd64` and `arm64`, installing `wardreel.exe` into `C:\Program Files\wardreel\` and adding it to the system `PATH`. Note that Windows and macOS builds are currently unsigned and may trigger SmartScreen or Gatekeeper prompts on first run.
+- **Linux packages (`.deb` / `.rpm`):** Available for `amd64` and `arm64`, installing `/usr/bin/wardreel`.
+- **Windows installers (`.msi`):** Available for `amd64` and `arm64`, installing `wardreel.exe` into `C:\Program Files\wardreel\` and adding it to the system `PATH`.
+
+> **FFmpeg (optional):** `FFmpeg` is optional and is never bundled or downloaded by `wardreel`. Install it separately on Windows, Linux, or macOS if you want motion detection, snapshots, or RTSP testing. Linux `.deb` and `.rpm` packages declare `Recommends: ffmpeg` so package managers can install it alongside `wardreel` if desired.
+>
+> **Unsigned builds:** Windows and macOS binaries and installers are currently unsigned and may trigger Windows SmartScreen or macOS Gatekeeper prompts on first run.
 
 Verify downloads against `checksums.txt` from the same release before running:
 
