@@ -1,0 +1,562 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and validate release artifacts without creating a GitHub Release'
+        type: boolean
+        default: true
+        required: false
+      tag:
+        description: 'Semver tag (e.g. v0.1.0); required when dry_run is false'
+        type: string
+        default: ''
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      msi_version: ${{ steps.meta.outputs.msi_version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      short_commit: ${{ steps.meta.outputs.short_commit }}
+      date: ${{ steps.meta.outputs.date }}
+      upgrade_code: ${{ steps.meta.outputs.upgrade_code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            DRY_RUN="false"
+            TAG="$REF_NAME"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$INPUT_DRY_RUN" = "true" ]; then
+              DRY_RUN="true"
+              TAG="${INPUT_TAG:-v0.0.0-dryrun.${GITHUB_SHA:0:7}}"
+            else
+              DRY_RUN="false"
+              if [ -z "$INPUT_TAG" ]; then
+                echo "error: tag input is required when dry_run is false" >&2
+                exit 1
+              fi
+              TAG="$INPUT_TAG"
+              if ! tag_commit="$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}")"; then
+                echo "error: tag refs/tags/${TAG} does not exist" >&2
+                exit 1
+              fi
+              if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+                echo "error: tag ${TAG} points to ${tag_commit}, expected ${GITHUB_SHA}" >&2
+                exit 1
+              fi
+            fi
+          else
+            echo "error: unsupported event ${EVENT_NAME}" >&2
+            exit 1
+          fi
+
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "error: invalid semver tag '${TAG}'" >&2
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          MAJOR="${BASH_REMATCH[1]}"
+          MINOR="${BASH_REMATCH[2]}"
+          PATCH="${BASH_REMATCH[3]}"
+
+          if (( MAJOR > 255 || MINOR > 255 || PATCH > 65535 )); then
+            echo "error: version ${MAJOR}.${MINOR}.${PATCH} exceeds MSI limits (Major<=255, Minor<=255, Patch<=65535)" >&2
+            exit 1
+          fi
+
+          MSI_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          SHORT_COMMIT="${GITHUB_SHA:0:7}"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          UPGRADE_CODE="{9D7A2F4E-5C8B-4A1E-B6D3-2E9F4C1A8B70}"
+
+          {
+            echo "dry_run=${DRY_RUN}"
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "msi_version=${MSI_VERSION}"
+            echo "prerelease=${PRERELEASE}"
+            echo "short_commit=${SHORT_COMMIT}"
+            echo "date=${DATE}"
+            echo "upgrade_code=${UPGRADE_CODE}"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: prepare
+    uses: ./.github/workflows/ci.yml
+
+  build-unix:
+    runs-on: ubuntu-latest
+    needs: [prepare, test]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Cross-compile binaries and smoke-test linux/amd64
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHORT_COMMIT: ${{ needs.prepare.outputs.short_commit }}
+          DATE: ${{ needs.prepare.outputs.date }}
+        run: |
+          set -euo pipefail
+          targets=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+            "windows arm64"
+          )
+          ldflags="-s -w -X main.version=${VERSION} -X main.commit=${SHORT_COMMIT} -X main.date=${DATE}"
+          for entry in "${targets[@]}"; do
+            read -r os arch <<< "$entry"
+            bin="wardreel"
+            if [ "$os" = "windows" ]; then
+              bin="wardreel.exe"
+            fi
+            out_dir="build/${os}_${arch}"
+            mkdir -p "$out_dir"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$ldflags" -o "${out_dir}/${bin}" ./cmd/wardreel
+          done
+
+          actual="$(./build/linux_amd64/wardreel version)"
+          expected="wardreel ${VERSION} (${SHORT_COMMIT}, ${DATE})"
+          if [ "$actual" != "$expected" ]; then
+            echo "error: unexpected version output: got '${actual}', expected '${expected}'" >&2
+            exit 1
+          fi
+
+      - name: Package and verify archives
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p archives
+          targets=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+            "windows arm64"
+          )
+          for entry in "${targets[@]}"; do
+            read -r os arch <<< "$entry"
+            bin="wardreel"
+            if [ "$os" = "windows" ]; then
+              bin="wardreel.exe"
+            fi
+            pkg_dir="wardreel_${VERSION}_${os}_${arch}"
+            stage="staging/${pkg_dir}"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            cp "build/${os}_${arch}/${bin}" "${stage}/${bin}"
+            cp LICENSE README.md "${stage}/"
+
+            if [ "$os" = "windows" ]; then
+              archive="archives/${pkg_dir}.zip"
+              (cd staging && zip -r "../${archive}" "${pkg_dir}")
+              listing="$(unzip -l "$archive")"
+            else
+              archive="archives/${pkg_dir}.tar.gz"
+              tar -C staging -czf "$archive" "${pkg_dir}"
+              listing="$(tar -tzf "$archive")"
+            fi
+
+            for expected_file in "${pkg_dir}/${bin}" "${pkg_dir}/LICENSE" "${pkg_dir}/README.md"; do
+              if ! grep -Fq "$expected_file" <<< "$listing"; then
+                echo "error: archive ${archive} missing ${expected_file}" >&2
+                exit 1
+              fi
+            done
+          done
+
+      - name: Install nfpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build Linux deb and rpm packages
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p packages
+          for arch in amd64 arm64; do
+            for pkg in deb rpm; do
+              ARCH="$arch" \
+              VERSION="$VERSION" \
+              BINARY_PATH="build/linux_${arch}/wardreel" \
+                nfpm package -f packaging/nfpm.yaml -p "$pkg" -t "packages/wardreel_${VERSION}_linux_${arch}.${pkg}"
+            done
+          done
+
+      - name: Smoke-test Linux amd64 deb package
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHORT_COMMIT: ${{ needs.prepare.outputs.short_commit }}
+          DATE: ${{ needs.prepare.outputs.date }}
+        run: |
+          set -euo pipefail
+          sudo dpkg -i "packages/wardreel_${VERSION}_linux_amd64.deb"
+          actual="$(/usr/bin/wardreel version)"
+          expected="wardreel ${VERSION} (${SHORT_COMMIT}, ${DATE})"
+          if [ "$actual" != "$expected" ]; then
+            echo "error: unexpected installed deb version output: got '${actual}', expected '${expected}'" >&2
+            exit 1
+          fi
+          grep -q "Required Notice:" /usr/share/doc/wardreel/LICENSE
+          test -f /usr/share/doc/wardreel/README.md
+          sudo dpkg -r wardreel
+
+      - name: Upload unix packages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unix-packages
+          path: |
+            archives/*
+            packages/*
+          if-no-files-found: error
+
+      - name: Upload windows binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-binaries
+          path: |
+            build/windows_amd64/wardreel.exe
+            build/windows_arm64/wardreel.exe
+          if-no-files-found: error
+
+  build-windows-msi:
+    runs-on: windows-latest
+    needs: [prepare, build-unix]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download windows binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-binaries
+          path: winbin
+
+      - name: Smoke-test Windows amd64 binary
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHORT_COMMIT: ${{ needs.prepare.outputs.short_commit }}
+          DATE: ${{ needs.prepare.outputs.date }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $actual = (& "winbin\windows_amd64\wardreel.exe" version).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "wardreel.exe version exited with $LASTEXITCODE" }
+          $expected = "wardreel $($env:VERSION) ($($env:SHORT_COMMIT), $($env:DATE))"
+          if ($actual -ne $expected) {
+            throw "Unexpected version output: got '$actual', expected '$expected'"
+          }
+
+      - name: Install WiX Toolset v5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "dotnet tool install wix failed with $LASTEXITCODE" }
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build Windows MSI installers and extract metadata
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          MSI_VERSION: ${{ needs.prepare.outputs.msi_version }}
+          UPGRADE_CODE: ${{ needs.prepare.outputs.upgrade_code }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path msi | Out-Null
+          $msiDir = (Resolve-Path msi).Path
+
+          $targets = @(
+            @{ Arch = 'amd64'; WixArch = 'x64';   Bin = 'winbin\windows_amd64\wardreel.exe' },
+            @{ Arch = 'arm64'; WixArch = 'arm64'; Bin = 'winbin\windows_arm64\wardreel.exe' }
+          )
+
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          try {
+            foreach ($t in $targets) {
+              $arch = $t.Arch
+              $msiPath = Join-Path $msiDir "wardreel_$($env:VERSION)_windows_${arch}.msi"
+              & wix build packaging\windows\wardreel.wxs `
+                -arch $t.WixArch `
+                -d "MsiVersion=$($env:MSI_VERSION)" `
+                -d "BinaryPath=$($t.Bin)" `
+                -d "LicensePath=LICENSE" `
+                -d "ReadmePath=README.md" `
+                -o $msiPath
+              if ($LASTEXITCODE -ne 0) {
+                throw "wix build failed for $arch with exit code $LASTEXITCODE"
+              }
+
+              $db = $installer.OpenDatabase($msiPath, 0)
+              try {
+                $view = $db.OpenView('SELECT `Property`, `Value` FROM `Property` WHERE `Property` IN (''ProductCode'', ''UpgradeCode'')')
+                $view.Execute()
+                $props = @{}
+                while ($null -ne ($record = $view.Fetch())) {
+                  $props[$record.StringData(1)] = $record.StringData(2)
+                  [System.Runtime.InteropServices.Marshal]::ReleaseComObject($record) | Out-Null
+                }
+                $view.Close()
+                [System.Runtime.InteropServices.Marshal]::ReleaseComObject($view) | Out-Null
+              } finally {
+                [System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) | Out-Null
+              }
+
+              $productCode = $props['ProductCode']
+              $upgradeCode = $props['UpgradeCode']
+              if ([string]::IsNullOrWhiteSpace($productCode)) {
+                throw "Missing ProductCode in $msiPath"
+              }
+              if ($upgradeCode -ne $env:UPGRADE_CODE) {
+                throw "Unexpected UpgradeCode in ${msiPath}: got '$upgradeCode', expected '$($env:UPGRADE_CODE)'"
+              }
+
+              $metaObj = [ordered]@{
+                arch         = $arch
+                product_code = $productCode
+                upgrade_code = $upgradeCode
+              }
+              $metaJson = $metaObj | ConvertTo-Json -Depth 2
+              $metaPath = Join-Path $msiDir "msi-metadata-${arch}.json"
+              [System.IO.File]::WriteAllText($metaPath, $metaJson + "`n", $utf8NoBom)
+            }
+          } finally {
+            [System.Runtime.InteropServices.Marshal]::ReleaseComObject($installer) | Out-Null
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+          }
+
+      - name: Smoke-test Windows amd64 MSI install and uninstall
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHORT_COMMIT: ${{ needs.prepare.outputs.short_commit }}
+          DATE: ${{ needs.prepare.outputs.date }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msiPath = (Resolve-Path "msi\wardreel_$($env:VERSION)_windows_amd64.msi").Path
+
+          $installProc = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/i', $msiPath, '/qn', '/l*v', 'msi\install.log')
+          if ($installProc.ExitCode -ne 0) {
+            Get-Content -Tail 100 msi\install.log -ErrorAction SilentlyContinue
+            throw "msiexec install failed with exit code $($installProc.ExitCode)"
+          }
+
+          $exePath = 'C:\Program Files\wardreel\wardreel.exe'
+          if (!(Test-Path $exePath)) {
+            throw "Installed binary not found at $exePath"
+          }
+          $actual = (& $exePath version).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "installed wardreel.exe version exited with $LASTEXITCODE" }
+          $expected = "wardreel $($env:VERSION) ($($env:SHORT_COMMIT), $($env:DATE))"
+          if ($actual -ne $expected) {
+            throw "Unexpected installed version output: got '$actual', expected '$expected'"
+          }
+
+          $licensePath = 'C:\Program Files\wardreel\LICENSE'
+          if (!(Select-String -Path $licensePath -Pattern 'Required Notice:' -SimpleMatch -Quiet)) {
+            throw "Installed LICENSE missing 'Required Notice:'"
+          }
+          $readmePath = 'C:\Program Files\wardreel\README.md'
+          if (!(Test-Path $readmePath)) {
+            throw "Installed README.md not found at $readmePath"
+          }
+
+          $uninstallProc = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/x', $msiPath, '/qn', '/l*v', 'msi\uninstall.log')
+          if ($uninstallProc.ExitCode -ne 0) {
+            Get-Content -Tail 100 msi\uninstall.log -ErrorAction SilentlyContinue
+            throw "msiexec uninstall failed with exit code $($uninstallProc.ExitCode)"
+          }
+          if (Test-Path $exePath) {
+            throw "wardreel.exe still exists at $exePath after uninstall"
+          }
+
+      - name: Upload windows MSI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-msi
+          path: |
+            msi/*.msi
+            msi/msi-metadata-*.json
+          if-no-files-found: error
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [prepare, build-unix, build-windows-msi]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download unix packages
+        uses: actions/download-artifact@v4
+        with:
+          name: unix-packages
+          path: stage-unix
+
+      - name: Download windows MSIs
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-msi
+          path: stage-msi
+
+      - name: Stage deliverables, checksums, and Winget manifests
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          MSI_VERSION: ${{ needs.prepare.outputs.msi_version }}
+          UPGRADE_CODE: ${{ needs.prepare.outputs.upgrade_code }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist meta
+
+          find stage-unix -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.deb' -o -name '*.rpm' \) -exec mv -t dist/ {} +
+          find stage-msi -type f -name '*.msi' -exec mv -t dist/ {} +
+          find stage-msi -type f -name 'msi-metadata-*.json' -exec mv -t meta/ {} +
+
+          deliverable_count="$(find dist -maxdepth 1 -type f | wc -l)"
+          if [ "$deliverable_count" -ne 12 ]; then
+            echo "error: expected 12 deliverables in dist/, got ${deliverable_count}" >&2
+            ls -la dist/ >&2
+            exit 1
+          fi
+
+          (
+            cd dist
+            LC_ALL=C find . -maxdepth 1 -type f -printf '%f\n' | sort | xargs sha256sum > ../checksums.txt
+            mv ../checksums.txt ./checksums.txt
+            sha256sum -c checksums.txt
+          )
+
+          python3 -c "import yaml" 2>/dev/null || (sudo apt-get update && sudo apt-get install -y python3-yaml)
+
+          python3 -B packaging/winget/generate.py \
+            --version "${VERSION}" \
+            --tag "${TAG}" \
+            --msi-version "${MSI_VERSION}" \
+            --upgrade-code "${UPGRADE_CODE}" \
+            --checksums dist/checksums.txt \
+            --metadata-amd64 meta/msi-metadata-amd64.json \
+            --metadata-arm64 meta/msi-metadata-arm64.json \
+            --out-dir winget-out \
+            --repo "${GITHUB_REPOSITORY}"
+
+          (cd winget-out && zip -r "../dist/wardreel_${VERSION}_winget_manifests.zip" manifests)
+
+          final_count="$(find dist -maxdepth 1 -type f | wc -l)"
+          if [ "$final_count" -ne 14 ]; then
+            echo "error: expected 14 files in dist/, got ${final_count}" >&2
+            ls -la dist/ >&2
+            exit 1
+          fi
+
+      - name: Upload dry-run release artifact
+        if: needs.prepare.outputs.dry_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dryrun-${{ needs.prepare.outputs.version }}
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Create or update Draft GitHub Release
+        if: needs.prepare.outputs.dry_run != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          prerelease_flag="--prerelease=false"
+          if [ "$PRERELEASE" = "true" ]; then
+            prerelease_flag="--prerelease"
+          fi
+
+          set +e
+          release_json="$(gh release view "$TAG" --json isDraft 2>release_view.err)"
+          rc=$?
+          set -e
+
+          if [ "$rc" -eq 0 ]; then
+            is_draft="$(python3 -c 'import json, sys; print("true" if json.loads(sys.stdin.read()).get("isDraft") else "false")' <<< "$release_json")"
+            if [ "$is_draft" != "true" ]; then
+              echo "error: Refusing to overwrite already-published release ${TAG}" >&2
+              exit 1
+            fi
+            gh release edit "$TAG" --title "wardreel ${TAG}" "$prerelease_flag"
+            gh release upload "$TAG" dist/* --clobber
+          elif grep -qi "release not found" release_view.err; then
+            create_args=(--draft --title "wardreel ${TAG}" --generate-notes)
+            if [ "$PRERELEASE" = "true" ]; then
+              create_args+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/* "${create_args[@]}"
+          else
+            cat release_view.err >&2
+            exit "$rc"
+          fi

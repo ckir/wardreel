@@ -7,6 +7,26 @@ wardreel records RTSP cameras (H.264 or H.265) to fragmented MP4 files indexed i
 SQLite, with motion-triggered recording, retention management, WebRTC live view,
 timeline playback, and an embedded web interface. See `docs/superpowers/specs/`.
 
+## Install
+
+Download prebuilt releases from GitHub Releases:
+
+- **Archives (Linux, macOS, Windows):** `.tar.gz` (Linux/macOS) and `.zip` (Windows) archives for `amd64` and `arm64`, containing the self-contained `wardreel` binary, `LICENSE`, and `README.md`.
+- **Linux packages (`.deb` / `.rpm`):** Available for `amd64` and `arm64`, installing `/usr/bin/wardreel`. `ffmpeg` is recommended (`Recommends: ffmpeg`) and installed separately via your package manager if needed.
+- **Windows installers (`.msi`):** Available for `amd64` and `arm64`, installing `wardreel.exe` into `C:\Program Files\wardreel\` and adding it to the system `PATH`. Note that Windows and macOS builds are currently unsigned and may trigger SmartScreen or Gatekeeper prompts on first run.
+
+Verify downloads against `checksums.txt` from the same release before running:
+
+```bash
+sha256sum -c checksums.txt --ignore-missing
+```
+
+On Windows PowerShell:
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\wardreel_<version>_windows_amd64.msi
+```
+
 ## Run
 
 Start wardreel in the foreground:
@@ -19,6 +39,12 @@ Or explicitly using the `serve` subcommand:
 
 ```bash
 go run ./cmd/wardreel serve --data ./data --listen 0.0.0.0:8710
+```
+
+Print the installed build version:
+
+```bash
+wardreel version
 ```
 
 Options:
