@@ -53,7 +53,6 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_TAG: ${{ inputs.tag }}
-          GITHUB_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
 
@@ -71,14 +70,6 @@ jobs:
                 exit 1
               fi
               TAG="$INPUT_TAG"
-              if ! tag_commit="$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}")"; then
-                echo "error: tag refs/tags/${TAG} does not exist" >&2
-                exit 1
-              fi
-              if [ "$tag_commit" != "$GITHUB_SHA" ]; then
-                echo "error: tag ${TAG} points to ${tag_commit}, expected ${GITHUB_SHA}" >&2
-                exit 1
-              fi
             fi
           else
             echo "error: unsupported event ${EVENT_NAME}" >&2
@@ -95,9 +86,20 @@ jobs:
           MINOR="${BASH_REMATCH[2]}"
           PATCH="${BASH_REMATCH[3]}"
 
-          if (( MAJOR > 255 || MINOR > 255 || PATCH > 65535 )); then
+          if (( ${#MAJOR} > 3 || ${#MINOR} > 3 || ${#PATCH} > 5 )) || (( MAJOR > 255 || MINOR > 255 || PATCH > 65535 )); then
             echo "error: version ${MAJOR}.${MINOR}.${PATCH} exceeds MSI limits (Major<=255, Minor<=255, Patch<=65535)" >&2
             exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DRY_RUN" = "false" ]; then
+            if ! tag_commit="$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}")"; then
+              echo "error: tag refs/tags/${TAG} does not exist" >&2
+              exit 1
+            fi
+            if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+              echo "error: tag ${TAG} points to ${tag_commit}, expected ${GITHUB_SHA}" >&2
+              exit 1
+            fi
           fi
 
           MSI_VERSION="${MAJOR}.${MINOR}.${PATCH}"
@@ -251,16 +253,19 @@ jobs:
           DATE: ${{ needs.prepare.outputs.date }}
         run: |
           set -euo pipefail
-          sudo dpkg -i "packages/wardreel_${VERSION}_linux_amd64.deb"
-          actual="$(/usr/bin/wardreel version)"
-          expected="wardreel ${VERSION} (${SHORT_COMMIT}, ${DATE})"
-          if [ "$actual" != "$expected" ]; then
-            echo "error: unexpected installed deb version output: got '${actual}', expected '${expected}'" >&2
-            exit 1
-          fi
-          grep -q "Required Notice:" /usr/share/doc/wardreel/LICENSE
-          test -f /usr/share/doc/wardreel/README.md
-          sudo dpkg -r wardreel
+          (
+            trap 'sudo dpkg -r wardreel >/dev/null 2>&1 || true' EXIT
+            sudo dpkg -i "packages/wardreel_${VERSION}_linux_amd64.deb"
+            actual="$(/usr/bin/wardreel version)"
+            expected="wardreel ${VERSION} (${SHORT_COMMIT}, ${DATE})"
+            if [ "$actual" != "$expected" ]; then
+              echo "error: unexpected installed deb version output: got '${actual}', expected '${expected}'" >&2
+              exit 1
+            fi
+            grep -q "Required Notice:" /usr/share/doc/wardreel/LICENSE
+            test -f /usr/share/doc/wardreel/README.md
+            sudo dpkg -r wardreel
+          )
 
       - name: Upload unix packages artifact
         uses: actions/upload-artifact@v4
@@ -328,6 +333,27 @@ jobs:
           New-Item -ItemType Directory -Force -Path msi | Out-Null
           $msiDir = (Resolve-Path msi).Path
 
+          function Invoke-ComMethod {
+            param([object]$Target, [string]$Method, [object[]]$MethodArgs = @())
+            return $Target.GetType().InvokeMember(
+              $Method,
+              [System.Reflection.BindingFlags]::InvokeMethod,
+              $null,
+              $Target,
+              $MethodArgs
+            )
+          }
+          function Get-ComProperty {
+            param([object]$Target, [string]$Prop, [object[]]$PropArgs = @())
+            return $Target.GetType().InvokeMember(
+              $Prop,
+              [System.Reflection.BindingFlags]::GetProperty,
+              $null,
+              $Target,
+              $PropArgs
+            )
+          }
+
           $targets = @(
             @{ Arch = 'amd64'; WixArch = 'x64';   Bin = 'winbin\windows_amd64\wardreel.exe' },
             @{ Arch = 'arm64'; WixArch = 'arm64'; Bin = 'winbin\windows_arm64\wardreel.exe' }
@@ -335,6 +361,7 @@ jobs:
 
           $installer = New-Object -ComObject WindowsInstaller.Installer
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $sql = 'SELECT `Property`, `Value` FROM `Property` WHERE `Property` = ''ProductCode'' OR `Property` = ''UpgradeCode'''
 
           try {
             foreach ($t in $targets) {
@@ -351,19 +378,36 @@ jobs:
                 throw "wix build failed for $arch with exit code $LASTEXITCODE"
               }
 
-              $db = $installer.OpenDatabase($msiPath, 0)
+              $props = @{}
+              $db = $null
               try {
-                $view = $db.OpenView('SELECT `Property`, `Value` FROM `Property` WHERE `Property` IN (''ProductCode'', ''UpgradeCode'')')
-                $view.Execute()
-                $props = @{}
-                while ($null -ne ($record = $view.Fetch())) {
-                  $props[$record.StringData(1)] = $record.StringData(2)
-                  [System.Runtime.InteropServices.Marshal]::ReleaseComObject($record) | Out-Null
+                $db = Invoke-ComMethod -Target $installer -Method 'OpenDatabase' -MethodArgs @($msiPath, 0)
+                $view = $null
+                try {
+                  $view = Invoke-ComMethod -Target $db -Method 'OpenView' -MethodArgs @($sql)
+                  Invoke-ComMethod -Target $view -Method 'Execute' -MethodArgs @() | Out-Null
+                  while ($null -ne ($record = Invoke-ComMethod -Target $view -Method 'Fetch' -MethodArgs @())) {
+                    try {
+                      $propName = Get-ComProperty -Target $record -Prop 'StringData' -PropArgs @(1)
+                      $propVal = Get-ComProperty -Target $record -Prop 'StringData' -PropArgs @(2)
+                      $props[$propName] = $propVal
+                    } finally {
+                      [System.Runtime.InteropServices.Marshal]::ReleaseComObject($record) | Out-Null
+                    }
+                  }
+                } finally {
+                  if ($null -ne $view) {
+                    try {
+                      Invoke-ComMethod -Target $view -Method 'Close' -MethodArgs @() | Out-Null
+                    } finally {
+                      [System.Runtime.InteropServices.Marshal]::ReleaseComObject($view) | Out-Null
+                    }
+                  }
                 }
-                $view.Close()
-                [System.Runtime.InteropServices.Marshal]::ReleaseComObject($view) | Out-Null
               } finally {
-                [System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) | Out-Null
+                if ($null -ne $db) {
+                  [System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) | Out-Null
+                }
               }
 
               $productCode = $props['ProductCode']
@@ -399,40 +443,57 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $msiPath = (Resolve-Path "msi\wardreel_$($env:VERSION)_windows_amd64.msi").Path
+          $installLog = Join-Path (Resolve-Path 'msi').Path 'install.log'
+          $uninstallLog = Join-Path (Resolve-Path 'msi').Path 'uninstall.log'
 
-          $installProc = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/i', $msiPath, '/qn', '/l*v', 'msi\install.log')
-          if ($installProc.ExitCode -ne 0) {
-            Get-Content -Tail 100 msi\install.log -ErrorAction SilentlyContinue
+          $installProc = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/i', "`"$msiPath`"", '/qn', '/norestart', '/l*v', "`"$installLog`"")
+          if ($installProc.ExitCode -notin @(0, 3010)) {
+            Get-Content -Tail 100 $installLog -ErrorAction SilentlyContinue
             throw "msiexec install failed with exit code $($installProc.ExitCode)"
           }
 
           $exePath = 'C:\Program Files\wardreel\wardreel.exe'
-          if (!(Test-Path $exePath)) {
-            throw "Installed binary not found at $exePath"
-          }
-          $actual = (& $exePath version).Trim()
-          if ($LASTEXITCODE -ne 0) { throw "installed wardreel.exe version exited with $LASTEXITCODE" }
-          $expected = "wardreel $($env:VERSION) ($($env:SHORT_COMMIT), $($env:DATE))"
-          if ($actual -ne $expected) {
-            throw "Unexpected installed version output: got '$actual', expected '$expected'"
-          }
+          $verifyError = $null
+          try {
+            if (!(Test-Path $exePath)) {
+              throw "Installed binary not found at $exePath"
+            }
+            $actual = (& $exePath version).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "installed wardreel.exe version exited with $LASTEXITCODE" }
+            $expected = "wardreel $($env:VERSION) ($($env:SHORT_COMMIT), $($env:DATE))"
+            if ($actual -ne $expected) {
+              throw "Unexpected installed version output: got '$actual', expected '$expected'"
+            }
 
-          $licensePath = 'C:\Program Files\wardreel\LICENSE'
-          if (!(Select-String -Path $licensePath -Pattern 'Required Notice:' -SimpleMatch -Quiet)) {
-            throw "Installed LICENSE missing 'Required Notice:'"
-          }
-          $readmePath = 'C:\Program Files\wardreel\README.md'
-          if (!(Test-Path $readmePath)) {
-            throw "Installed README.md not found at $readmePath"
-          }
+            $licensePath = 'C:\Program Files\wardreel\LICENSE'
+            if (!(Select-String -Path $licensePath -Pattern 'Required Notice:' -SimpleMatch -Quiet)) {
+              throw "Installed LICENSE missing 'Required Notice:'"
+            }
+            $readmePath = 'C:\Program Files\wardreel\README.md'
+            if (!(Test-Path $readmePath)) {
+              throw "Installed README.md not found at $readmePath"
+            }
+          } catch {
+            $verifyError = $_
+          } finally {
+            $uninstallError = $null
+            $uninstallProc = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/x', "`"$msiPath`"", '/qn', '/norestart', '/l*v', "`"$uninstallLog`"")
+            if ($uninstallProc.ExitCode -notin @(0, 3010)) {
+              Get-Content -Tail 100 $uninstallLog -ErrorAction SilentlyContinue
+              $uninstallError = "msiexec uninstall failed with exit code $($uninstallProc.ExitCode)"
+            } elseif (Test-Path $exePath) {
+              $uninstallError = "wardreel.exe still exists at $exePath after uninstall"
+            }
 
-          $uninstallProc = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/x', $msiPath, '/qn', '/l*v', 'msi\uninstall.log')
-          if ($uninstallProc.ExitCode -ne 0) {
-            Get-Content -Tail 100 msi\uninstall.log -ErrorAction SilentlyContinue
-            throw "msiexec uninstall failed with exit code $($uninstallProc.ExitCode)"
-          }
-          if (Test-Path $exePath) {
-            throw "wardreel.exe still exists at $exePath after uninstall"
+            if ($null -ne $verifyError -and $null -ne $uninstallError) {
+              throw "Verification failed ($($verifyError.Exception.Message)) AND uninstall failed ($uninstallError)"
+            }
+            if ($null -ne $uninstallError) {
+              throw $uninstallError
+            }
+            if ($null -ne $verifyError) {
+              throw $verifyError
+            }
           }
 
       - name: Upload windows MSI artifact
@@ -488,8 +549,9 @@ jobs:
           fi
 
           (
+            export LC_ALL=C
             cd dist
-            LC_ALL=C find . -maxdepth 1 -type f -printf '%f\n' | sort | xargs sha256sum > ../checksums.txt
+            find . -maxdepth 1 -type f -printf '%f\n' | sort | xargs sha256sum > ../checksums.txt
             mv ../checksums.txt ./checksums.txt
             sha256sum -c checksums.txt
           )
