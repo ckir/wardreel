@@ -161,6 +161,7 @@ func newTestEnv(t *testing.T, opts envOpts) *testEnv {
 		WaitParamsTimeout:   3 * time.Second,
 		Log:                 logger,
 	})
+	mgr.SetOnCameraStopped(liveSvc.DisconnectCamera)
 	env.liveSvc = liveSvc
 	t.Cleanup(liveSvc.Close)
 

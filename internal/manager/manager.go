@@ -235,8 +235,9 @@ func (m *Manager) Queue() *finalise.Queue {
 	return m.queue
 }
 
-// SetOnCameraStopped registers an optional callback invoked outside Manager's
-// locks after a running camera worker is stopped. Passing nil clears it.
+// SetOnCameraStopped registers an optional callback invoked outside m.mu after
+// a running camera worker is stopped (callbacks must not call Manager methods
+// that acquire opMu). Passing nil clears it.
 func (m *Manager) SetOnCameraStopped(fn func(cameraID string)) {
 	m.mu.Lock()
 	m.onCameraStopped = fn
@@ -757,7 +758,7 @@ func (m *Manager) AddCamera(_ context.Context, cam store.Camera, streams []store
 }
 
 // EditCamera validates and persists updated camera configuration and streams,
-// refreshes the secret registry, stops any running worker for cam.ID, and
+// stops any running worker for cam.ID, refreshes the secret registry, and
 // restarts it if the camera is enabled, not removed, and has a main stream.
 func (m *Manager) EditCamera(_ context.Context, cam store.Camera, streams []store.Stream) error {
 	if err := validateCameraAndStreams(cam, streams); err != nil {
@@ -972,9 +973,8 @@ func (m *Manager) RemoveCamera(ctx context.Context, id string, deleteRecordings 
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
-	m.stopRunner(id)
-
 	if !deleteRecordings {
+		m.stopRunner(id)
 		if err := m.store.MarkCameraRemoved(id); err != nil {
 			return err
 		}
@@ -983,23 +983,25 @@ func (m *Manager) RemoveCamera(ctx context.Context, id string, deleteRecordings 
 		return nil
 	}
 
+	preSegs, err := m.store.ListSegmentsByCamera(id)
+	if err != nil {
+		return fmt.Errorf("manager: list segments for camera %q: %w", id, err)
+	}
+	if len(preSegs) > 0 {
+		if err := m.checkStorageForDelete(id); err != nil {
+			return err
+		}
+	}
+
+	m.stopRunner(id)
+
 	segs, err := m.store.ListSegmentsByCamera(id)
 	if err != nil {
 		return fmt.Errorf("manager: list segments for camera %q: %w", id, err)
 	}
-
 	if len(segs) > 0 {
-		dir, marker := m.storageConfig()
-		if dir == "" && marker == "" {
-			cfg, serr := m.store.GetSettings()
-			if serr != nil {
-				return fmt.Errorf("manager: load settings for delete: %w", serr)
-			}
-			dir, marker = cfg.StorageDir, cfg.StorageMarker
-		}
-		if err := storage.CheckMarker(dir, marker); err != nil {
-			m.markStorageMissing(err)
-			return fmt.Errorf("manager: cannot delete recordings for camera %q while storage is unavailable: %w", id, err)
+		if err := m.checkStorageForDelete(id); err != nil {
+			return err
 		}
 	}
 
@@ -1032,6 +1034,22 @@ func (m *Manager) RemoveCamera(ctx context.Context, id string, deleteRecordings 
 	}
 	m.refreshSecrets()
 	m.emitSystemStatus()
+	return nil
+}
+
+func (m *Manager) checkStorageForDelete(id string) error {
+	dir, marker := m.storageConfig()
+	if dir == "" && marker == "" {
+		cfg, err := m.store.GetSettings()
+		if err != nil {
+			return fmt.Errorf("manager: load settings for delete: %w", err)
+		}
+		dir, marker = cfg.StorageDir, cfg.StorageMarker
+	}
+	if err := storage.CheckMarker(dir, marker); err != nil {
+		m.markStorageMissing(err)
+		return fmt.Errorf("manager: cannot delete recordings for camera %q while storage is unavailable: %w", id, err)
+	}
 	return nil
 }
 

@@ -2622,3 +2622,117 @@ func TestManagerSetOnCameraStopped(t *testing.T) {
 		t.Fatalf("onCameraStopped fired after SetOnCameraStopped(nil): %v (len=%d), want len 2", gotAfterNil, len(gotAfterNil))
 	}
 }
+
+func TestManagerRemoveCameraMissingStoragePreservesRunner(t *testing.T) {
+	clip := testclip.Make(t, media.H264)
+	srv, err := rtsptest.Start(clip, media.H264, 10)
+	if err != nil {
+		t.Fatalf("rtsptest: %v", err)
+	}
+	defer srv.Close()
+
+	st, storageDir, _ := openTestEnv(t, true)
+	cfg, err := st.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	cfg.SegmentLenSec = 1
+	if err := st.UpdateSettings(cfg); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	if err := st.CreateCamera(store.Camera{
+		ID:         "cam1",
+		Name:       "cam1",
+		Enabled:    true,
+		RecordMode: "continuous",
+		MotionMode: "disabled",
+	}, []store.Stream{
+		{Role: "main", RTSPURL: srv.URL(), Transport: "tcp"},
+	}); err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	mgr, err := New(Options{
+		Store:               st,
+		DataDir:             t.TempDir(),
+		Log:                 discardLogger(),
+		StoragePollInterval: 50 * time.Millisecond,
+		RetryMin:            50 * time.Millisecond,
+		RetryMax:            250 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer mgr.Stop()
+
+	var (
+		mu      sync.Mutex
+		stopped []string
+	)
+	mgr.SetOnCameraStopped(func(cameraID string) {
+		mu.Lock()
+		stopped = append(stopped, cameraID)
+		mu.Unlock()
+	})
+
+	waitFor(t, 10*time.Second, "cam1 runner running and recorded segment present", func() bool {
+		if _, ok := mgr.MainBuffer("cam1"); !ok {
+			return false
+		}
+		segs, serr := st.ListSegmentsByCamera("cam1")
+		return serr == nil && len(segs) > 0
+	})
+
+	markerPath := filepath.Join(storageDir, storage.MarkerFile)
+	origMarker, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatalf("read storage marker: %v", err)
+	}
+	writeMarker := func(data []byte) {
+		t.Helper()
+		var werr error
+		for i := 0; i < 20; i++ {
+			werr = os.WriteFile(markerPath, data, 0o644)
+			if werr == nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("write storage marker: %v", werr)
+	}
+
+	writeMarker([]byte("00000000000000000000000000000000\n"))
+	err = mgr.RemoveCamera(context.Background(), "cam1", true)
+	if !errors.Is(err, storage.ErrMissing) {
+		t.Fatalf("RemoveCamera with corrupted marker = %v, want storage.ErrMissing", err)
+	}
+
+	mu.Lock()
+	gotStopped := slices.Clone(stopped)
+	mu.Unlock()
+	if len(gotStopped) != 0 {
+		t.Fatalf("onCameraStopped called on failed RemoveCamera: %v, want empty", gotStopped)
+	}
+	if _, ok := mgr.MainBuffer("cam1"); !ok {
+		t.Fatalf("MainBuffer(\"cam1\") missing after failed RemoveCamera, want still running")
+	}
+
+	writeMarker(origMarker)
+	if err := mgr.RemoveCamera(context.Background(), "cam1", true); err != nil {
+		t.Fatalf("RemoveCamera after restoring marker: %v", err)
+	}
+
+	mu.Lock()
+	gotAfterRestore := slices.Clone(stopped)
+	mu.Unlock()
+	if !slices.Equal(gotAfterRestore, []string{"cam1"}) {
+		t.Fatalf("onCameraStopped after successful RemoveCamera = %v, want [cam1]", gotAfterRestore)
+	}
+	if _, ok := mgr.MainBuffer("cam1"); ok {
+		t.Fatalf("MainBuffer(\"cam1\") still present after successful RemoveCamera")
+	}
+}
