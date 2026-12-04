@@ -11,6 +11,11 @@ from pathlib import Path
 import yaml
 
 WINGET_DIR = Path(__file__).resolve().parent
+if str(WINGET_DIR) not in sys.path:
+    sys.path.insert(0, str(WINGET_DIR))
+
+import generate  # type: ignore[import-not-found]
+
 GENERATE_SCRIPT = WINGET_DIR / "generate.py"
 UPGRADE_CODE = "{9D7A2F4E-5C8B-4A1E-B6D3-2E9F4C1A8B70}"
 SHA256_AMD64 = "a" * 64
@@ -73,7 +78,9 @@ class WingetGeneratorTests(unittest.TestCase):
         version: str,
         tag: str,
         msi_version: str,
+        repo: str = "ckir/wardreel",
     ) -> None:
+        owner = repo.split("/", 1)[0]
         manifest_dir = out_dir / "manifests" / "c" / "ckir" / "wardreel" / version
         version_file = manifest_dir / "ckir.wardreel.yaml"
         installer_file = manifest_dir / "ckir.wardreel.installer.yaml"
@@ -126,7 +133,7 @@ class WingetGeneratorTests(unittest.TestCase):
             entry = by_arch[winget_arch]
             self.assertEqual(
                 entry["InstallerUrl"],
-                f"https://github.com/ckir/wardreel/releases/download/{tag}/wardreel_{version}_windows_{file_arch}.msi",
+                f"https://github.com/{repo}/releases/download/{tag}/wardreel_{version}_windows_{file_arch}.msi",
             )
             self.assertRegex(entry["InstallerSha256"], HEX64_UPPER_RE)
             self.assertEqual(entry["InstallerSha256"], expected_sha)
@@ -152,15 +159,20 @@ class WingetGeneratorTests(unittest.TestCase):
         self.assertEqual(locale_doc["PackageLocale"], "en-US")
         self.assertEqual(locale_doc["PackageName"], "wardreel")
         self.assertEqual(locale_doc["Publisher"], "ckir")
+        self.assertEqual(locale_doc["PublisherUrl"], f"https://github.com/{owner}")
         self.assertEqual(locale_doc["License"], "PolyForm Noncommercial License 1.0.0")
         self.assertEqual(
             locale_doc["LicenseUrl"],
-            f"https://github.com/ckir/wardreel/blob/{tag}/LICENSE",
+            f"https://github.com/{repo}/blob/{tag}/LICENSE",
         )
-        self.assertEqual(locale_doc["PackageUrl"], "https://github.com/ckir/wardreel")
+        self.assertEqual(locale_doc["PackageUrl"], f"https://github.com/{repo}")
+        self.assertEqual(
+            locale_doc["Copyright"],
+            "Copyright (c) 2026 wardreel contributors",
+        )
         self.assertEqual(
             locale_doc["ReleaseNotesUrl"],
-            f"https://github.com/ckir/wardreel/releases/tag/{tag}",
+            f"https://github.com/{repo}/releases/tag/{tag}",
         )
         self.assertIsInstance(locale_doc["ShortDescription"], str)
         self.assertTrue(locale_doc["ShortDescription"].strip())
@@ -170,12 +182,6 @@ class WingetGeneratorTests(unittest.TestCase):
         self.assertEqual(locale_doc["ManifestVersion"], "1.9.0")
 
     def test_generate_final_release_direct(self) -> None:
-        sys.path.insert(0, str(WINGET_DIR))
-        try:
-            import generate  # type: ignore[import-not-found]
-        finally:
-            sys.path.pop(0)
-
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             checksums, meta_amd64, meta_arm64 = _write_inputs(tmp, "0.1.0")
@@ -238,12 +244,6 @@ class WingetGeneratorTests(unittest.TestCase):
             )
 
     def test_error_missing_msi_checksum(self) -> None:
-        sys.path.insert(0, str(WINGET_DIR))
-        try:
-            import generate  # type: ignore[import-not-found]
-        finally:
-            sys.path.pop(0)
-
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             checksums, meta_amd64, meta_arm64 = _write_inputs(
@@ -289,12 +289,6 @@ class WingetGeneratorTests(unittest.TestCase):
             self.assertIn("missing MSI checksum", stderr_buf.getvalue())
 
     def test_error_malformed_checksum_line(self) -> None:
-        sys.path.insert(0, str(WINGET_DIR))
-        try:
-            import generate  # type: ignore[import-not-found]
-        finally:
-            sys.path.pop(0)
-
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             checksums, meta_amd64, meta_arm64 = _write_inputs(
@@ -313,12 +307,6 @@ class WingetGeneratorTests(unittest.TestCase):
                 )
 
     def test_error_invalid_product_code_and_mismatched_upgrade_code(self) -> None:
-        sys.path.insert(0, str(WINGET_DIR))
-        try:
-            import generate  # type: ignore[import-not-found]
-        finally:
-            sys.path.pop(0)
-
         bad_cases = [
             # Unbraced ProductCode
             {
@@ -373,12 +361,6 @@ class WingetGeneratorTests(unittest.TestCase):
                     )
 
     def test_error_invalid_version_tag_msi_version_and_repo(self) -> None:
-        sys.path.insert(0, str(WINGET_DIR))
-        try:
-            import generate  # type: ignore[import-not-found]
-        finally:
-            sys.path.pop(0)
-
         invalid_inputs = [
             # version with leading v
             ("v0.1.0", "vv0.1.0", "0.1.0", UPGRADE_CODE, "ckir/wardreel"),
@@ -390,10 +372,16 @@ class WingetGeneratorTests(unittest.TestCase):
             ("0.1.0-rc.1", "v0.1.0-rc.1", "0.1.0-rc.1", UPGRADE_CODE, "ckir/wardreel"),
             # msi_version mismatch against base version
             ("0.1.0-rc.1", "v0.1.0-rc.1", "0.2.0", UPGRADE_CODE, "ckir/wardreel"),
+            # MSI version limits (Major <= 255, Minor <= 255, Patch <= 65535)
+            ("256.0.0", "v256.0.0", "256.0.0", UPGRADE_CODE, "ckir/wardreel"),
+            ("0.256.0", "v0.256.0", "0.256.0", UPGRADE_CODE, "ckir/wardreel"),
+            ("0.0.65536", "v0.0.65536", "0.0.65536", UPGRADE_CODE, "ckir/wardreel"),
             # invalid upgrade_code (no braces)
             ("0.1.0", "v0.1.0", "0.1.0", "9D7A2F4E-5C8B-4A1E-B6D3-2E9F4C1A8B70", "ckir/wardreel"),
-            # invalid repo format
+            # invalid repo format and dot segments
             ("0.1.0", "v0.1.0", "0.1.0", UPGRADE_CODE, "not-a-repo"),
+            ("0.1.0", "v0.1.0", "0.1.0", UPGRADE_CODE, "./wardreel"),
+            ("0.1.0", "v0.1.0", "0.1.0", UPGRADE_CODE, "ckir/.."),
         ]
 
         for version, tag, msi_version, upgrade_code, repo in invalid_inputs:
@@ -416,6 +404,161 @@ class WingetGeneratorTests(unittest.TestCase):
                         out_dir=tmp / "out",
                         repo=repo,
                     )
+
+    def test_generate_repo_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            checksums, meta_amd64, meta_arm64 = _write_inputs(tmp, "0.1.0")
+            out_dir = tmp / "out"
+
+            generate.generate(
+                version="0.1.0",
+                tag="v0.1.0",
+                msi_version="0.1.0",
+                upgrade_code=UPGRADE_CODE,
+                checksums_path=checksums,
+                metadata_amd64_path=meta_amd64,
+                metadata_arm64_path=meta_arm64,
+                out_dir=out_dir,
+                repo="other-org/wardreel-mirror",
+            )
+            self._assert_manifests(
+                out_dir,
+                version="0.1.0",
+                tag="v0.1.0",
+                msi_version="0.1.0",
+                repo="other-org/wardreel-mirror",
+            )
+
+    def test_checksums_bom_and_binary_prefix_and_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            _, meta_amd64, meta_arm64 = _write_inputs(tmp, "0.1.0")
+            out_dir = tmp / "out"
+
+            bom_checksums = tmp / "bom_checksums.txt"
+            bom_checksums.write_text(
+                "\ufeff"
+                f"{SHA256_AMD64} *wardreel_0.1.0_windows_amd64.msi\n"
+                f"{SHA256_ARM64}  *wardreel_0.1.0_windows_arm64.msi\n",
+                encoding="utf-8",
+            )
+            generate.generate(
+                version="0.1.0",
+                tag="v0.1.0",
+                msi_version="0.1.0",
+                upgrade_code=UPGRADE_CODE,
+                checksums_path=bom_checksums,
+                metadata_amd64_path=meta_amd64,
+                metadata_arm64_path=meta_arm64,
+                out_dir=out_dir,
+            )
+            self._assert_manifests(
+                out_dir, version="0.1.0", tag="v0.1.0", msi_version="0.1.0"
+            )
+
+            missing_checksums = tmp / "does_not_exist.txt"
+            with self.assertRaises(ValueError):
+                generate.generate(
+                    version="0.1.0",
+                    tag="v0.1.0",
+                    msi_version="0.1.0",
+                    upgrade_code=UPGRADE_CODE,
+                    checksums_path=missing_checksums,
+                    metadata_amd64_path=meta_amd64,
+                    metadata_arm64_path=meta_arm64,
+                    out_dir=out_dir,
+                )
+
+            conflicting_checksums = tmp / "conflicting_checksums.txt"
+            conflicting_checksums.write_text(
+                f"{SHA256_AMD64}  wardreel_0.1.0_windows_amd64.msi\n"
+                f"{'c' * 64}  wardreel_0.1.0_windows_amd64.msi\n"
+                f"{SHA256_ARM64}  wardreel_0.1.0_windows_arm64.msi\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                generate.generate(
+                    version="0.1.0",
+                    tag="v0.1.0",
+                    msi_version="0.1.0",
+                    upgrade_code=UPGRADE_CODE,
+                    checksums_path=conflicting_checksums,
+                    metadata_amd64_path=meta_amd64,
+                    metadata_arm64_path=meta_arm64,
+                    out_dir=out_dir,
+                )
+
+    def test_read_metadata_error_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            normalized_upgrade = UPGRADE_CODE.upper()
+
+            with self.assertRaises(ValueError):
+                generate._read_metadata(
+                    tmp / "missing.json", "amd64", normalized_upgrade
+                )
+
+            bad_json = tmp / "bad.json"
+            bad_json.write_text("{not json", encoding="utf-8")
+            with self.assertRaises(json.JSONDecodeError):
+                generate._read_metadata(bad_json, "amd64", normalized_upgrade)
+
+            non_dict = tmp / "list.json"
+            non_dict.write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                generate._read_metadata(non_dict, "amd64", normalized_upgrade)
+
+            for idx, payload in enumerate(
+                [
+                    # missing product_code
+                    {"arch": "amd64", "upgrade_code": UPGRADE_CODE},
+                    # missing arch
+                    {"product_code": PRODUCT_CODE_AMD64, "upgrade_code": UPGRADE_CODE},
+                    # missing upgrade_code
+                    {"arch": "amd64", "product_code": PRODUCT_CODE_AMD64},
+                    # invalid upgrade_code format
+                    {
+                        "arch": "amd64",
+                        "product_code": PRODUCT_CODE_AMD64,
+                        "upgrade_code": "not-a-guid",
+                    },
+                ]
+            ):
+                with self.subTest(case=idx):
+                    path = tmp / f"meta_{idx}.json"
+                    path.write_text(json.dumps(payload), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        generate._read_metadata(path, "amd64", normalized_upgrade)
+
+    def test_error_identical_product_codes_across_arches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            checksums, meta_amd64, meta_arm64 = _write_inputs(
+                tmp,
+                "0.1.0",
+                amd64_meta={
+                    "arch": "amd64",
+                    "product_code": PRODUCT_CODE_AMD64,
+                    "upgrade_code": UPGRADE_CODE,
+                },
+                arm64_meta={
+                    "arch": "arm64",
+                    "product_code": PRODUCT_CODE_AMD64.lower(),
+                    "upgrade_code": UPGRADE_CODE,
+                },
+            )
+            with self.assertRaises(ValueError):
+                generate.generate(
+                    version="0.1.0",
+                    tag="v0.1.0",
+                    msi_version="0.1.0",
+                    upgrade_code=UPGRADE_CODE,
+                    checksums_path=checksums,
+                    metadata_amd64_path=meta_amd64,
+                    metadata_arm64_path=meta_arm64,
+                    out_dir=tmp / "out",
+                )
 
     def test_cli_missing_args_exits_nonzero(self) -> None:
         proc = subprocess.run(

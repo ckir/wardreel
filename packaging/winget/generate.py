@@ -18,6 +18,7 @@ PUBLISHER = "ckir"
 MANIFEST_VERSION = "1.9.0"
 DEFAULT_LOCALE = "en-US"
 LICENSE_NAME = "PolyForm Noncommercial License 1.0.0"
+COPYRIGHT = "Copyright (c) 2026 wardreel contributors"
 SHORT_DESCRIPTION = (
     "Foreground network video recorder with motion detection, live view, and web UI"
 )
@@ -55,9 +56,19 @@ def _validate_tag(tag: str, version: str) -> None:
 
 
 def _validate_msi_version(msi_version: str, base_version: str) -> None:
-    if not MSI_VERSION_RE.fullmatch(msi_version):
+    match = MSI_VERSION_RE.fullmatch(msi_version)
+    if not match:
         raise ValueError(
             f"invalid --msi-version {msi_version!r}: expected numeric Major.Minor.Patch"
+        )
+    major, minor, patch = (
+        int(match.group(1)),
+        int(match.group(2)),
+        int(match.group(3)),
+    )
+    if major > 255 or minor > 255 or patch > 65535:
+        raise ValueError(
+            f"invalid --msi-version {msi_version!r}: Windows Installer requires Major<=255, Minor<=255, Patch<=65535"
         )
     if msi_version != base_version:
         raise ValueError(
@@ -68,7 +79,10 @@ def _validate_msi_version(msi_version: str, base_version: str) -> None:
 def _validate_repo(repo: str) -> str:
     if not REPO_RE.fullmatch(repo):
         raise ValueError(f"invalid --repo {repo!r}: expected owner/name")
-    return repo.split("/", 1)[0]
+    owner, name = repo.split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        raise ValueError(f"invalid --repo {repo!r}: dot segments are not allowed")
+    return owner
 
 
 def _normalize_guid(value: Any, label: str) -> str:
@@ -85,7 +99,7 @@ def _parse_checksums(checksums_path: Path, expected_files: list[str]) -> dict[st
 
     parsed: dict[str, str] = {}
     for line_no, raw_line in enumerate(
-        checksums_path.read_text(encoding="utf-8").splitlines(), start=1
+        checksums_path.read_text(encoding="utf-8-sig").splitlines(), start=1
     ):
         line = raw_line.strip()
         if not line:
@@ -118,20 +132,23 @@ def _read_metadata(
     if not isinstance(data, dict):
         raise ValueError(f"metadata in {meta_path} must be a JSON object")
 
-    if "arch" in data and data["arch"] != expected_arch:
+    if data.get("arch") != expected_arch:
         raise ValueError(
-            f"metadata arch mismatch in {meta_path}: got {data['arch']!r}, expected {expected_arch!r}"
+            f"metadata arch mismatch in {meta_path}: got {data.get('arch')!r}, expected {expected_arch!r}"
         )
 
-    if "upgrade_code" in data:
-        meta_upgrade = _normalize_guid(
-            data["upgrade_code"], f"{expected_arch} metadata upgrade_code"
+    if "upgrade_code" not in data:
+        raise ValueError(
+            f"missing upgrade_code in {meta_path}: expected {expected_upgrade_code}"
         )
-        if meta_upgrade != expected_upgrade_code:
-            raise ValueError(
-                f"metadata upgrade_code mismatch in {meta_path}: "
-                f"got {meta_upgrade}, expected {expected_upgrade_code}"
-            )
+    meta_upgrade = _normalize_guid(
+        data["upgrade_code"], f"{expected_arch} metadata upgrade_code"
+    )
+    if meta_upgrade != expected_upgrade_code:
+        raise ValueError(
+            f"metadata upgrade_code mismatch in {meta_path}: "
+            f"got {meta_upgrade}, expected {expected_upgrade_code}"
+        )
 
     return _normalize_guid(data.get("product_code"), f"{expected_arch} product_code")
 
@@ -214,6 +231,7 @@ def _validate_written_manifests(
         }:
             raise ValueError("AppsAndFeaturesEntries content failed post-write validation")
 
+    owner = repo.split("/", 1)[0]
     locale_doc = yaml.safe_load(locale_file.read_text(encoding="utf-8"))
     if not isinstance(locale_doc, dict):
         raise ValueError("locale manifest did not parse to a mapping")
@@ -223,9 +241,11 @@ def _validate_written_manifests(
         or locale_doc.get("PackageLocale") != DEFAULT_LOCALE
         or locale_doc.get("PackageName") != PACKAGE_NAME
         or locale_doc.get("Publisher") != PUBLISHER
+        or locale_doc.get("PublisherUrl") != f"https://github.com/{owner}"
         or locale_doc.get("License") != LICENSE_NAME
         or locale_doc.get("LicenseUrl") != f"https://github.com/{repo}/blob/{tag}/LICENSE"
         or locale_doc.get("PackageUrl") != f"https://github.com/{repo}"
+        or locale_doc.get("Copyright") != COPYRIGHT
         or locale_doc.get("ReleaseNotesUrl") != f"https://github.com/{repo}/releases/tag/{tag}"
         or not isinstance(locale_doc.get("ShortDescription"), str)
         or not locale_doc["ShortDescription"].strip()
@@ -267,6 +287,10 @@ def generate(
     product_code_arm64 = _read_metadata(
         Path(metadata_arm64_path), "arm64", normalized_upgrade_code
     )
+    if product_code_amd64 == product_code_arm64:
+        raise ValueError(
+            f"amd64 and arm64 metadata must use distinct product_code GUIDs, got {product_code_amd64}"
+        )
 
     arch_specs = [
         {
@@ -335,6 +359,7 @@ def generate(
         "PackageUrl": f"https://github.com/{repo}",
         "License": LICENSE_NAME,
         "LicenseUrl": f"https://github.com/{repo}/blob/{tag}/LICENSE",
+        "Copyright": COPYRIGHT,
         "ShortDescription": SHORT_DESCRIPTION,
         "Tags": list(TAGS),
         "ReleaseNotesUrl": f"https://github.com/{repo}/releases/tag/{tag}",

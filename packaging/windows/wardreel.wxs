@@ -6,6 +6,7 @@
     UpgradeCode="9D7A2F4E-5C8B-4A1E-B6D3-2E9F4C1A8B70"
     Scope="perMachine">
 
+    <!-- AllowSameVersionUpgrades="yes" is intentional so prerelease-to-release upgrades sharing MsiVersion succeed (emits expected ICE61 warnings if ICE runs). -->
     <MajorUpgrade
       AllowSameVersionUpgrades="yes"
       DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
