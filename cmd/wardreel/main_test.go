@@ -120,6 +120,9 @@ func TestSubcommandUsageErrors(t *testing.T) {
 		"reset-admin no data":          {"reset-admin"},
 		"reset-admin stray arg":        {"reset-admin", "--data", "d", "extra"},
 		"reset-admin unknown flag":     {"reset-admin", "--nope"},
+		"version stray arg":            {"version", "extra"},
+		"-version stray arg":           {"-version", "extra"},
+		"--version stray arg":          {"--version", "extra"},
 	}
 	for name, args := range cases {
 		var stderr bytes.Buffer
@@ -132,6 +135,84 @@ func TestSubcommandUsageErrors(t *testing.T) {
 		if !strings.Contains(stderr.String(), "usage: wardreel") {
 			t.Errorf("%s: usage not printed: %s", name, stderr.String())
 		}
+	}
+}
+
+func TestVersionCommand(t *testing.T) {
+	for _, arg := range []string{"version", "-version", "--version"} {
+		t.Run("default/"+arg, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := runWithOutput(context.Background(), []string{arg}, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("exit code %d, want 0 (stderr: %s)", code, stderr.String())
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("unexpected stderr: %s", stderr.String())
+			}
+			const want = "wardreel dev (none, unknown)\n"
+			if stdout.String() != want {
+				t.Fatalf("stdout = %q, want %q", stdout.String(), want)
+			}
+		})
+	}
+
+	t.Run("overridden metadata", func(t *testing.T) {
+		origVersion, origCommit, origDate := version, commit, date
+		defer func() {
+			version, commit, date = origVersion, origCommit, origDate
+		}()
+		version = "0.1.0"
+		commit = "abc1234"
+		date = "2026-12-04T00:00:00Z"
+
+		var stdout, stderr bytes.Buffer
+		code := runWithOutput(context.Background(), []string{"version"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code %d, want 0 (stderr: %s)", code, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected stderr: %s", stderr.String())
+		}
+		const want = "wardreel 0.1.0 (abc1234, 2026-12-04T00:00:00Z)\n"
+		if stdout.String() != want {
+			t.Fatalf("stdout = %q, want %q", stdout.String(), want)
+		}
+	})
+
+	for _, args := range [][]string{
+		{"version", "extra"},
+		{"-version", "extra"},
+		{"--version", "extra"},
+	} {
+		t.Run("extra/"+args[0], func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := runWithOutput(context.Background(), args, &stdout, &stderr)
+			if code != 2 {
+				t.Fatalf("exit code %d, want 2 (stderr: %s)", code, stderr.String())
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("unexpected stdout: %s", stdout.String())
+			}
+			if !strings.Contains(stderr.String(), "usage: wardreel") {
+				t.Fatalf("usage not printed: %s", stderr.String())
+			}
+		})
+	}
+
+	for _, arg := range []string{"-h", "--help"} {
+		t.Run("help/"+arg, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := runWithOutput(context.Background(), []string{arg}, &stdout, &stderr)
+			if code != 2 {
+				t.Fatalf("exit code %d, want 2 (stderr: %s)", code, stderr.String())
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("unexpected stdout: %s", stdout.String())
+			}
+			if !strings.Contains(stderr.String(), "usage: wardreel") {
+				t.Fatalf("usage not printed: %s", stderr.String())
+			}
+		})
 	}
 }
 

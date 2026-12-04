@@ -30,11 +30,16 @@ import (
 	"github.com/ckir/wardreel/internal/webui"
 )
 
-var version = "dev"
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
 
 const usage = `usage: wardreel [serve] --data <folder> [--listen <addr>] [--ffmpeg <path>]
        wardreel reindex --data <folder> [--new-database --storage <folder>]
        wardreel reset-admin --data <folder>
+       wardreel version
 
 Commands:
   serve        Starts the wardreel server, recorder, and web UI (default).
@@ -49,19 +54,34 @@ Commands:
 
   reset-admin  Clears the administrator password and all active sessions.
     --data <folder>     data folder containing wardreel.db (required)
+
+  version      Prints build version information.
 `
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	os.Exit(run(ctx, os.Args[1:], os.Stderr))
+	os.Exit(runWithOutput(ctx, os.Args[1:], os.Stdout, os.Stderr))
 }
 
 // run is main without the process-wide parts, so it can be tested.
 func run(ctx context.Context, args []string, stderr io.Writer) int {
+	return runWithOutput(ctx, args, stderr, stderr)
+}
+
+func runWithOutput(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return 2
+	}
+	switch args[0] {
+	case "version", "-version", "--version":
+		if len(args) != 1 {
+			fmt.Fprint(stderr, usage)
+			return 2
+		}
+		fmt.Fprintf(stdout, "wardreel %s (%s, %s)\n", version, commit, date)
+		return 0
 	}
 	if strings.HasPrefix(args[0], "-") {
 		return runServe(ctx, args, stderr)
