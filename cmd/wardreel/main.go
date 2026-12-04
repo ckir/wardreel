@@ -100,7 +100,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if *data == "" || fs.NArg() != 0 {
+	if *data == "" || *listen == "" || fs.NArg() != 0 {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
@@ -177,6 +177,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 
 	httpServer := &http.Server{
 		Handler:           apiSrv,
+		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelError),
 		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      0,
 	}
@@ -205,8 +206,9 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 
 	apiSrv.Close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+	err = httpServer.Shutdown(shutdownCtx)
+	cancel()
+	if err != nil {
 		log.Error("http shutdown failed", "err", err)
 		_ = httpServer.Close()
 	}

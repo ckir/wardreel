@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/hex"
@@ -31,6 +32,7 @@ func TestUsageErrors(t *testing.T) {
 		"serve missing data":     {"serve"},
 		"serve unknown flag":     {"serve", "--nope"},
 		"serve stray arg":        {"serve", "--data", "d", "extra"},
+		"serve empty listen":     {"serve", "--data", "d", "--listen", ""},
 		"default unknown flag":   {"--nope"},
 		"default missing data":   {"--listen", "127.0.0.1:0"},
 	}
@@ -575,9 +577,26 @@ func (b *syncBuffer) String() string {
 }
 
 var (
-	listenAddrRe = regexp.MustCompile(`addr=([^\s"]+)`)
+	listenAddrRe = regexp.MustCompile(`wardreel listening.*addr=([^\s"]+)`)
 	setupCodeRe  = regexp.MustCompile(`One-time setup code:\s*([0-9a-fA-F]+)`)
 )
+
+func startServe(t *testing.T, args []string) (context.CancelFunc, <-chan int, *syncBuffer) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	stderr := &syncBuffer{}
+	exitCh := make(chan int, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		exitCh <- run(ctx, args, stderr)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return cancel, exitCh, stderr
+}
 
 func waitForServeReady(t *testing.T, stderr *syncBuffer, exitCh <-chan int) (addr string, setupCode string) {
 	t.Helper()
@@ -606,15 +625,47 @@ func waitForServeReady(t *testing.T, stderr *syncBuffer, exitCh <-chan int) (add
 
 func stopServeAndWait(t *testing.T, cancel context.CancelFunc, exitCh <-chan int, stderr *syncBuffer) {
 	t.Helper()
+	stopServeWithin(t, cancel, exitCh, stderr, 15*time.Second)
+}
+
+func stopServeWithin(t *testing.T, cancel context.CancelFunc, exitCh <-chan int, stderr *syncBuffer, timeout time.Duration) {
+	t.Helper()
 	cancel()
 	select {
 	case code := <-exitCh:
 		if code != 0 {
 			t.Fatalf("serve exit code = %d, want 0; stderr:\n%s", code, stderr.String())
 		}
-	case <-time.After(15 * time.Second):
-		t.Fatalf("timed out waiting for serve shutdown; stderr:\n%s", stderr.String())
+	case <-time.After(timeout):
+		t.Fatalf("timed out after %v waiting for serve shutdown; stderr:\n%s", timeout, stderr.String())
 	}
+}
+
+func completeSetup(t *testing.T, client *http.Client, baseURL, setupCode string) *http.Cookie {
+	t.Helper()
+	setupBody, err := json.Marshal(map[string]string{
+		"code":     setupCode,
+		"password": "test-password-123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setupResp, err := client.Post(baseURL+"/api/v1/auth/setup", "application/json", bytes.NewReader(setupBody))
+	if err != nil {
+		t.Fatalf("POST /api/v1/auth/setup: %v", err)
+	}
+	setupRespBody, _ := io.ReadAll(setupResp.Body)
+	setupResp.Body.Close()
+	if setupResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/auth/setup status = %d, want 200; body = %s", setupResp.StatusCode, setupRespBody)
+	}
+	for _, c := range setupResp.Cookies() {
+		if c.Name == "wardreel_session" && c.Value != "" {
+			return c
+		}
+	}
+	t.Fatalf("expected wardreel_session cookie from setup response")
+	return nil
 }
 
 func getAuthStatus(t *testing.T, client *http.Client, baseURL string) (setupRequired, authenticated bool) {
@@ -643,13 +694,7 @@ func TestServeCommandLifecycleAndRemovedRecord(t *testing.T) {
 	client := &http.Client{Timeout: 5 * time.Second}
 
 	// 1. Start serve with default subcommand syntax (--data ... --listen 127.0.0.1:0).
-	ctx1, cancel1 := context.WithCancel(context.Background())
-	defer cancel1()
-	stderr1 := &syncBuffer{}
-	exitCh1 := make(chan int, 1)
-	go func() {
-		exitCh1 <- run(ctx1, []string{"--data", dataDir, "--listen", "127.0.0.1:0"}, stderr1)
-	}()
+	cancel1, exitCh1, stderr1 := startServe(t, []string{"--data", dataDir, "--listen", "127.0.0.1:0"})
 
 	addr1, setupCode1 := waitForServeReady(t, stderr1, exitCh1)
 	if setupCode1 == "" {
@@ -677,33 +722,7 @@ func TestServeCommandLifecycleAndRemovedRecord(t *testing.T) {
 	}
 
 	// Complete first-run setup and verify authenticated /api/v1/system works.
-	setupBody, err := json.Marshal(map[string]string{
-		"code":     setupCode1,
-		"password": "test-password-123",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	setupResp, err := client.Post(baseURL1+"/api/v1/auth/setup", "application/json", bytes.NewReader(setupBody))
-	if err != nil {
-		t.Fatalf("POST /api/v1/auth/setup: %v", err)
-	}
-	setupRespBody, _ := io.ReadAll(setupResp.Body)
-	setupResp.Body.Close()
-	if setupResp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /api/v1/auth/setup status = %d, want 200; body = %s", setupResp.StatusCode, setupRespBody)
-	}
-
-	var sessionCookie *http.Cookie
-	for _, c := range setupResp.Cookies() {
-		if c.Name == "wardreel_session" {
-			sessionCookie = c
-			break
-		}
-	}
-	if sessionCookie == nil || sessionCookie.Value == "" {
-		t.Fatalf("expected wardreel_session cookie from setup response")
-	}
+	sessionCookie := completeSetup(t, client, baseURL1, setupCode1)
 
 	sysReq, err := http.NewRequest(http.MethodGet, baseURL1+"/api/v1/system", nil)
 	if err != nil {
@@ -730,8 +749,74 @@ func TestServeCommandLifecycleAndRemovedRecord(t *testing.T) {
 		t.Fatalf("expected lock error in duplicate serve stderr, got:\n%s", stderrDup.String())
 	}
 
+	// Open an authenticated SSE stream and verify shutdown unblocks it promptly (<3s) without HTTP shutdown errors.
+	sseClient := &http.Client{}
+	sseReq, err := http.NewRequest(http.MethodGet, baseURL1+"/api/v1/events/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseReq.AddCookie(sessionCookie)
+	sseResp, err := sseClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /api/v1/events/stream: %v", err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(sseResp.Body)
+		t.Fatalf("GET /api/v1/events/stream status = %d, want 200; body = %s", sseResp.StatusCode, body)
+	}
+
+	type sseReadResult struct {
+		line string
+		err  error
+	}
+	sseLineCh := make(chan sseReadResult, 8)
+	go func() {
+		r := bufio.NewReader(sseResp.Body)
+		for {
+			line, err := r.ReadString('\n')
+			sseLineCh <- sseReadResult{line: line, err: err}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	statusDeadline := time.After(5 * time.Second)
+	for gotStatus := false; !gotStatus; {
+		select {
+		case res := <-sseLineCh:
+			if res.err != nil {
+				t.Fatalf("reading initial SSE event: %v (last line: %q)", res.err, res.line)
+			}
+			if strings.TrimSpace(res.line) == "event: status" {
+				gotStatus = true
+			}
+		case <-statusDeadline:
+			t.Fatalf("timed out waiting for initial SSE status event")
+		}
+	}
+
 	// Shut down first instance cleanly and verify lock is released.
-	stopServeAndWait(t, cancel1, exitCh1, stderr1)
+	stopServeWithin(t, cancel1, exitCh1, stderr1, 3*time.Second)
+
+	eofDeadline := time.After(2 * time.Second)
+	for reachedEOF := false; !reachedEOF; {
+		select {
+		case res := <-sseLineCh:
+			if res.err == io.EOF {
+				reachedEOF = true
+			} else if res.err != nil {
+				t.Fatalf("expected io.EOF from SSE stream after shutdown, got %v", res.err)
+			}
+		case <-eofDeadline:
+			t.Fatalf("timed out waiting for SSE stream io.EOF after shutdown")
+		}
+	}
+	if strings.Contains(stderr1.String(), "http shutdown failed") {
+		t.Fatalf("unexpected http shutdown failure in stderr:\n%s", stderr1.String())
+	}
+
 	lk, err := lock.Acquire(dataDir)
 	if err != nil {
 		t.Fatalf("lock.Acquire after serve shutdown failed: %v", err)
@@ -741,13 +826,7 @@ func TestServeCommandLifecycleAndRemovedRecord(t *testing.T) {
 	}
 
 	// 2. Restart with explicit "serve": no setup code should be printed.
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	defer cancel2()
-	stderr2 := &syncBuffer{}
-	exitCh2 := make(chan int, 1)
-	go func() {
-		exitCh2 <- run(ctx2, []string{"serve", "--data", dataDir, "--listen", "127.0.0.1:0"}, stderr2)
-	}()
+	cancel2, exitCh2, stderr2 := startServe(t, []string{"serve", "--data", dataDir, "--listen", "127.0.0.1:0"})
 
 	addr2, setupCode2 := waitForServeReady(t, stderr2, exitCh2)
 	if setupCode2 != "" || strings.Contains(stderr2.String(), "setup code") {
@@ -765,13 +844,7 @@ func TestServeCommandLifecycleAndRemovedRecord(t *testing.T) {
 		t.Fatalf("reset-admin exit code = %d, want 0; stderr:\n%s", code, resetStderr.String())
 	}
 
-	ctx3, cancel3 := context.WithCancel(context.Background())
-	defer cancel3()
-	stderr3 := &syncBuffer{}
-	exitCh3 := make(chan int, 1)
-	go func() {
-		exitCh3 <- run(ctx3, []string{"serve", "--data", dataDir, "--listen", "127.0.0.1:0"}, stderr3)
-	}()
+	cancel3, exitCh3, stderr3 := startServe(t, []string{"serve", "--data", dataDir, "--listen", "127.0.0.1:0"})
 
 	addr3, setupCode3 := waitForServeReady(t, stderr3, exitCh3)
 	if setupCode3 == "" {
@@ -793,4 +866,79 @@ func TestServeCommandLifecycleAndRemovedRecord(t *testing.T) {
 	if !strings.Contains(recStderr.String(), "usage: wardreel") {
 		t.Fatalf("expected usage text for removed record command, got:\n%s", recStderr.String())
 	}
+}
+
+func TestServeCommandFFmpegAndBindFailure(t *testing.T) {
+	t.Run("missing ffmpeg path and version", func(t *testing.T) {
+		tmp := t.TempDir()
+		dataDir := filepath.Join(tmp, "data")
+		missingFFmpeg := filepath.Join(tmp, "missing-wardreel-ffmpeg")
+
+		cancel, exitCh, stderr := startServe(t, []string{
+			"serve", "--data", dataDir, "--listen", "127.0.0.1:0", "--ffmpeg", missingFFmpeg,
+		})
+		addr, setupCode := waitForServeReady(t, stderr, exitCh)
+		if setupCode == "" {
+			t.Fatalf("expected one-time setup code; stderr:\n%s", stderr.String())
+		}
+		baseURL := "http://" + addr
+
+		client := &http.Client{Timeout: 5 * time.Second}
+		sessionCookie := completeSetup(t, client, baseURL, setupCode)
+
+		req, err := http.NewRequest(http.MethodGet, baseURL+"/api/v1/system", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(sessionCookie)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET /api/v1/system: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("GET /api/v1/system status = %d, want 200; body = %s", resp.StatusCode, body)
+		}
+
+		var sys struct {
+			Version         string `json:"version"`
+			FFmpegAvailable bool   `json:"ffmpeg_available"`
+			FFmpegError     string `json:"ffmpeg_error"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&sys); err != nil {
+			t.Fatalf("decode /api/v1/system: %v", err)
+		}
+		if sys.Version != version {
+			t.Errorf("version = %q, want %q", sys.Version, version)
+		}
+		if sys.FFmpegAvailable {
+			t.Errorf("ffmpeg_available = true, want false")
+		}
+		if !strings.Contains(sys.FFmpegError, "probe ffmpeg version ("+missingFFmpeg+"):") {
+			t.Errorf("ffmpeg_error = %q, want reference to failed probe of %q", sys.FFmpegError, missingFFmpeg)
+		}
+
+		stopServeAndWait(t, cancel, exitCh, stderr)
+	})
+
+	t.Run("bind failure releases lock", func(t *testing.T) {
+		dataDir2 := filepath.Join(t.TempDir(), "data")
+		var stderr bytes.Buffer
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		code := run(ctx, []string{"serve", "--data", dataDir2, "--listen", "127.0.0.1:99999"}, &stderr)
+		if code != 1 {
+			t.Fatalf("bind failure exit code = %d, want 1; stderr:\n%s", code, stderr.String())
+		}
+
+		lk, err := lock.Acquire(dataDir2)
+		if err != nil {
+			t.Fatalf("lock.Acquire after bind failure failed: %v", err)
+		}
+		if err := lk.Release(); err != nil {
+			t.Fatalf("lock.Release failed: %v", err)
+		}
+	})
 }
