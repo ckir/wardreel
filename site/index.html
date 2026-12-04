@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>wardreel - a source-available network video recorder</title>
+<meta name="description" content="wardreel records RTSP cameras to fragmented MP4 indexed in SQLite, with motion-triggered recording, retention, WebRTC live view and timeline playback. One binary for Windows, Linux and macOS.">
+<link rel="canonical" href="https://ckir.github.io/wardreel/">
+<meta property="og:title" content="wardreel - network video recorder">
+<meta property="og:description" content="RTSP in. Fragmented MP4 out. One self-contained binary.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://ckir.github.io/wardreel/">
+<link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
+<link rel="stylesheet" href="./style.css">
+<script src="./script.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<nav class="site-nav" aria-label="Main navigation">
+  <div class="nav-wrap">
+    <a class="nav-brand" href="./"><span class="rec-dot" aria-hidden="true"></span>wardreel</a>
+    <ul class="nav-links">
+      <li><a href="#features">Features</a></li>
+      <li><a href="#how">How it works</a></li>
+      <li><a href="#install">Install</a></li>
+      <li><a href="#run">Run</a></li>
+      <li><a href="#license">License</a></li>
+    </ul>
+    <a class="cta nav-cta" href="https://github.com/ckir/wardreel/releases">Download</a>
+  </div>
+</nav>
+
+<header class="hero">
+  <div class="wrap">
+    <p class="eyebrow"><span class="rec-dot" aria-hidden="true"></span> Network video recorder</p>
+    <h1>Record every camera. Find any moment.</h1>
+    <p class="subline">wardreel records RTSP cameras (H.264 or H.265) to fragmented MP4, indexed in SQLite, in a single self-contained binary for Windows, Linux and macOS.</p>
+    <div class="hero-actions">
+      <a class="cta" href="https://github.com/ckir/wardreel/releases">Get the latest release</a>
+      <a class="cta-secondary" href="#run">Quick start</a>
+    </div>
+
+    <figure class="timeline" aria-labelledby="tl-cap">
+      <div class="tl-head"><span>cam-01 &middot; driveway</span><span class="tl-live"><span class="rec-dot" aria-hidden="true"></span>REC</span></div>
+      <div class="tl-track" role="img" aria-label="A 24 hour timeline with motion-triggered recordings shown as highlighted segments">
+        <span class="seg" style="left:6%;width:8%"></span>
+        <span class="seg" style="left:21%;width:3%"></span>
+        <span class="seg" style="left:33%;width:12%"></span>
+        <span class="seg" style="left:58%;width:4%"></span>
+        <span class="seg" style="left:71%;width:9%"></span>
+        <span class="seg" style="left:88%;width:5%"></span>
+        <span class="playhead" style="left:62%"></span>
+      </div>
+      <div class="tl-axis" aria-hidden="true"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
+      <figcaption id="tl-cap">Illustration: motion-triggered segments on the playback timeline.</figcaption>
+    </figure>
+  </div>
+</header>
+
+<main id="main" class="wrap">
+  <section id="features" aria-labelledby="h-features">
+    <h2 id="h-features">What it does</h2>
+    <ul class="features">
+      <li class="card"><h3>RTSP recording</h3><p>H.264 and H.265 streams written as fragmented MP4, so files stay playable even after a crash or power loss.</p></li>
+      <li class="card"><h3>SQLite index</h3><p>Every segment is indexed in <code>wardreel.db</code>. Lost the database? <code>reindex</code> rebuilds it from the recordings on disc.</p></li>
+      <li class="card accent"><h3>Motion-triggered recording</h3><p>Record only when something moves. Motion detection uses FFmpeg, which you install separately and only if you want it.</p></li>
+      <li class="card"><h3>Retention management</h3><p>Old recordings are removed automatically so storage never fills up unattended.</p></li>
+      <li class="card"><h3>WebRTC live view</h3><p>Low-latency live video straight in the browser, with no plugins.</p></li>
+      <li class="card"><h3>Timeline playback</h3><p>Scrub a per-camera timeline to jump to the exact moment, served by the embedded web interface.</p></li>
+    </ul>
+  </section>
+
+  <section id="how" aria-labelledby="h-how">
+    <h2 id="h-how">How it works</h2>
+    <ol class="flow" aria-label="Recording pipeline">
+      <li><span class="step">RTSP camera</span><span class="note">H.264 / H.265</span></li>
+      <li><span class="step">wardreel</span><span class="note">one binary</span></li>
+      <li><span class="step">Recordings</span><span class="note">fragmented MP4</span></li>
+      <li><span class="step">SQLite index</span><span class="note">segments &amp; events</span></li>
+      <li><span class="step">Web UI</span><span class="note">live &amp; timeline</span></li>
+    </ol>
+    <p>Design details live in the <a href="https://github.com/ckir/wardreel/tree/main/docs/superpowers/specs">design specs</a>.</p>
+  </section>
+
+  <section id="install" aria-labelledby="h-install">
+    <h2 id="h-install">Install</h2>
+    <p>Download prebuilt releases from <a href="https://github.com/ckir/wardreel/releases">GitHub Releases</a>.</p>
+    <ul class="features compact">
+      <li class="card"><h3>Archives</h3><p><code>.tar.gz</code> (Linux, macOS) and <code>.zip</code> (Windows) for <code>amd64</code> and <code>arm64</code>.</p></li>
+      <li class="card"><h3>Linux packages</h3><p><code>.deb</code> and <code>.rpm</code> installing <code>/usr/bin/wardreel</code>.</p></li>
+      <li class="card"><h3>Windows installer</h3><p><code>.msi</code> for <code>amd64</code> and <code>arm64</code>; adds wardreel to <code>PATH</code>.</p></li>
+    </ul>
+    <p class="callout"><strong>FFmpeg is optional.</strong> It is never bundled or downloaded. Install it yourself for motion detection, snapshots or RTSP testing.</p>
+    <p class="callout warn"><strong>Unsigned builds.</strong> Windows and macOS binaries may trigger SmartScreen or Gatekeeper on first run.</p>
+    <h3>Verify your download</h3>
+    <div class="cmd"><code>sha256sum -c checksums.txt --ignore-missing</code><button type="button" data-copy="sha256sum -c checksums.txt --ignore-missing" aria-label="Copy command: verify checksum on Linux or macOS">Copy</button></div>
+    <div class="cmd"><code>Get-FileHash -Algorithm SHA256 .\wardreel_&lt;version&gt;_windows_amd64.msi</code><button type="button" data-copy="Get-FileHash -Algorithm SHA256 .\wardreel_&lt;version&gt;_windows_amd64.msi" aria-label="Copy command: verify checksum on Windows PowerShell">Copy</button></div>
+  </section>
+
+  <section id="run" aria-labelledby="h-run">
+    <h2 id="h-run">Run</h2>
+    <div class="cmd"><code>wardreel serve --data ./data --listen 0.0.0.0:8710</code><button type="button" data-copy="wardreel serve --data ./data --listen 0.0.0.0:8710" aria-label="Copy command: start wardreel">Copy</button></div>
+    <p>On first run wardreel prints a one-time setup code. Open the web UI at the listen address and enter the code to create the administrator password. Stop with <kbd>Ctrl</kbd>+<kbd>C</kbd> or <code>SIGTERM</code>.</p>
+    <table>
+      <caption class="sr-only">Command-line options</caption>
+      <thead><tr><th scope="col">Option</th><th scope="col">Meaning</th></tr></thead>
+      <tbody>
+        <tr><th scope="row"><code>--data &lt;folder&gt;</code></th><td>Folder for <code>wardreel.db</code> and the instance lock (required)</td></tr>
+        <tr><th scope="row"><code>--listen &lt;addr&gt;</code></th><td>HTTP listen address (default <code>0.0.0.0:8710</code>)</td></tr>
+        <tr><th scope="row"><code>--ffmpeg &lt;path&gt;</code></th><td>Path to <code>ffmpeg</code> (optional; defaults to <code>PATH</code>)</td></tr>
+      </tbody>
+    </table>
+    <h3>Maintenance</h3>
+    <div class="cmd"><code>wardreel reindex --data ./data</code><button type="button" data-copy="wardreel reindex --data ./data" aria-label="Copy command: reindex">Copy</button></div>
+    <div class="cmd"><code>wardreel reset-admin --data ./data</code><button type="button" data-copy="wardreel reset-admin --data ./data" aria-label="Copy command: reset admin">Copy</button></div>
+    <p><code>reindex</code> rebuilds the segment index from disc. <code>reset-admin</code> clears the admin password and sessions so the next start prints a new setup code.</p>
+    <p id="copy-status" class="sr-only" role="status"></p>
+  </section>
+
+  <section id="license" aria-labelledby="h-license">
+    <h2 id="h-license">License</h2>
+    <p>wardreel is source-available under the <a href="https://polyformproject.org/licenses/noncommercial/1.0.0/">PolyForm Noncommercial License 1.0.0</a>. Free for noncommercial use.</p>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap footer-grid">
+    <p>&copy; 2026 wardreel contributors.</p>
+    <nav aria-label="Project links">
+      <a href="https://github.com/ckir/wardreel">Repository</a>
+      <a href="https://github.com/ckir/wardreel/releases">Releases</a>
+      <a href="https://github.com/ckir/wardreel/issues">Issues</a>
+      <a href="https://github.com/ckir/wardreel/blob/main/LICENSE">License</a>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>
