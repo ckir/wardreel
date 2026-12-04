@@ -1,6 +1,6 @@
 # wardreel structured logging: design
 
-Status: draft for owner review (2026-12-05). Approach A was chosen by the owner. The agy consult was waived by the owner for this work.
+Status: approved by the owner (2026-12-05). Approach A was chosen by the owner. The agy consult was waived by the owner for this work.
 
 ## 1. Goal
 
@@ -198,6 +198,6 @@ Tests are written before code, per task. Required tests:
 - **main:** precedence (flag > settings > default) and invalid flag values exit 2.
 - **UI:** there is no browser test runner in the repo; UI coverage is `TestWebUIEmbeddedAssetsAndRoutes` (`internal/webui/webui_test.go`). It gains asserts that the Logs view code and the log-level control ship in the embedded assets. The behaviour check is done by the driver in Chrome (Claude in Chrome), recorded in the plan's verification step: open Logs, see the "logging started" line, change the level to debug from settings, and see a debug "http request" line appear.
 
-## 11. Open decision for the owner
+## 11. Decision record
 
-- Migration 2 makes v0.1.0 unable to open an upgraded data directory (section 5). The alternative is a small `<data>/logging.json` file instead of a DB column: no migration, and downgrade stays possible. Recommendation: the migration, because the settings row is the project's single source of configuration and forward-only migrations are already the policy.
+- 2026-12-05, owner: persist the level with DB migration 2 (section 5), accepting that v0.1.0 cannot open an upgraded data directory. Rejected alternative: a `<data>/logging.json` file.
