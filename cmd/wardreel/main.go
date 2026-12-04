@@ -143,6 +143,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 		BufferLookup: mgr.MainBuffer,
 		Log:          log,
 	})
+	mgr.SetOnCameraStopped(liveSvc.DisconnectCamera)
 
 	apiSrv, err := api.NewServer(api.Options{
 		Store:   st,

@@ -1536,6 +1536,87 @@ func TestLiveOfferValidationInBandParamsOpusClampingAndLifecycle(t *testing.T) {
 	})
 }
 
+func TestLiveDisconnectAll(t *testing.T) {
+	buf1 := ringbuf.New(10*time.Second, 1<<20)
+	buf1.SetParams(h264Params())
+	buf2 := ringbuf.New(10*time.Second, 1<<20)
+	buf2.SetParams(h264Params())
+
+	svc := NewService(Options{
+		BufferLookup: func(id string) (*ringbuf.Buffer, bool) {
+			switch id {
+			case "cam1":
+				return buf1, true
+			case "cam2":
+				return buf2, true
+			default:
+				return nil, false
+			}
+		},
+		Log: discardLogger(),
+	})
+	defer svc.Close()
+
+	cv1 := dialClientViewer(t, svc, "cam1", true, false)
+	defer cv1.pc.GracefulClose()
+	waitForVideoStreamReady(t, buf1, media.H264, cv1.videoPktCh)
+
+	cv2 := dialClientViewer(t, svc, "cam2", true, false)
+	defer cv2.pc.GracefulClose()
+	waitForVideoStreamReady(t, buf2, media.H264, cv2.videoPktCh)
+
+	watchDisconnect := func(pc *webrtc.PeerConnection) <-chan struct{} {
+		ch := make(chan struct{})
+		var once sync.Once
+		check := func(state webrtc.PeerConnectionState) {
+			switch state {
+			case webrtc.PeerConnectionStateDisconnected,
+				webrtc.PeerConnectionStateFailed,
+				webrtc.PeerConnectionStateClosed:
+				once.Do(func() { close(ch) })
+			}
+		}
+		pc.OnConnectionStateChange(check)
+		check(pc.ConnectionState())
+		return ch
+	}
+
+	disc1 := watchDisconnect(cv1.pc)
+	disc2 := watchDisconnect(cv2.pc)
+
+	if got := svc.ActiveViewers("cam1"); got <= 0 {
+		t.Fatalf("ActiveViewers(cam1) before DisconnectAll = %d, want > 0", got)
+	}
+	if got := svc.ActiveViewers("cam2"); got <= 0 {
+		t.Fatalf("ActiveViewers(cam2) before DisconnectAll = %d, want > 0", got)
+	}
+
+	svc.DisconnectAll()
+
+	if got := svc.ActiveViewers("cam1"); got != 0 {
+		t.Fatalf("ActiveViewers(cam1) after DisconnectAll = %d, want 0", got)
+	}
+	if got := svc.ActiveViewers("cam2"); got != 0 {
+		t.Fatalf("ActiveViewers(cam2) after DisconnectAll = %d, want 0", got)
+	}
+
+	for name, ch := range map[string]<-chan struct{}{"cam1": disc1, "cam2": disc2} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("client PeerConnection for %s did not disconnect/close after DisconnectAll", name)
+		}
+	}
+
+	// Service remains open and accepts subsequent offers.
+	cv3 := dialClientViewer(t, svc, "cam1", true, false)
+	defer cv3.pc.GracefulClose()
+	waitForVideoStreamReady(t, buf1, media.H264, cv3.videoPktCh)
+	if got := svc.ActiveViewers("cam1"); got != 1 {
+		t.Fatalf("ActiveViewers(cam1) after re-Offer = %d, want 1", got)
+	}
+}
+
 func TestLiveCustomPayloadTypeNegotiation(t *testing.T) {
 	t.Run("H264_CustomPayloadTypesPreferPacketizationMode1", func(t *testing.T) {
 		buf := ringbuf.New(10*time.Second, 1<<20)

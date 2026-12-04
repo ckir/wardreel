@@ -409,11 +409,29 @@ func (s *Service) DisconnectCamera(cameraID string) {
 	closeViewers(active)
 }
 
+// DisconnectAll closes and removes all active or negotiating viewers across
+// every camera without closing the Service.
+func (s *Service) DisconnectAll() {
+	s.mu.Lock()
+	active := s.drainViewersLocked()
+	s.mu.Unlock()
+
+	closeViewers(active)
+}
+
 // Close stops all active viewers, closes their peer connections, and waits for
 // all in-flight Offer calls and streaming goroutines to exit. Close is idempotent.
 func (s *Service) Close() {
 	s.mu.Lock()
 	s.closed = true
+	active := s.drainViewersLocked()
+	s.mu.Unlock()
+
+	closeViewers(active)
+	s.wg.Wait()
+}
+
+func (s *Service) drainViewersLocked() []*viewer {
 	var active []*viewer
 	for camID, camViewers := range s.viewers {
 		for v := range camViewers {
@@ -421,10 +439,7 @@ func (s *Service) Close() {
 		}
 		delete(s.viewers, camID)
 	}
-	s.mu.Unlock()
-
-	closeViewers(active)
-	s.wg.Wait()
+	return active
 }
 
 func closeViewers(active []*viewer) {

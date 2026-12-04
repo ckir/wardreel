@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 )
 
 const ffmpegInstallHintText = "Install FFmpeg with H.264/H.265 decoders and ensure 'ffmpeg' is in PATH, or pass --ffmpeg <path> at startup."
@@ -138,6 +139,9 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 		slotBytes = *req.SlotBytes
 	}
 
+	needRestart := (storageDir != "" && (filepath.Clean(storageDir) != cfg.StorageDir || cfg.StorageMarker == "")) ||
+		segmentLenSec != cfg.SegmentLenSec || slotBytes != cfg.SlotBytes
+
 	if err := s.mgr.UpdateSettings(r.Context(), storageDir, minFreeBytes, segmentLenSec, slotBytes); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			writeError(w, http.StatusRequestTimeout, "request canceled")
@@ -145,6 +149,10 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+
+	if needRestart && s.live != nil {
+		s.live.DisconnectAll()
 	}
 
 	resp, err := s.buildSystemResponse()

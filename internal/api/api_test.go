@@ -1575,3 +1575,149 @@ func TestAPISSEWriteTimeoutAndServerClose(t *testing.T) {
 		}
 	})
 }
+
+func TestAPISystemSettingsRestartDisconnectsLiveViewers(t *testing.T) {
+	clip := testclip.MakeCoded(t, media.H264, testclip.CodedOptions{Seconds: 3, FPS: 10})
+	rtspSrv, err := rtsptest.StartWith(rtsptest.Options{
+		Addr:  "127.0.0.1:0",
+		Path:  clip.Path,
+		Codec: media.H264,
+		FPS:   10,
+	})
+	if err != nil {
+		t.Fatalf("rtsptest.StartWith: %v", err)
+	}
+	defer rtspSrv.Close()
+
+	env := newTestEnv(t, envOpts{
+		startManager:  true,
+		storageMarker: true,
+		maxViewers:    1,
+	})
+	client := setupAndLoginClient(t, env)
+
+	r, b := doJSON(t, client, http.MethodPost, env.ts.URL+"/api/v1/cameras", map[string]any{
+		"id":          "cam-live",
+		"name":        "Live Cam",
+		"enabled":     true,
+		"record_mode": "continuous",
+		"motion_mode": "disabled",
+		"streams": []map[string]any{
+			{"role": "main", "rtsp_url": rtspSrv.URL(), "transport": "tcp"},
+		},
+	}, nil)
+	if r.StatusCode != http.StatusCreated && r.StatusCode != http.StatusOK {
+		t.Fatalf("POST /cameras = %d, want 201/200; body=%s", r.StatusCode, b)
+	}
+
+	waitForCondition(t, 10*time.Second, "cam-live connected with h264", func() bool {
+		st, err := env.mgr.Status()
+		if err != nil {
+			return false
+		}
+		cs, ok := st.Cameras["cam-live"]
+		return ok && cs.Connected && cs.Codec == "h264"
+	})
+
+	connectViewer := func(t *testing.T) (*webrtc.PeerConnection, <-chan struct{}) {
+		t.Helper()
+		pc, offerSDP := createOfferSDP(t)
+		connectedCh := make(chan struct{})
+		disconnectedCh := make(chan struct{})
+		var connOnce, discOnce sync.Once
+		pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+			switch state {
+			case webrtc.PeerConnectionStateConnected:
+				connOnce.Do(func() { close(connectedCh) })
+			case webrtc.PeerConnectionStateDisconnected,
+				webrtc.PeerConnectionStateFailed,
+				webrtc.PeerConnectionStateClosed:
+				discOnce.Do(func() { close(disconnectedCh) })
+			}
+		})
+
+		rr, bb := doJSON(t, client, http.MethodPost, env.ts.URL+"/api/v1/cameras/cam-live/live/offer", map[string]string{
+			"sdp": offerSDP,
+		}, nil)
+		if rr.StatusCode != http.StatusOK {
+			_ = pc.Close()
+			t.Fatalf("POST /live/offer = %d, want 200; body=%s", rr.StatusCode, bb)
+		}
+		var offerResp struct {
+			SDP string `json:"sdp"`
+		}
+		if err := json.Unmarshal(bb, &offerResp); err != nil {
+			_ = pc.Close()
+			t.Fatalf("unmarshal live offer: %v", err)
+		}
+		if err := pc.SetRemoteDescription(webrtc.SessionDescription{
+			Type: webrtc.SDPTypeAnswer,
+			SDP:  offerResp.SDP,
+		}); err != nil {
+			_ = pc.Close()
+			t.Fatalf("SetRemoteDescription: %v", err)
+		}
+		select {
+		case <-connectedCh:
+		case <-time.After(5 * time.Second):
+			_ = pc.Close()
+			t.Fatal("timed out waiting for WebRTC PeerConnection connected state")
+		}
+		return pc, disconnectedCh
+	}
+
+	pc1, disc1 := connectViewer(t)
+	defer pc1.Close()
+
+	if got := env.liveSvc.ActiveViewers("cam-live"); got != 1 {
+		t.Fatalf("ActiveViewers(cam-live) = %d, want 1", got)
+	}
+
+	// Changing only min_free_bytes must NOT disconnect active viewers.
+	r, b = doJSON(t, client, http.MethodPut, env.ts.URL+"/api/v1/system/settings", map[string]any{
+		"min_free_bytes": 4096,
+	}, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /system/settings (min_free_bytes only) = %d, want 200; body=%s", r.StatusCode, b)
+	}
+	if got := env.liveSvc.ActiveViewers("cam-live"); got != 1 {
+		t.Fatalf("ActiveViewers(cam-live) after min_free_bytes update = %d, want 1", got)
+	}
+	select {
+	case <-disc1:
+		t.Fatal("viewer unexpectedly disconnected on min_free_bytes-only update")
+	default:
+	}
+
+	// Changing segment_len_sec restarts camera runners and must disconnect active viewers.
+	r, b = doJSON(t, client, http.MethodPut, env.ts.URL+"/api/v1/system/settings", map[string]any{
+		"segment_len_sec": 20,
+	}, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /system/settings (segment_len_sec) = %d, want 200; body=%s", r.StatusCode, b)
+	}
+	if got := env.liveSvc.ActiveViewers("cam-live"); got != 0 {
+		t.Fatalf("ActiveViewers(cam-live) after segment_len_sec update = %d, want 0", got)
+	}
+	select {
+	case <-disc1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("client PeerConnection did not disconnect/close after segment_len_sec update")
+	}
+
+	waitForCondition(t, 10*time.Second, "cam-live reconnected after segment_len_sec update", func() bool {
+		st, err := env.mgr.Status()
+		if err != nil {
+			return false
+		}
+		cs, ok := st.Cameras["cam-live"]
+		return ok && cs.Connected && cs.Codec == "h264"
+	})
+
+	// Subsequent offer must succeed cleanly without hitting viewer cap.
+	pc2, _ := connectViewer(t)
+	defer pc2.Close()
+	if got := env.liveSvc.ActiveViewers("cam-live"); got != 1 {
+		t.Fatalf("ActiveViewers(cam-live) after re-offer = %d, want 1", got)
+	}
+}

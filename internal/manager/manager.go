@@ -138,22 +138,23 @@ type Manager struct {
 	nextStatusSub int
 	statusSubs    map[int]chan StatusEvent
 
-	mu          sync.Mutex
-	started     bool
-	stopped     bool
-	runCtx      context.Context
-	cancel      context.CancelFunc
-	segmentLen  time.Duration
-	slotBytes   int64
-	queue       *finalise.Queue
-	childGuard  *framesource.ChildGuard
-	snapshotter *framesource.Snapshotter
-	ret         *retention.Runner
-	ffmpegAvail bool
-	ffmpegInfo  framesource.FFmpegInfo
-	ffmpegErr   string
-	probeErr    error
-	runners     map[string]*cameraRunner
+	mu              sync.Mutex
+	started         bool
+	stopped         bool
+	runCtx          context.Context
+	cancel          context.CancelFunc
+	segmentLen      time.Duration
+	slotBytes       int64
+	queue           *finalise.Queue
+	childGuard      *framesource.ChildGuard
+	snapshotter     *framesource.Snapshotter
+	ret             *retention.Runner
+	ffmpegAvail     bool
+	ffmpegInfo      framesource.FFmpegInfo
+	ffmpegErr       string
+	probeErr        error
+	runners         map[string]*cameraRunner
+	onCameraStopped func(cameraID string)
 
 	watchWg  sync.WaitGroup
 	runnerWg sync.WaitGroup
@@ -232,6 +233,14 @@ func (m *Manager) Queue() *finalise.Queue {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.queue
+}
+
+// SetOnCameraStopped registers an optional callback invoked outside Manager's
+// locks after a running camera worker is stopped. Passing nil clears it.
+func (m *Manager) SetOnCameraStopped(fn func(cameraID string)) {
+	m.mu.Lock()
+	m.onCameraStopped = fn
+	m.mu.Unlock()
 }
 
 // MainBuffer returns the live main-stream ring buffer for cameraID, or nil and
@@ -761,9 +770,9 @@ func (m *Manager) EditCamera(_ context.Context, cam store.Camera, streams []stor
 	if err := m.store.UpdateCamera(cam, streams); err != nil {
 		return err
 	}
-	m.refreshSecrets()
 
 	m.stopRunner(cam.ID)
+	m.refreshSecrets()
 
 	updatedCam, updatedStreams, err := m.store.GetCamera(cam.ID)
 	if err != nil {
@@ -1232,9 +1241,13 @@ func (m *Manager) stopRunner(id string) {
 	m.mu.Lock()
 	r := m.runners[id]
 	delete(m.runners, id)
+	onStopped := m.onCameraStopped
 	m.mu.Unlock()
 	if r != nil {
 		r.stop()
+		if onStopped != nil {
+			onStopped(id)
+		}
 	}
 }
 

@@ -2516,3 +2516,109 @@ func TestManagerLiveAPIZonesSettingsAndTestRTSP(t *testing.T) {
 		}
 	})
 }
+
+func TestManagerSetOnCameraStopped(t *testing.T) {
+	clip := testclip.Make(t, media.H264)
+	srv, err := rtsptest.Start(clip, media.H264, 10)
+	if err != nil {
+		t.Fatalf("rtsptest: %v", err)
+	}
+	defer srv.Close()
+
+	st, storageDir, _ := openTestEnv(t, true)
+	cfg, err := st.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	cfg.SegmentLenSec = 10
+	if err := st.UpdateSettings(cfg); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	for _, id := range []string{"cam1", "cam2"} {
+		if err := st.CreateCamera(store.Camera{
+			ID:         id,
+			Name:       id,
+			Enabled:    true,
+			RecordMode: "continuous",
+			MotionMode: "disabled",
+		}, []store.Stream{
+			{Role: "main", RTSPURL: srv.URL(), Transport: "tcp"},
+		}); err != nil {
+			t.Fatalf("CreateCamera(%q): %v", id, err)
+		}
+	}
+
+	mgr, err := New(Options{
+		Store:               st,
+		DataDir:             t.TempDir(),
+		Log:                 discardLogger(),
+		StoragePollInterval: 50 * time.Millisecond,
+		RetryMin:            50 * time.Millisecond,
+		RetryMax:            250 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer mgr.Stop()
+
+	waitFor(t, 10*time.Second, "cam1 and cam2 runners running", func() bool {
+		_, ok1 := mgr.MainBuffer("cam1")
+		_, ok2 := mgr.MainBuffer("cam2")
+		return ok1 && ok2
+	})
+
+	var (
+		mu      sync.Mutex
+		stopped []string
+	)
+	mgr.SetOnCameraStopped(func(cameraID string) {
+		mu.Lock()
+		stopped = append(stopped, cameraID)
+		mu.Unlock()
+	})
+
+	// Changing only minFreeBytes does not restart runners, so callback must not fire.
+	if err := mgr.UpdateSettings(context.Background(), storageDir, 4096, 10, 0); err != nil {
+		t.Fatalf("UpdateSettings minFreeBytes only: %v", err)
+	}
+	mu.Lock()
+	gotAfterMinFree := slices.Clone(stopped)
+	mu.Unlock()
+	if len(gotAfterMinFree) != 0 {
+		t.Fatalf("onCameraStopped fired on minFreeBytes-only update: %v, want empty", gotAfterMinFree)
+	}
+
+	// Changing segmentLenSec restarts runners, so callback must fire for both running cameras.
+	if err := mgr.UpdateSettings(context.Background(), storageDir, 4096, 20, 0); err != nil {
+		t.Fatalf("UpdateSettings segmentLenSec=20: %v", err)
+	}
+	mu.Lock()
+	gotAfterSegLen := slices.Clone(stopped)
+	mu.Unlock()
+	slices.Sort(gotAfterSegLen)
+	if !slices.Equal(gotAfterSegLen, []string{"cam1", "cam2"}) {
+		t.Fatalf("onCameraStopped after segmentLenSec change = %v, want [cam1 cam2]", gotAfterSegLen)
+	}
+
+	waitFor(t, 10*time.Second, "cam1 and cam2 runners restarted", func() bool {
+		_, ok1 := mgr.MainBuffer("cam1")
+		_, ok2 := mgr.MainBuffer("cam2")
+		return ok1 && ok2
+	})
+
+	// Clearing with nil safely prevents further invocations.
+	mgr.SetOnCameraStopped(nil)
+	if err := mgr.UpdateSettings(context.Background(), storageDir, 4096, 30, 0); err != nil {
+		t.Fatalf("UpdateSettings segmentLenSec=30 after clearing callback: %v", err)
+	}
+	mu.Lock()
+	gotAfterNil := slices.Clone(stopped)
+	mu.Unlock()
+	if len(gotAfterNil) != 2 {
+		t.Fatalf("onCameraStopped fired after SetOnCameraStopped(nil): %v (len=%d), want len 2", gotAfterNil, len(gotAfterNil))
+	}
+}
