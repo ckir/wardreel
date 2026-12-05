@@ -1,6 +1,7 @@
 import { mountLiveGrid } from '/live.js';
 import { mountCameraView } from '/timeline.js';
 import { mountZonesView } from '/zones.js';
+import { mountLogsView } from '/logs.js';
 
 const rootEl = document.getElementById('app');
 
@@ -448,7 +449,8 @@ function updateNavActive(pathname) {
     const isActive =
       (target === '/live' && (pathname === '/' || pathname === '/live')) ||
       (target === '/cameras' && (pathname === '/cameras' || pathname.startsWith('/cameras/') || pathname.startsWith('/zones/'))) ||
-      (target === '/system' && pathname === '/system');
+      (target === '/system' && pathname === '/system') ||
+      (target === '/logs' && pathname === '/logs');
     a.classList.toggle('active', isActive);
   }
 }
@@ -470,6 +472,7 @@ function startAuthenticatedShell() {
     navLink('/live', 'Live'),
     navLink('/cameras', 'Cameras'),
     navLink('/system', 'System'),
+    navLink('/logs', 'Logs'),
   );
 
   sseBadgeEl = el('span', { className: 'badge', text: 'Events: Idle' });
@@ -586,6 +589,8 @@ async function renderRoute() {
     cleanup = await mountZonesView(routeContainer, routeCtx, id);
   } else if (pathname === '/system') {
     cleanup = await mountSystemView(routeContainer, routeCtx);
+  } else if (pathname === '/logs') {
+    cleanup = await mountLogsView(routeContainer, routeCtx);
   } else {
     cleanup = await mountLiveGrid(routeContainer, routeCtx);
   }
@@ -1260,6 +1265,15 @@ async function mountSystemView(container, appCtx) {
     ffmpeg.ffmpegVerVal.textContent = (sysData.ffmpeg_info && sysData.ffmpeg_info.version) || 'n/a';
     ffmpeg.h264Val.textContent = dec.h264 ? 'Yes' : 'No';
     ffmpeg.h265Val.textContent = dec.h265 ? 'Yes' : 'No';
+
+    const { logging } = statusRefs;
+    logging.levelSel.value = sysData.log_level || 'info';
+    logging.levelSel.disabled = !sysData.log_level;
+    logging.fileVal.textContent = sysData.log_file || '(disabled)';
+    clearEl(logging.alertsBox);
+    if (sysData.log_file_error) {
+      logging.alertsBox.appendChild(el('div', { className: 'alert error', text: `Log file: ${sysData.log_file_error}` }));
+    }
   }
 
   function populateSettingsForm() {
@@ -1331,7 +1345,49 @@ async function mountSystemView(container, appCtx) {
       ),
     );
 
+    const logLevelSel = el('select', {},
+      ...['debug', 'info', 'warn', 'error'].map((l) => el('option', { value: l, text: l })));
+    logLevelSel.addEventListener('change', async () => {
+      logLevelSel.disabled = true;
+      try {
+        sysData = await apiFetch('/api/v1/system/settings', {
+          method: 'PUT',
+          body: { log_level: logLevelSel.value },
+        });
+        showToast(`Log level set to ${sysData.log_level}.`, 'ok');
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        updateStatusCards();
+      }
+    });
+    const logFileRow = kvRow('Log File');
+    const loggingAlertsBox = el('div', {});
+    const loggingCard = el('div', { className: 'card' },
+      el('div', { className: 'page-header', style: 'margin-bottom:10px;' },
+        el('h3', { style: 'margin:0', text: 'Logging' }),
+        el('a', {
+          href: '/logs',
+          text: 'View logs',
+          onclick: (e) => {
+            e.preventDefault();
+            appCtx.navigate('/logs');
+          },
+        }),
+      ),
+      loggingAlertsBox,
+      el('div', { className: 'kv-list' },
+        el('div', { className: 'kv-item' }, el('span', { className: 'muted', text: 'Log Level' }), logLevelSel),
+        logFileRow.row,
+      ),
+    );
+
     statusRefs = {
+      logging: {
+        levelSel: logLevelSel,
+        fileVal: logFileRow.valEl,
+        alertsBox: loggingAlertsBox,
+      },
       storage: {
         badge: storageBadge,
         alertsBox: storageAlertsBox,
@@ -1412,7 +1468,7 @@ async function mountSystemView(container, appCtx) {
       el('h1', { text: 'System' }),
       el('button', { type: 'button', text: 'Refresh', onclick: load }),
     ));
-    container.appendChild(el('div', { className: 'sys-grid' }, storageCard, ffmpegCard));
+    container.appendChild(el('div', { className: 'sys-grid' }, storageCard, ffmpegCard, loggingCard));
     container.appendChild(el('div', { className: 'card' },
       el('h3', { style: 'margin-top:0', text: 'Storage & Segment Settings' }),
       settingsForm,

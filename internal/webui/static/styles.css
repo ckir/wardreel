@@ -768,3 +768,36 @@ input:focus, select:focus {
   border-bottom: 1px solid rgba(43, 52, 70, 0.5);
   padding-bottom: 4px;
 }
+
+/* Logs view */
+.log-list {
+  max-height: 65vh;
+  overflow-y: auto;
+  font-size: 12px;
+  border-top: 1px solid var(--border);
+  margin-top: 10px;
+}
+.log-row {
+  display: grid;
+  grid-template-columns: 90px 64px 96px 110px 1fr;
+  gap: 8px;
+  align-items: baseline;
+  padding: 3px 4px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+}
+.log-row:hover {
+  background: var(--surface-2);
+}
+.log-msg {
+  word-break: break-word;
+}
+.log-attrs {
+  padding: 4px 4px 6px 106px;
+  background: var(--surface-2);
+  word-break: break-all;
+}
+.log-gap {
+  padding: 4px;
+  text-align: center;
+}

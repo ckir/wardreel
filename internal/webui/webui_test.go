@@ -51,6 +51,7 @@ func TestWebUIEmbeddedAssetsAndRoutes(t *testing.T) {
 		{"/live.js", isJSMime, "application/javascript or text/javascript"},
 		{"/timeline.js", isJSMime, "application/javascript or text/javascript"},
 		{"/zones.js", isJSMime, "application/javascript or text/javascript"},
+		{"/logs.js", isJSMime, "application/javascript or text/javascript"},
 	}
 	for _, asset := range assets {
 		req := httptest.NewRequest(http.MethodGet, asset.path, nil)
@@ -122,7 +123,7 @@ func TestWebUIEmbeddedAssetsAndRoutes(t *testing.T) {
 	}
 
 	// 3. Extensionless SPA routes fall back to index.html with 200 for GET and HEAD.
-	spaRoutes := []string{"/live", "/cameras", "/cameras/cam1", "/zones/cam1", "/system"}
+	spaRoutes := []string{"/live", "/cameras", "/cameras/cam1", "/zones/cam1", "/system", "/logs"}
 	for _, route := range spaRoutes {
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
 			req := httptest.NewRequest(method, route, nil)
@@ -237,6 +238,33 @@ func TestWebUIEmbeddedAssetsAndRoutes(t *testing.T) {
 	}
 	if fileCount < 6 {
 		t.Errorf("expected at least 6 embedded static files, found %d", fileCount)
+	}
+}
+
+// TestWebUILoggingAssets pins the logging UI to the API it calls.
+func TestWebUILoggingAssets(t *testing.T) {
+	read := func(name string) string {
+		t.Helper()
+		b, err := fs.ReadFile(staticFS, "static/"+name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	logsJS := read("logs.js")
+	for _, want := range []string{"export async function mountLogsView", "/api/v1/logs?", "/api/v1/logs/file", "oldest_seq", "last_seq"} {
+		if !strings.Contains(logsJS, want) {
+			t.Errorf("logs.js lacks %q", want)
+		}
+	}
+	if strings.Contains(logsJS, "innerHTML") {
+		t.Error("logs.js uses innerHTML; log text must be set as text")
+	}
+	appJS := read("app.js")
+	for _, want := range []string{"import { mountLogsView } from '/logs.js'", "navLink('/logs', 'Logs')", "log_level: logLevelSel.value", "log_file_error"} {
+		if !strings.Contains(appJS, want) {
+			t.Errorf("app.js lacks %q", want)
+		}
 	}
 }
 
