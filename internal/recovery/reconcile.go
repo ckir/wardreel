@@ -119,11 +119,11 @@ func Reconcile(
 	leases *finalise.LeaseManager,
 	log *slog.Logger,
 ) (ReconcileSummary, error) {
-	log = log.With(logging.KeyComponent, "recovery")
 	var summary ReconcileSummary
 	if log == nil {
 		log = slog.Default()
 	}
+	log = log.With(logging.KeyComponent, "recovery")
 
 	scan, err := scanAndPrune(ctx, st, storageDir, marker, log)
 	if err != nil {
@@ -200,11 +200,11 @@ func Reindex(
 	free segment.FreeSpace,
 	log *slog.Logger,
 ) (ReindexReport, error) {
-	log = log.With(logging.KeyComponent, "recovery")
 	var report ReindexReport
 	if log == nil {
 		log = slog.Default()
 	}
+	log = log.With(logging.KeyComponent, "recovery")
 	if free == nil {
 		free = segment.DiskFree
 	}

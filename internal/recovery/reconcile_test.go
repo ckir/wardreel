@@ -223,6 +223,10 @@ func TestReconcileDeletesTmpAndReconcilesDisc(t *testing.T) {
 	if _, err := Reconcile(context.Background(), st, storageDir, "00000000000000000000000000000000", nil, nil, testLogger()); !errors.Is(err, storage.ErrMissing) {
 		t.Fatalf("Reconcile with wrong marker err = %v, want storage.ErrMissing", err)
 	}
+	// A nil logger falls back to slog.Default (no panic).
+	if _, err := Reconcile(context.Background(), st, storageDir, "00000000000000000000000000000000", nil, nil, nil); !errors.Is(err, storage.ErrMissing) {
+		t.Fatalf("Reconcile with nil logger err = %v, want storage.ErrMissing", err)
+	}
 	if _, err := os.Stat(tmpFile); err != nil {
 		t.Fatalf("tmpFile should still exist when marker check fails: %v", err)
 	}
@@ -717,6 +721,10 @@ func TestReindexDamagedStubRepairFailureAndMarker(t *testing.T) {
 	// Wrong marker must fail with storage.ErrMissing and touch nothing.
 	if _, err := Reindex(context.Background(), st, storageDir, "00000000000000000000000000000000", nil, testLogger()); !errors.Is(err, storage.ErrMissing) {
 		t.Fatalf("Reindex with wrong marker err = %v, want storage.ErrMissing", err)
+	}
+	// A nil logger falls back to slog.Default (no panic).
+	if _, err := Reindex(context.Background(), st, storageDir, "00000000000000000000000000000000", nil, nil); !errors.Is(err, storage.ErrMissing) {
+		t.Fatalf("Reindex with nil logger err = %v, want storage.ErrMissing", err)
 	}
 	if _, err := os.Stat(stubPath); err != nil {
 		t.Fatalf("stubPath should remain untouched on marker failure: %v", err)
