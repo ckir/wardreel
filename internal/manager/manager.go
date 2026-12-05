@@ -18,6 +18,7 @@ import (
 
 	"github.com/ckir/wardreel/internal/finalise"
 	"github.com/ckir/wardreel/internal/framesource"
+	"github.com/ckir/wardreel/internal/logging"
 	"github.com/ckir/wardreel/internal/motion"
 	"github.com/ckir/wardreel/internal/recorder"
 	"github.com/ckir/wardreel/internal/recovery"
@@ -43,8 +44,12 @@ const (
 
 // Options configures a Manager.
 type Options struct {
-	Store               *store.Store
-	Log                 *slog.Logger
+	Store *store.Store
+	Log   *slog.Logger
+	// Secrets receives the stream passwords to redact. When set, Log is
+	// assumed to redact through it already; when nil, the manager creates a
+	// registry and wraps Log itself.
+	Secrets             *store.SecretRegistry
 	DataDir             string
 	FFmpegPath          string
 	ProbeFFmpeg         func(ctx context.Context, explicitPath string) (framesource.FFmpegInfo, error)
@@ -206,8 +211,13 @@ func New(opts Options) (*Manager, error) {
 	if baseLog == nil {
 		baseLog = slog.Default()
 	}
-	secrets := &store.SecretRegistry{}
-	log := slog.New(store.NewRedactHandler(baseLog.Handler(), secrets))
+	secrets := opts.Secrets
+	log := baseLog
+	if secrets == nil {
+		secrets = &store.SecretRegistry{}
+		log = slog.New(store.NewRedactHandler(baseLog.Handler(), secrets))
+	}
+	log = log.With(logging.KeyComponent, "manager")
 
 	m := &Manager{
 		opts:          opts,

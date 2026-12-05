@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ckir/wardreel/internal/finalise"
+	"github.com/ckir/wardreel/internal/logging"
 	"github.com/ckir/wardreel/internal/segment"
 	"github.com/ckir/wardreel/internal/store"
 )
@@ -136,6 +137,7 @@ func NewRunner(opts Options) (*Runner, error) {
 	if opts.Log == nil {
 		opts.Log = slog.Default()
 	}
+	opts.Log = opts.Log.With(logging.KeyComponent, "retention")
 
 	return &Runner{
 		store:              opts.Store,

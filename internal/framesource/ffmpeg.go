@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ckir/wardreel/internal/logging"
 	"github.com/ckir/wardreel/internal/media"
 	"github.com/ckir/wardreel/internal/ringbuf"
 )
@@ -155,6 +156,7 @@ func NewFFmpegSource(opts FFmpegOptions) (*FFmpegSource, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	log = log.With(logging.KeyComponent, "framesource")
 	ffmpegPath := opts.FFmpegPath
 	if ffmpegPath == "" && opts.FFmpegInfo != nil {
 		ffmpegPath = opts.FFmpegInfo.Path

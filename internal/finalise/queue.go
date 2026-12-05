@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ckir/wardreel/internal/logging"
 	"github.com/ckir/wardreel/internal/segment"
 	"github.com/ckir/wardreel/internal/store"
 )
@@ -81,6 +82,7 @@ func New(opts Options) *Queue {
 	if opts.Log == nil {
 		opts.Log = slog.Default()
 	}
+	opts.Log = opts.Log.With(logging.KeyComponent, "finalise")
 	if opts.FinaliseFresh == nil {
 		opts.FinaliseFresh = segment.FinaliseOrRewrite
 	}

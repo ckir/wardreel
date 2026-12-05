@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ckir/wardreel/internal/finalise"
+	"github.com/ckir/wardreel/internal/logging"
 	"github.com/ckir/wardreel/internal/segment"
 	"github.com/ckir/wardreel/internal/storage"
 	"github.com/ckir/wardreel/internal/store"
@@ -118,6 +119,7 @@ func Reconcile(
 	leases *finalise.LeaseManager,
 	log *slog.Logger,
 ) (ReconcileSummary, error) {
+	log = log.With(logging.KeyComponent, "recovery")
 	var summary ReconcileSummary
 	if log == nil {
 		log = slog.Default()
@@ -198,6 +200,7 @@ func Reindex(
 	free segment.FreeSpace,
 	log *slog.Logger,
 ) (ReindexReport, error) {
+	log = log.With(logging.KeyComponent, "recovery")
 	var report ReindexReport
 	if log == nil {
 		log = slog.Default()

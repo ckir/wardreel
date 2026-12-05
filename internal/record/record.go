@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ckir/wardreel/internal/ingest"
+	"github.com/ckir/wardreel/internal/logging"
 	"github.com/ckir/wardreel/internal/media"
 	"github.com/ckir/wardreel/internal/ringbuf"
 	"github.com/ckir/wardreel/internal/segment"
@@ -141,7 +142,7 @@ func Run(ctx context.Context, o Options) error {
 	if err := o.defaults(); err != nil {
 		return err
 	}
-	log := o.Log.With("camera", o.Camera)
+	log := o.Log.With(logging.KeyComponent, "record", logging.KeyCamera, o.Camera)
 
 	start := time.Now()
 	clock := func() time.Duration { return time.Since(start) }

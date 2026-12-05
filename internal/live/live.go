@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ckir/wardreel/internal/logging"
 	"github.com/ckir/wardreel/internal/media"
 	"github.com/ckir/wardreel/internal/ringbuf"
 	"github.com/pion/webrtc/v4"
@@ -100,6 +101,7 @@ func NewService(opts Options) *Service {
 	if log == nil {
 		log = slog.Default()
 	}
+	log = log.With(logging.KeyComponent, "live")
 
 	return &Service{
 		opts:              opts,
