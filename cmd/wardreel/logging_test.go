@@ -76,10 +76,8 @@ func TestServeJSONLogsAndLogFile(t *testing.T) {
 	waitForLine(t, stderr, exitCh, `"msg":"wardreel listening"`)
 	stopServeAndWait(t, cancel, exitCh, stderr)
 
+	var setupCode string
 	for _, ln := range strings.Split(strings.TrimSpace(stderr.String()), "\n") {
-		if strings.HasPrefix(ln, "First-run setup required") {
-			continue // printed directly, not a log record
-		}
 		var m map[string]any
 		if err := json.Unmarshal([]byte(ln), &m); err != nil {
 			t.Fatalf("stderr line not JSON: %q", ln)
@@ -87,11 +85,24 @@ func TestServeJSONLogsAndLogFile(t *testing.T) {
 		if _, ok := m["component"]; !ok {
 			t.Fatalf("stderr line without component: %q", ln)
 		}
+		if cm := setupCodeRe.FindStringSubmatch(ln); len(cm) == 2 {
+			if m["component"] != "main" || m["level"] != "INFO" {
+				t.Fatalf("setup code line: %q", ln)
+			}
+			setupCode = cm[1]
+		}
+	}
+	if setupCode == "" {
+		t.Fatalf("no setup code line on the console:\n%s", stderr.String())
 	}
 
 	file, err := os.ReadFile(filepath.Join(dataDir, "logs", "wardreel.log"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The setup code is a credential: console only, never the file.
+	if strings.Contains(string(file), setupCode) {
+		t.Fatal("log file contains the setup code")
 	}
 	var started map[string]any
 	for _, ln := range strings.Split(strings.TrimSpace(string(file)), "\n") {
@@ -133,6 +144,16 @@ func TestServeUsesSavedLevelButKeepsStartupLines(t *testing.T) {
 	out := stderr.String()
 	if !strings.Contains(out, "log_level=error") || !strings.Contains(out, "level_source=settings") {
 		t.Fatalf("startup line: %s", out)
+	}
+	// The setup code is shown whatever the saved level, tagged like any line.
+	var setupLine string
+	for _, ln := range strings.Split(out, "\n") {
+		if setupCodeRe.MatchString(ln) {
+			setupLine = ln
+		}
+	}
+	if !strings.Contains(setupLine, "level=INFO") || !strings.Contains(setupLine, "component=main") {
+		t.Fatalf("setup code line: %q", setupLine)
 	}
 	stopServeAndWait(t, cancel, exitCh, stderr)
 }

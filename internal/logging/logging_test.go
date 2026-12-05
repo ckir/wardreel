@@ -92,6 +92,32 @@ func TestNewJSONStderr(t *testing.T) {
 	}
 }
 
+func TestConsoleSkipsLevelRingAndFile(t *testing.T) {
+	dir := t.TempDir()
+	var stderr bytes.Buffer
+	l, err := New(Config{Format: FormatJSON, Level: slog.LevelError, Dir: dir, Stderr: &stderr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Logger.Error("kept")
+	l.Console.With(KeyComponent, "main").Info("console only", "code", "c0ffee")
+	_ = l.Close(context.Background())
+
+	got := lines(t, &stderr)
+	if len(got) != 2 || got[1]["msg"] != "console only" || got[1][KeyComponent] != "main" || got[1]["level"] != "INFO" {
+		t.Fatalf("stderr: %v", got)
+	}
+	if f := readFile(t, dir); strings.Contains(f, "c0ffee") || !strings.Contains(f, "kept") {
+		t.Fatalf("file: %q", f)
+	}
+	entries, _, _ := l.Ring.Query(Query{MinLevel: slog.LevelDebug})
+	for _, e := range entries {
+		if e.Msg == "console only" {
+			t.Fatal("console line reached the ring")
+		}
+	}
+}
+
 func TestNewLevelChangeReachesAllSinks(t *testing.T) {
 	dir := t.TempDir()
 	var stderr bytes.Buffer

@@ -265,7 +265,9 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 	}
 
 	if code := authSvc.SetupCode(); code != "" {
-		fmt.Fprintf(out, "First-run setup required. One-time setup code: %s\n", code)
+		// Console only: the code is a credential, so it stays out of the log
+		// file and the web UI's log view, and shows whatever the level.
+		logs.Console.With(logging.KeyComponent, "main").Info("First-run setup required. One-time setup code: " + code)
 	}
 	log.Info("wardreel listening", "addr", ln.Addr().String())
 	logs.Level.Set(level)

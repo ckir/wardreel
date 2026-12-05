@@ -81,6 +81,11 @@ type Logging struct {
 	Logger *slog.Logger
 	Level  *slog.LevelVar
 	Ring   *Ring
+	// Console writes only to the console, in the configured format, whatever
+	// the level: for lines that must be seen but never kept, such as the
+	// one-time setup code. It skips the level gate, redaction, the ring and
+	// the file, so callers add their own component.
+	Console *slog.Logger
 
 	stderr *asyncWriter
 	file   *asyncWriter
@@ -111,6 +116,7 @@ func New(cfg Config) (*Logging, error) {
 	if cfg.Format == FormatJSON {
 		stderrH = slog.NewJSONHandler(l.stderr, all)
 	}
+	l.Console = slog.New(stderrH)
 	children := []slog.Handler{ringHandler{l.Ring}, stderrH}
 
 	// The file sink reports its health through the logger it feeds, which
