@@ -22,6 +22,7 @@ import (
 	"github.com/ckir/wardreel/internal/auth"
 	"github.com/ckir/wardreel/internal/live"
 	"github.com/ckir/wardreel/internal/lock"
+	"github.com/ckir/wardreel/internal/logging"
 	"github.com/ckir/wardreel/internal/manager"
 	"github.com/ckir/wardreel/internal/recovery"
 	"github.com/ckir/wardreel/internal/segment"
@@ -37,6 +38,7 @@ var (
 )
 
 const usage = `usage: wardreel [serve] --data <folder> [--listen <addr>] [--ffmpeg <path>]
+                       [--log-format text|json] [--log-level debug|info|warn|error]
        wardreel reindex --data <folder> [--new-database --storage <folder>]
        wardreel reset-admin --data <folder>
        wardreel version
@@ -46,6 +48,10 @@ Commands:
     --data <folder>     data folder for wardreel.db and lock file (required)
     --listen <addr>     HTTP listen address (default "0.0.0.0:8710")
     --ffmpeg <path>     path to ffmpeg executable (optional)
+    --log-format <f>    stderr log format: text or json (default "text");
+                        <data>/logs/wardreel.log is always JSON
+    --log-level <l>     debug, info, warn or error; overrides the level saved
+                        from the web UI (default: the saved level, else info)
 
   reindex      Rebuilds the segment index from recordings on disc.
     --data <folder>     data folder containing wardreel.db (required)
@@ -117,6 +123,8 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 	data := fs.String("data", "", "")
 	listen := fs.String("listen", "0.0.0.0:8710", "")
 	ffmpeg := fs.String("ffmpeg", "", "")
+	logFormatFlag := fs.String("log-format", "text", "")
+	logLevelFlag := fs.String("log-level", "info", "")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -124,6 +132,24 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
+	logFormat, err := logging.ParseFormat(*logFormatFlag)
+	if err != nil {
+		fmt.Fprintln(stderr, "wardreel:", err)
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	flagLevel, err := logging.ParseLevel(*logLevelFlag)
+	if err != nil {
+		fmt.Fprintln(stderr, "wardreel:", err)
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	levelFlagSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "log-level" {
+			levelFlagSet = true
+		}
+	})
 
 	out := &syncWriter{w: stderr}
 
@@ -147,10 +173,44 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 		return 1
 	}
 
-	log := slog.New(slog.NewTextHandler(out, nil))
+	settings, err := st.GetSettings()
+	if err != nil {
+		fmt.Fprintln(out, "wardreel:", err)
+		return 1
+	}
+	level, levelSource := resolveLogLevel(levelFlagSet, flagLevel, settings.LogLevel)
+	// Startup lines are Info; run at no stricter than Info until listening.
+	secrets := &store.SecretRegistry{}
+	logs, err := logging.New(logging.Config{
+		Format: logFormat,
+		Level:  min(level, slog.LevelInfo),
+		Dir:    filepath.Join(*data, "logs"),
+		Stderr: out,
+		Redact: func(h slog.Handler) slog.Handler {
+			return store.NewRedactHandler(h, secrets)
+		},
+	})
+	if err != nil {
+		fmt.Fprintln(out, "wardreel:", err)
+		return 1
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = logs.Close(ctx)
+	}()
+	log := logs.Logger.With(logging.KeyComponent, "main")
+	log.Info("logging started",
+		"log_level", logging.LevelName(level),
+		"level_source", levelSource,
+		"format", string(logFormat),
+		"file", logs.FilePath(),
+	)
+
 	mgr, err := manager.New(manager.Options{
 		Store:      st,
-		Log:        log,
+		Log:        logs.Logger,
+		Secrets:    secrets,
 		DataDir:    *data,
 		FFmpegPath: *ffmpeg,
 	})
@@ -161,7 +221,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 
 	liveSvc := live.NewService(live.Options{
 		BufferLookup: mgr.MainBuffer,
-		Log:          log,
+		Log:          logs.Logger,
 	})
 	mgr.SetOnCameraStopped(liveSvc.DisconnectCamera)
 
@@ -171,7 +231,8 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 		Manager: mgr,
 		Live:    liveSvc,
 		UI:      webui.Handler(),
-		Log:     log,
+		Log:     logs.Logger,
+		Logging: logs,
 		Version: version,
 	})
 	if err != nil {
@@ -198,7 +259,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 
 	httpServer := &http.Server{
 		Handler:           apiSrv,
-		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelError),
+		ErrorLog:          slog.NewLogLogger(logs.Logger.With(logging.KeyComponent, "api").Handler(), slog.LevelError),
 		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      0,
 	}
@@ -207,6 +268,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 		fmt.Fprintf(out, "First-run setup required. One-time setup code: %s\n", code)
 	}
 	log.Info("wardreel listening", "addr", ln.Addr().String())
+	logs.Level.Set(level)
 
 	serveErrCh := make(chan error, 1)
 	go func() {
@@ -245,6 +307,20 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// resolveLogLevel picks the startup level: an explicit --log-level, else the
+// level saved from the web UI, else the flag default (info).
+func resolveLogLevel(flagSet bool, flagLevel slog.Level, saved string) (slog.Level, string) {
+	if flagSet {
+		return flagLevel, "flag"
+	}
+	if saved != "" {
+		if lvl, err := logging.ParseLevel(saved); err == nil {
+			return lvl, "settings"
+		}
+	}
+	return flagLevel, "default"
 }
 
 func runReindex(ctx context.Context, args []string, stderr io.Writer) int {
