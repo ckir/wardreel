@@ -56,6 +56,15 @@ Options:
 - `--data <folder>`: data folder for `wardreel.db` and the instance lock file (required)
 - `--listen <addr>`: HTTP listen address (default `0.0.0.0:8710`)
 - `--ffmpeg <path>`: path to the `ffmpeg` executable (optional; defaults to `ffmpeg` on `PATH`)
+- `--log-format text|json`: console log format (default `text`)
+- `--log-level debug|info|warn|error`: log level at startup; overrides the level saved from the web UI (default: the saved level, else `info`)
+
+Logs go to the console and to `<data>/logs/wardreel.log` (JSON lines, rotated
+at 10 MiB, five files kept). The web UI's Logs page shows recent lines, and
+System > Logging changes the level without a restart.
+
+Upgrading from v0.1.0 migrates the database to schema 2; v0.1.0 cannot open a
+data folder after that.
 
 On first run, wardreel prints a one-time setup code to the console. Open the
 web UI at the listen address and enter that setup code to create the
