@@ -16,6 +16,7 @@ import (
 
 	"github.com/ckir/wardreel/internal/auth"
 	"github.com/ckir/wardreel/internal/live"
+	"github.com/ckir/wardreel/internal/logging"
 	"github.com/ckir/wardreel/internal/manager"
 	"github.com/ckir/wardreel/internal/segment"
 	"github.com/ckir/wardreel/internal/store"
@@ -29,12 +30,15 @@ const (
 
 // Options configures an HTTP API Server.
 type Options struct {
-	Store           *store.Store
-	Auth            *auth.Service
-	Manager         *manager.Manager
-	Live            *live.Service
-	UI              http.Handler
-	Log             *slog.Logger
+	Store   *store.Store
+	Auth    *auth.Service
+	Manager *manager.Manager
+	Live    *live.Service
+	UI      http.Handler
+	Log     *slog.Logger
+	// Logging serves the log endpoints and the runtime log level. Optional:
+	// when nil those endpoints answer 404 and log_level cannot be changed.
+	Logging         *logging.Logging
 	Version         string
 	FreeSpace       segment.FreeSpace
 	SSEHeartbeat    time.Duration
@@ -50,6 +54,8 @@ type Server struct {
 	live            *live.Service
 	ui              http.Handler
 	log             *slog.Logger
+	logs            *logging.Logging
+	slowTTFB        time.Duration
 	version         string
 	freeSpace       segment.FreeSpace
 	sseHeartbeat    time.Duration
@@ -75,6 +81,7 @@ func NewServer(opts Options) (*Server, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	log = log.With(logging.KeyComponent, "api")
 	freeSpace := opts.FreeSpace
 	if freeSpace == nil {
 		freeSpace = segment.DiskFree
@@ -95,6 +102,8 @@ func NewServer(opts Options) (*Server, error) {
 		live:            opts.Live,
 		ui:              opts.UI,
 		log:             log,
+		logs:            opts.Logging,
+		slowTTFB:        defaultSlowTTFB,
 		version:         opts.Version,
 		freeSpace:       freeSpace,
 		sseHeartbeat:    sseHeartbeat,
@@ -138,13 +147,27 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("GET /api/v1/events/stream", s.handleEventsStream)
 
+	s.mux.HandleFunc("GET "+logsPath, s.handleGetLogs)
+	s.mux.HandleFunc("GET "+logsPath+"/file", s.handleGetLogFile)
+
 	s.mux.HandleFunc("/api", s.handleAPINotFound)
 	s.mux.HandleFunc("/api/", s.handleAPINotFound)
 }
 
-// ServeHTTP enforces Origin CSRF checks, session authentication on protected
-// API routes, and delegates non-API paths to the UI handler.
+// ServeHTTP gives every request an id (X-Request-Id header and request
+// context), serves it, then writes the access-log line.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	id := newRequestID()
+	w.Header().Set("X-Request-Id", id)
+	r = r.WithContext(logging.WithRequestID(r.Context(), id))
+	sw := &statusWriter{ResponseWriter: w, start: time.Now()}
+	s.serve(sw, r)
+	s.logRequest(sw, r)
+}
+
+// serve enforces Origin CSRF checks, session authentication on protected
+// API routes, and delegates non-API paths to the UI handler.
+func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	cleanPath := path.Clean("/" + r.URL.Path)
 	if isAPIPath(r.URL.Path) || isAPIPath(cleanPath) {
 		if !auth.CheckOrigin(r) {
@@ -154,7 +177,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !isPublicAuthRoute(r.Method, r.URL.Path, cleanPath) {
 			ok, err := s.auth.Authenticate(r)
 			if err != nil {
-				s.log.Error("session authentication failed", "err", err)
+				s.log.ErrorContext(r.Context(), "session authentication failed", "err", err)
 				writeError(w, http.StatusInternalServerError, "authentication error")
 				return
 			}

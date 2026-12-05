@@ -3,8 +3,11 @@ package api
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"path/filepath"
+
+	"github.com/ckir/wardreel/internal/logging"
 )
 
 const ffmpegInstallHintText = "Install FFmpeg with H.264/H.265 decoders and ensure 'ffmpeg' is in PATH, or pass --ffmpeg <path> at startup."
@@ -37,6 +40,9 @@ type systemResponse struct {
 	FFmpegError        string         `json:"ffmpeg_error"`
 	FFmpegInstallHint  string         `json:"ffmpeg_install_hint,omitempty"`
 	Version            string         `json:"version"`
+	LogLevel           string         `json:"log_level"`
+	LogFile            string         `json:"log_file"`
+	LogFileError       string         `json:"log_file_error"`
 }
 
 type updateSystemSettingsRequest struct {
@@ -44,6 +50,7 @@ type updateSystemSettingsRequest struct {
 	MinFreeBytes  *int64  `json:"min_free_bytes"`
 	SegmentLenSec *int    `json:"segment_len_sec"`
 	SlotBytes     *int64  `json:"slot_bytes"`
+	LogLevel      *string `json:"log_level"`
 }
 
 func (s *Server) buildSystemResponse() (systemResponse, error) {
@@ -72,6 +79,13 @@ func (s *Server) buildSystemResponse() (systemResponse, error) {
 		installHint = ffmpegInstallHintText
 	}
 
+	var logLevel, logFile, logFileErr string
+	if s.logs != nil {
+		logLevel = logging.LevelName(s.logs.Level.Level())
+		logFile = s.logs.FilePath()
+		logFileErr = s.logs.FileError()
+	}
+
 	return systemResponse{
 		StorageDir:         cfg.StorageDir,
 		MinFreeBytes:       cfg.MinFreeBytes,
@@ -96,13 +110,16 @@ func (s *Server) buildSystemResponse() (systemResponse, error) {
 		FFmpegError:       st.FFmpegError,
 		FFmpegInstallHint: installHint,
 		Version:           s.version,
+		LogLevel:          logLevel,
+		LogFile:           logFile,
+		LogFileError:      logFileErr,
 	}, nil
 }
 
-func (s *Server) handleGetSystem(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleGetSystem(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.buildSystemResponse()
 	if err != nil {
-		s.log.Error("failed to read system status", "err", err)
+		s.log.ErrorContext(r.Context(), "failed to read system status", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to load system status")
 		return
 	}
@@ -115,9 +132,26 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// Validate log_level before anything is written.
+	var newLevel slog.Level
+	if req.LogLevel != nil {
+		if s.logs == nil {
+			writeError(w, http.StatusServiceUnavailable, "logging unavailable")
+			return
+		}
+		lvl, err := logging.ParseLevel(*req.LogLevel)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid log_level")
+			return
+		}
+		newLevel = lvl
+	}
+	onlyLogLevel := req.LogLevel != nil && req.StorageDir == nil && req.MinFreeBytes == nil &&
+		req.SegmentLenSec == nil && req.SlotBytes == nil
+
 	cfg, err := s.store.GetSettings()
 	if err != nil {
-		s.log.Error("failed to read settings", "err", err)
+		s.log.ErrorContext(r.Context(), "failed to read settings", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to load settings")
 		return
 	}
@@ -142,22 +176,35 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 	needRestart := (storageDir != "" && (filepath.Clean(storageDir) != cfg.StorageDir || cfg.StorageMarker == "")) ||
 		segmentLenSec != cfg.SegmentLenSec || slotBytes != cfg.SlotBytes
 
-	if err := s.mgr.UpdateSettings(r.Context(), storageDir, minFreeBytes, segmentLenSec, slotBytes); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			writeError(w, http.StatusRequestTimeout, "request canceled")
+	if !onlyLogLevel {
+		if err := s.mgr.UpdateSettings(r.Context(), storageDir, minFreeBytes, segmentLenSec, slotBytes); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				writeError(w, http.StatusRequestTimeout, "request canceled")
+				return
+			}
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+		if needRestart && s.live != nil {
+			s.live.DisconnectAll()
+		}
 	}
 
-	if needRestart && s.live != nil {
-		s.live.DisconnectAll()
+	if req.LogLevel != nil {
+		name := logging.LevelName(newLevel)
+		if err := s.store.SetLogLevel(name); err != nil {
+			s.log.ErrorContext(r.Context(), "failed to save log level", "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to save log level")
+			return
+		}
+		old := logging.LevelName(s.logs.Level.Level())
+		s.logs.Level.Set(newLevel)
+		s.log.InfoContext(r.Context(), "log level changed", "from", old, "to", name)
 	}
 
 	resp, err := s.buildSystemResponse()
 	if err != nil {
-		s.log.Error("failed to read updated system status", "err", err)
+		s.log.ErrorContext(r.Context(), "failed to read updated system status", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to load updated system status")
 		return
 	}

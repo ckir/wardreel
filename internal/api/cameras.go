@@ -343,13 +343,13 @@ func (s *Server) handleListCameras(w http.ResponseWriter, r *http.Request) {
 	}
 	cams, streamMap, err := s.store.ListCameras(includeRemoved)
 	if err != nil {
-		s.log.Error("list cameras failed", "err", err)
+		s.log.ErrorContext(r.Context(), "list cameras failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to list cameras")
 		return
 	}
 	mgrStatus, err := s.mgr.Status()
 	if err != nil {
-		s.log.Error("manager status failed", "err", err)
+		s.log.ErrorContext(r.Context(), "manager status failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to read camera status")
 		return
 	}
@@ -383,7 +383,7 @@ func (s *Server) handleCreateCamera(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "camera already exists")
 		return
 	} else if !errors.Is(err, store.ErrNotFound) {
-		s.log.Error("lookup camera failed", "camera", cam.ID, "err", err)
+		s.log.ErrorContext(r.Context(), "lookup camera failed", "camera", cam.ID, "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to check camera")
 		return
 	}
@@ -427,7 +427,7 @@ func (s *Server) handleGetCamera(w http.ResponseWriter, r *http.Request) {
 
 	mgrStatus, err := s.mgr.Status()
 	if err != nil {
-		s.log.Error("manager status failed", "err", err)
+		s.log.ErrorContext(r.Context(), "manager status failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to read camera status")
 		return
 	}
@@ -506,7 +506,7 @@ func (s *Server) handleDeleteCamera(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 			writeError(w, http.StatusGatewayTimeout, "remove camera timed out")
 		default:
-			s.log.Error("remove camera failed", "camera", id, "err", err)
+			s.log.ErrorContext(r.Context(), "remove camera failed", "camera", id, "err", err)
 			writeError(w, http.StatusInternalServerError, "failed to remove camera")
 		}
 		return
@@ -597,7 +597,7 @@ func (s *Server) handleGetZones(w http.ResponseWriter, r *http.Request) {
 
 	zones, err := s.store.ListZones(id)
 	if err != nil {
-		s.log.Error("list zones failed", "camera", id, "err", err)
+		s.log.ErrorContext(r.Context(), "list zones failed", "camera", id, "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to list zones")
 		return
 	}
@@ -660,7 +660,7 @@ func (s *Server) handlePutZones(w http.ResponseWriter, r *http.Request) {
 
 	saved, err := s.store.ListZones(id)
 	if err != nil {
-		s.log.Error("list saved zones failed", "camera", id, "err", err)
+		s.log.ErrorContext(r.Context(), "list saved zones failed", "camera", id, "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to load updated zones")
 		return
 	}
@@ -724,7 +724,7 @@ func (s *Server) handleLiveOffer(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 			writeError(w, http.StatusRequestTimeout, "live offer canceled")
 		default:
-			s.log.Error("live offer failed", "camera", id, "err", err)
+			s.log.ErrorContext(r.Context(), "live offer failed", "camera", id, "err", err)
 			writeError(w, http.StatusInternalServerError, "live offer failed")
 		}
 		return

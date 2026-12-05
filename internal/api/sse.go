@@ -85,7 +85,7 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 
 	initial, err := s.mgr.Status()
 	if err != nil {
-		s.log.Error("sse initial status failed", "err", err)
+		s.log.ErrorContext(r.Context(), "sse initial status failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to load status")
 		return
 	}

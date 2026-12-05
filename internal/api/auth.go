@@ -29,7 +29,7 @@ type okResponse struct {
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	authenticated, err := s.auth.Authenticate(r)
 	if err != nil {
-		s.log.Error("auth status check failed", "err", err)
+		s.log.ErrorContext(r.Context(), "auth status check failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "authentication error")
 		return
 	}
@@ -47,7 +47,7 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 
 	token, err := s.auth.Setup(r.Context(), r, req.Code, req.Password)
 	if err != nil {
-		s.writeAuthError(w, err)
+		s.writeAuthError(w, r, err)
 		return
 	}
 	s.auth.SetSessionCookie(w, token)
@@ -62,7 +62,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 
 	token, err := s.auth.Login(r.Context(), r, req.Password)
 	if err != nil {
-		s.writeAuthError(w, err)
+		s.writeAuthError(w, r, err)
 		return
 	}
 	s.auth.SetSessionCookie(w, token)
@@ -71,7 +71,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if err := s.auth.Logout(r); err != nil {
-		s.log.Error("logout failed", "err", err)
+		s.log.ErrorContext(r.Context(), "logout failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "logout failed")
 		return
 	}
@@ -79,7 +79,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, okResponse{OK: true})
 }
 
-func (s *Server) writeAuthError(w http.ResponseWriter, err error) {
+func (s *Server) writeAuthError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, auth.ErrRateLimited):
 		w.Header().Set("Retry-After", "60")
@@ -95,7 +95,7 @@ func (s *Server) writeAuthError(w http.ResponseWriter, err error) {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		writeError(w, http.StatusRequestTimeout, "request canceled")
 	default:
-		s.log.Error("auth operation failed", "err", err)
+		s.log.ErrorContext(r.Context(), "auth operation failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 	}
 }

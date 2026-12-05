@@ -49,7 +49,7 @@ func (s *Server) handleCameraTimeline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.log.Error("lookup camera failed", "camera", id, "err", err)
+		s.log.ErrorContext(r.Context(), "lookup camera failed", "camera", id, "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to load camera")
 		return
 	}
@@ -61,14 +61,14 @@ func (s *Server) handleCameraTimeline(w http.ResponseWriter, r *http.Request) {
 
 	segs, err := s.store.ListSegmentsForRange(id, from, to, false)
 	if err != nil {
-		s.log.Error("list timeline segments failed", "camera", id, "err", err)
+		s.log.ErrorContext(r.Context(), "list timeline segments failed", "camera", id, "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to load timeline segments")
 		return
 	}
 
 	events, err := s.store.ListEventsForRange(id, from, to)
 	if err != nil {
-		s.log.Error("list timeline events failed", "camera", id, "err", err)
+		s.log.ErrorContext(r.Context(), "list timeline events failed", "camera", id, "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to load timeline events")
 		return
 	}
@@ -163,7 +163,7 @@ func (s *Server) handleGetSegment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.log.Error("lookup segment failed", "segment_id", segID, "err", err)
+		s.log.ErrorContext(r.Context(), "lookup segment failed", "segment_id", segID, "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to load segment")
 		return
 	}
@@ -180,7 +180,7 @@ func (s *Server) handleGetSegment(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusServiceUnavailable, "segment is busy")
 				return
 			}
-			s.log.Error("acquire serve lease failed", "segment_id", segID, "err", err)
+			s.log.ErrorContext(r.Context(), "acquire serve lease failed", "segment_id", segID, "err", err)
 			writeError(w, http.StatusInternalServerError, "failed to serve segment")
 			return
 		}
@@ -195,7 +195,7 @@ func (s *Server) handleGetSegment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.log.Error("re-fetch segment failed", "segment_id", segID, "err", err)
+		s.log.ErrorContext(r.Context(), "re-fetch segment failed", "segment_id", segID, "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to load segment")
 		return
 	}
@@ -219,7 +219,7 @@ func (s *Server) handleGetSegment(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		s.log.Error("open segment failed", "segment_id", segID, "err", err)
+		s.log.ErrorContext(r.Context(), "open segment failed", "segment_id", segID, "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to open segment")
 		return
 	}
@@ -234,7 +234,7 @@ func (s *Server) handleGetSegment(w http.ResponseWriter, r *http.Request) {
 
 	fi, err := f.Stat()
 	if err != nil {
-		s.log.Error("stat segment failed", "segment_id", segID, "err", err)
+		s.log.ErrorContext(r.Context(), "stat segment failed", "segment_id", segID, "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to stat segment")
 		return
 	}

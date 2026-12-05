@@ -23,6 +23,7 @@ import (
 	"github.com/ckir/wardreel/internal/auth"
 	"github.com/ckir/wardreel/internal/framesource"
 	"github.com/ckir/wardreel/internal/live"
+	"github.com/ckir/wardreel/internal/logging"
 	"github.com/ckir/wardreel/internal/manager"
 	"github.com/ckir/wardreel/internal/media"
 	"github.com/ckir/wardreel/internal/rtsptest"
@@ -58,6 +59,7 @@ type testEnv struct {
 	ts         *httptest.Server
 	storageDir string
 	logBuf     *safeBuffer
+	logs       *logging.Logging
 	nowMu      sync.Mutex
 	now        time.Time
 }
@@ -72,6 +74,9 @@ type envOpts struct {
 	rtspTimeout     time.Duration
 	startManager    bool
 	storageMarker   bool
+	// logDir, when set, routes every logger through logging.New with the
+	// file sink in logDir and wires Options.Logging.
+	logDir string
 }
 
 func newTestEnv(t *testing.T, opts envOpts) *testEnv {
@@ -109,11 +114,21 @@ func newTestEnv(t *testing.T, opts envOpts) *testEnv {
 
 	logBuf := &safeBuffer{}
 	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	var logs *logging.Logging
+	if opts.logDir != "" {
+		logs, err = logging.New(logging.Config{Format: logging.FormatText, Level: slog.LevelDebug, Dir: opts.logDir, Stderr: logBuf})
+		if err != nil {
+			t.Fatalf("logging.New: %v", err)
+		}
+		t.Cleanup(func() { _ = logs.Close(context.Background()) })
+		logger = logs.Logger
+	}
 
 	env := &testEnv{
 		st:         st,
 		storageDir: storageDir,
 		logBuf:     logBuf,
+		logs:       logs,
 		now:        time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC),
 	}
 
@@ -176,6 +191,7 @@ func newTestEnv(t *testing.T, opts envOpts) *testEnv {
 		Live:            liveSvc,
 		UI:              opts.ui,
 		Log:             logger,
+		Logging:         logs,
 		Version:         "0.1.0-test",
 		FreeSpace:       opts.freeSpace,
 		SSEHeartbeat:    hb,
@@ -370,6 +386,8 @@ func TestAPIRoutesAuthAndAccessControl(t *testing.T) {
 		{http.MethodGet, "/api/v1/cameras/c1/snapshot", nil},
 		{http.MethodPost, "/api/v1/cameras/c1/live/offer", map[string]any{"sdp": "v=0"}},
 		{http.MethodGet, "/api/v1/events/stream", nil},
+		{http.MethodGet, "/api/v1/logs", nil},
+		{http.MethodGet, "/api/v1/logs/file", nil},
 		{http.MethodGet, "/api/v1/does-not-exist", nil},
 	}
 	for _, tc := range protectedRoutes {
