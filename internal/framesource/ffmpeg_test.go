@@ -349,7 +349,10 @@ func TestFFmpegSourceBoundedQueueAndIsolation(t *testing.T) {
 
 	// Push a small initial keyframe so child 1 starts and receives seq 0 without blocking stdinWriter.
 	buf.Push(makeTaggedUnit(0, true, 0, 1024))
-	waitForCondition(t, 5*time.Second, "initial keyframe fed", func() bool {
+	// Liveness bound for the first helper process to start; generous because
+	// the full -race suite runs packages in parallel (measured 2026-12-05:
+	// 5 s failed 1 in 5 under that load, 1.7-2.8 s when idle).
+	waitForCondition(t, 15*time.Second, "initial keyframe fed", func() bool {
 		return src.Status().FramesFed >= 1
 	})
 
