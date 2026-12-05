@@ -128,6 +128,7 @@
       <li class="card"><h3>Retention management</h3><p>Old recordings are removed automatically so storage never fills up unattended.</p></li>
       <li class="card"><h3>WebRTC live view</h3><p>Low-latency live video straight in the browser, with no plugins.</p></li>
       <li class="card"><h3>Timeline playback</h3><p>Scrub a per-camera timeline to jump to the exact moment, served by the embedded web interface.</p></li>
+      <li class="card wide"><h3>Structured logs</h3><p>Text or JSON logs tagged by component, camera and request, kept in a rotating log file. Read and filter them on the web UI's Logs page, and change the level without a restart.</p></li>
     </ul>
   </section>
 
@@ -152,6 +153,7 @@
       <li class="card"><h3>Windows installer</h3><p><code>.msi</code> for <code>amd64</code> and <code>arm64</code>; adds wardreel to <code>PATH</code>.</p></li>
     </ul>
     <p class="callout"><strong>FFmpeg is optional.</strong> It is never bundled or downloaded. Install it yourself for motion detection, snapshots or RTSP testing.</p>
+    <p class="callout"><strong>Upgrading from v0.1.0?</strong> The first start of a newer release migrates the database to schema 2, after which v0.1.0 can no longer open that data folder. Back up the data folder first if you might roll back.</p>
     <p class="callout warn"><strong>Unsigned builds.</strong> Windows and macOS binaries may trigger SmartScreen or Gatekeeper on first run.</p>
     <h3>Verify your download</h3>
     <div class="cmd"><code>sha256sum -c checksums.txt --ignore-missing</code><button type="button" data-copy="sha256sum -c checksums.txt --ignore-missing" aria-label="Copy command: verify checksum on Linux or macOS">Copy</button></div>
@@ -162,13 +164,16 @@
     <h2 id="h-run">Run</h2>
     <div class="cmd"><code>wardreel serve --data ./data --listen 0.0.0.0:8710</code><button type="button" data-copy="wardreel serve --data ./data --listen 0.0.0.0:8710" aria-label="Copy command: start wardreel">Copy</button></div>
     <p>On first run wardreel prints a one-time setup code. Open the web UI at the listen address and enter the code to create the administrator password. Stop with <kbd>Ctrl</kbd>+<kbd>C</kbd> or <code>SIGTERM</code>.</p>
+    <p>Logs go to the console and to <code>&lt;data&gt;/logs/wardreel.log</code> (JSON lines, rotated at 10&nbsp;MiB, five files kept).</p>
     <table>
       <caption class="sr-only">Command-line options</caption>
       <thead><tr><th scope="col">Option</th><th scope="col">Meaning</th></tr></thead>
       <tbody>
-        <tr><th scope="row"><code>--data &lt;folder&gt;</code></th><td>Folder for <code>wardreel.db</code> and the instance lock (required)</td></tr>
+        <tr><th scope="row"><code>--data &lt;folder&gt;</code></th><td>Folder for <code>wardreel.db</code>, the instance lock and the <code>logs</code> folder (required)</td></tr>
         <tr><th scope="row"><code>--listen &lt;addr&gt;</code></th><td>HTTP listen address (default <code>0.0.0.0:8710</code>)</td></tr>
         <tr><th scope="row"><code>--ffmpeg &lt;path&gt;</code></th><td>Path to <code>ffmpeg</code> (optional; defaults to <code>PATH</code>)</td></tr>
+        <tr><th scope="row"><code>--log-format text|json</code></th><td>Console log format (default <code>text</code>)</td></tr>
+        <tr><th scope="row"><code>--log-level &lt;level&gt;</code></th><td><code>debug</code>, <code>info</code>, <code>warn</code> or <code>error</code> at startup; overrides the level saved from the web UI (default: the saved level, else <code>info</code>)</td></tr>
       </tbody>
     </table>
     <h3>Maintenance</h3>

@@ -84,6 +84,7 @@ h3 { font-size: 1.05rem; margin: 1.5rem 0 0.5rem; }
 .card h3 { margin: 0 0 0.35rem; }
 .card p { margin: 0; color: var(--muted); }
 .card.accent { border-color: var(--amber); }
+.card.wide { grid-column: 1 / -1; }
 @media (min-width: 640px) { .features { grid-template-columns: repeat(2, 1fr); } }
 @media (min-width: 960px) { .features, .features.compact { grid-template-columns: repeat(3, 1fr); } }
 
