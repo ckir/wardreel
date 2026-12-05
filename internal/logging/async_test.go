@@ -110,3 +110,19 @@ func TestAsyncWriterCloseRespectsDeadline(t *testing.T) {
 		t.Fatalf("late write counted as dropped")
 	}
 }
+
+func TestAsyncWriterCloseAfterDrainIgnoresDoneCtx(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := 0; i < 200; i++ {
+		var buf bytes.Buffer
+		w := newAsyncWriter(&buf, 4)
+		_, _ = w.Write([]byte("x\n"))
+		if err := w.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(ctx); err != nil {
+			t.Fatalf("iteration %d: Close after drain with done ctx = %v", i, err)
+		}
+	}
+}

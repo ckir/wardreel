@@ -168,22 +168,51 @@ func (f *rotatingFile) writeLocked(p []byte, stateErr *error, notify *bool) (int
 	return n, nil
 }
 
-// rotate shifts path.N to path.N+1, drops the oldest and reopens path. If the
-// active file cannot be renamed it is reopened and appended to, and the next
-// attempt waits renameRetryAfter. Must be called with mu held.
+// rotatingSuffix names the temporary file the active file is renamed to
+// before the history is shifted.
+const rotatingSuffix = ".rotating"
+
+// rotate moves the active file to path.1, shifting path.N to path.N+1 and
+// dropping the oldest, then reopens path. The active file is renamed to a
+// temporary sibling first: if that fails (on Windows any handle opened without
+// FILE_SHARE_DELETE blocks it) nothing has been shifted, so the history stays
+// intact, the active file is reopened and appended to, and the next attempt
+// waits renameRetryAfter. A temporary file left by a crash is promoted to
+// path.1 first rather than overwritten, so its lines survive. Must be called
+// with mu held.
 func (f *rotatingFile) rotate() {
 	_ = f.fh.Close()
 	f.fh = nil
+	tmp := f.path + rotatingSuffix
+	if _, err := os.Lstat(tmp); err == nil {
+		if err := f.shiftIn(tmp); err != nil {
+			f.renameAfter = now().Add(renameRetryAfter)
+			_ = f.open()
+			return
+		}
+	}
+	if err := renameFile(f.path, tmp); err != nil {
+		f.renameAfter = now().Add(renameRetryAfter)
+		_ = f.open()
+		return
+	}
+	// If this fails the data stays in tmp and the next rotation promotes it.
+	if err := f.shiftIn(tmp); err != nil {
+		f.renameAfter = now().Add(renameRetryAfter)
+	}
+	_ = f.open()
+}
+
+// shiftIn drops path.(count-1), shifts path.i to path.i+1 and renames src to
+// path.1. Must be called with mu held.
+func (f *rotatingFile) shiftIn(src string) error {
 	// Errors are ignored: a missing file is normal, and a stuck one is
 	// replaced by the rename below.
 	_ = removeFile(fmt.Sprintf("%s.%d", f.path, f.count-1))
 	for i := f.count - 2; i >= 1; i-- {
 		_ = renameFile(fmt.Sprintf("%s.%d", f.path, i), fmt.Sprintf("%s.%d", f.path, i+1))
 	}
-	if err := renameFile(f.path, f.path+".1"); err != nil {
-		f.renameAfter = now().Add(renameRetryAfter)
-	}
-	_ = f.open()
+	return renameFile(src, f.path+".1")
 }
 
 // Err returns "" while the sink is healthy, else the last error text.

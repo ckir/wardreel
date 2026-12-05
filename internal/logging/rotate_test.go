@@ -211,3 +211,88 @@ func TestRotateWriteFailureMarksUnhealthy(t *testing.T) {
 		t.Fatalf("err=%q states=%v", f.Err(), states)
 	}
 }
+
+func TestRotateFailedRenameKeepsHistory(t *testing.T) {
+	dir := t.TempDir()
+	clock := fakeClock(t)
+	base := filepath.Join(dir, FileName)
+	hist := map[string]string{}
+	for i := 1; i < FileCount; i++ {
+		p := base + "." + string(rune('0'+i))
+		hist[p] = "history " + string(rune('0'+i)) + "\n"
+		if err := os.WriteFile(p, []byte(hist[p]), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := renameFile
+	failActive := true
+	renameFile = func(from, to string) error {
+		if failActive && from == base {
+			return errors.New("sharing violation")
+		}
+		return old(from, to)
+	}
+	t.Cleanup(func() { renameFile = old })
+
+	f := smallFile(t, dir, nil)
+	var want strings.Builder
+	for i := 0; i < 6; i++ {
+		l := line(byte('a'+i), 30) // 6*30 stays under 2*maxSize: no truncation
+		want.Write(l)
+		if _, err := f.Write(l); err != nil {
+			t.Fatal(err)
+		}
+		*clock = clock.Add(2 * renameRetryAfter) // every write may retry rotation
+		for p, content := range hist {
+			b, err := os.ReadFile(p)
+			if err != nil || string(b) != content {
+				t.Fatalf("after write %d: %s = %q, %v; want %q", i, p, b, err, content)
+			}
+		}
+	}
+	if got := readFile(t, dir); got != want.String() {
+		t.Fatalf("active = %q, want %q", got, want.String())
+	}
+
+	failActive = false
+	if _, err := f.Write(line('z', 30)); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, dir); got != string(line('z', 30)) {
+		t.Fatalf("active after rotation = %q", got)
+	}
+	b, _ := os.ReadFile(base + ".1")
+	if string(b) != want.String() {
+		t.Fatalf(".1 = %q, want %q", b, want.String())
+	}
+	for i := 2; i < FileCount; i++ {
+		b, _ := os.ReadFile(base + "." + string(rune('0'+i)))
+		if w := hist[base+"."+string(rune('0'+i-1))]; string(b) != w {
+			t.Fatalf(".%d = %q, want %q", i, b, w)
+		}
+	}
+	if got := files(t, dir); len(got) != FileCount {
+		t.Fatalf("files = %v, want %d", got, FileCount)
+	}
+}
+
+func TestRotateLeftoverTempIsKept(t *testing.T) {
+	dir := t.TempDir()
+	base := filepath.Join(dir, FileName)
+	if err := os.WriteFile(base+".rotating", []byte("crashed\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base, line('x', 100), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	f := smallFile(t, dir, nil)
+	_, _ = f.Write(line('y', 10))
+	b1, _ := os.ReadFile(base + ".1")
+	b2, _ := os.ReadFile(base + ".2")
+	if string(b1) != string(line('x', 100)) || string(b2) != "crashed\n" {
+		t.Fatalf(".1 = %q, .2 = %q", b1, b2)
+	}
+	if _, err := os.Stat(base + ".rotating"); err == nil {
+		t.Fatal("temp file left behind")
+	}
+}

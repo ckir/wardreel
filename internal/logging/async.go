@@ -85,6 +85,12 @@ func (w *asyncWriter) Close(ctx context.Context) error {
 	case <-w.done:
 		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+		// select picks at random when both are ready; a finished drain wins.
+		select {
+		case <-w.done:
+			return nil
+		default:
+			return ctx.Err()
+		}
 	}
 }
