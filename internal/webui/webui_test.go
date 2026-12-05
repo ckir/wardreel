@@ -266,6 +266,11 @@ func TestWebUILoggingAssets(t *testing.T) {
 			t.Errorf("app.js lacks %q", want)
 		}
 	}
+	// A long log file path (no spaces) must wrap inside its card instead of
+	// widening the page (seen on Windows with a temp-dir data path).
+	if css := read("styles.css"); !strings.Contains(css, ".kv-item > .mono {\n  min-width: 0;\n  overflow-wrap: anywhere;\n}") {
+		t.Error("styles.css lacks the wrapping rule for .kv-item > .mono values")
+	}
 }
 
 func isJSMime(ct string) bool {

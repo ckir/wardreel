@@ -769,6 +769,11 @@ input:focus, select:focus {
   padding-bottom: 4px;
 }
 
+.kv-item > .mono {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 /* Logs view */
 .log-list {
   max-height: 65vh;
