@@ -21,6 +21,7 @@ type Settings struct {
 	SegmentLenSec int
 	SlotBytes     int64
 	AdminHash     string
+	LogLevel      string // read-only here; written by SetLogLevel. "" = not set
 }
 
 // Camera mirrors a row in the cameras table.
@@ -154,7 +155,7 @@ func (s *Store) GetSettings() (Settings, error) {
 	var cfg Settings
 	err := s.db.QueryRow(`
 		SELECT schema_version, storage_dir, storage_marker, min_free_bytes,
-		       segment_len_sec, slot_bytes, admin_hash
+		       segment_len_sec, slot_bytes, admin_hash, log_level
 		FROM settings
 		WHERE id = 1`,
 	).Scan(
@@ -165,6 +166,7 @@ func (s *Store) GetSettings() (Settings, error) {
 		&cfg.SegmentLenSec,
 		&cfg.SlotBytes,
 		&cfg.AdminHash,
+		&cfg.LogLevel,
 	)
 	if err != nil {
 		return Settings{}, fmt.Errorf("store: get settings: %w", err)
@@ -173,7 +175,7 @@ func (s *Store) GetSettings() (Settings, error) {
 }
 
 // UpdateSettings updates all mutable columns on the singleton settings row
-// without modifying schema_version.
+// except log_level (see SetLogLevel), without modifying schema_version.
 func (s *Store) UpdateSettings(cfg Settings) error {
 	_, err := s.db.Exec(`
 		UPDATE settings
@@ -193,6 +195,16 @@ func (s *Store) UpdateSettings(cfg Settings) error {
 	)
 	if err != nil {
 		return fmt.Errorf("store: update settings: %w", err)
+	}
+	return nil
+}
+
+// SetLogLevel stores the runtime log level ("" clears it). It is the only
+// writer of log_level: UpdateSettings leaves the column alone, so a
+// concurrent settings update cannot write back a stale level.
+func (s *Store) SetLogLevel(level string) error {
+	if _, err := s.db.Exec("UPDATE settings SET log_level = ? WHERE id = 1", level); err != nil {
+		return fmt.Errorf("store: set log level: %w", err)
 	}
 	return nil
 }

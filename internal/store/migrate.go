@@ -8,7 +8,7 @@ import (
 
 // CurrentSchemaVersion is the latest database schema version supported by this
 // build of wardreel.
-const CurrentSchemaVersion = 1
+const CurrentSchemaVersion = 2
 
 type migration struct {
 	version    int
@@ -98,6 +98,13 @@ var migrations = []migration{
 			`CREATE INDEX idx_segments_camera_start ON segments(camera_id, start_utc);`,
 			`CREATE INDEX idx_segments_state ON segments(state);`,
 			`CREATE INDEX idx_events_camera_start ON events(camera_id, start_utc);`,
+		},
+	},
+	{
+		// 2: runtime log level set from the web UI; '' = not set.
+		version: 2,
+		statements: []string{
+			`ALTER TABLE settings ADD COLUMN log_level TEXT NOT NULL DEFAULT '';`,
 		},
 	},
 }
